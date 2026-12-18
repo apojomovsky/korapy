@@ -21,4 +21,4 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ NAME         │ READING                                                       │
 ├──────────────┴───────────────────────────────────────────────────────────────┤
 /a
-q quit Tab panes a j/k move Enter details y yank / search : command ? help
+host-1  data as of 19:42:16, 3 s ago | last pass 2m ago, started 1 | /a

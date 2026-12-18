@@ -200,6 +200,23 @@ and an underline, each formatting only what the snapshot sent:
   `limits`), and stays out where `Enter` does nothing. On Needs
   you the bar also names `y yank`, which copies the shown
   ticket URL.
+- **Status bar.** Every screen keeps a two-line, borderless bar at
+  full width: line one is the key bar above (or the prompt while a
+  search, filter or answer prompt reads, which replaces it), line
+  two is the status line of prioritised segments fitted by dropping
+  the lowest priority first. Segments in keep order: feed state
+  (ok with the as-of age, or the failure sentence with the
+  last-good time; before the first snapshot
+  `waiting for the first snapshot... Ns` with the counting seconds),
+  loop (last pass age with the started count, or `Loop paused` /
+  `Loop frozen`), quota with the GitHub budget, disk only when not
+  healthy, search/filter while active (always kept), transient
+  notice while its toast lives (errors in the error tone), mouse
+  hint (`mouse off`, dropped first). A poll error prefixes the key
+  bar with its short reason. No segment guesses: a missing field
+  omits its segment. The default-branch state has no snapshot field
+  yet, so it omits until a server field ships it. The hint bar
+  generation from the key table is unchanged.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost
 about six rows, so the live 17-item list shows about 7 rows where
@@ -928,7 +945,9 @@ drives the reachability footer: those routes degrade their own
 pane, backoff or fallback instead. The footer
 always distinguishes three states in words: ok (with the as-of
 age), direct-read failed (with what failed and the last-good
-as-of time), and schema warning (below). Degraded state is
+as-of time), and schema warning (below). Those sentences are
+reused as the status line feed-state segment through the same
+builder, never duplicated. Degraded state is
 shown, never hidden behind a spinner, mirroring the
 `/v1/health` rule. After three missed polls the panes dim
 (amber) but nothing blanks: dimmed data is still data, and the

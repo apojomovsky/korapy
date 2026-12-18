@@ -669,15 +669,16 @@ pub fn step<B: Backend>(
 /// clamp shares it, so `G` parks exactly on the end the view
 /// paints. The Home frame carries its own number (see
 /// [`crate::home::HomeFrame::peek_visible`]): each surface windows
-/// with the count its own draw path paints.
+/// with the count its own draw path paints. The two-line status bar
+/// keeps the bottom two rows, so the body windows against those.
 pub(crate) fn agent_peek_visible(app: &App, height: usize) -> usize {
     let mut header =
         crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref(), app.ascii).len();
     if down_sentence(app).is_some() {
         header += 1;
     }
-    let shown = header.min(height.saturating_sub(1));
-    height.saturating_sub(shown + 1)
+    let shown = header.min(height.saturating_sub(2));
+    height.saturating_sub(shown + 2)
 }
 
 /// Draw the full-screen agent view: the agent's header (ticket,
@@ -705,7 +706,7 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
         agent_header.push(down);
     }
     for (index, line) in agent_header.iter().enumerate() {
-        if y + 1 >= height {
+        if y >= height.saturating_sub(2) {
             break;
         }
         put(0, y, line, width, if index == 0 { bold } else { plain });
@@ -727,7 +728,7 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     let palette = app.palette;
     let pick = |span: &crate::table::ToneSpan| palette.style(span.tone);
     for row in rows.iter().take(body_h) {
-        if y + 1 >= height {
+        if y >= height.saturating_sub(2) {
             break;
         }
         put_spans(
@@ -744,26 +745,58 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
         );
         y += 1;
     }
-    if height > 0 {
-        // The agent hint bar: keys accent bold, labels text-2, like
-        // the Home bar.
-        let (hint, spans) = crate::keys::hint_text_agent_spans(width);
+    if height > 1 {
+        // Line one: the prompt while one reads (which replaces the
+        // key bar), else the agent hint bar with the short poll-error
+        // prefix. Keys read accent bold, labels text-2, like Home.
         let palette = app.palette;
+        if let Some(prompt) = app.prompt_line() {
+            let spans = prompt_spans(&prompt);
+            put_spans(
+                buffer,
+                0,
+                height - 2,
+                &prompt,
+                width,
+                plain,
+                &spans,
+                &|span| palette.style(span.tone),
+                ascii,
+                height,
+            );
+        } else {
+            let (hint, spans) = crate::keys::hint_text_agent_spans(width);
+            let (key_line, key_spans) = crate::statusbar::prefixed_hint_line(app, &hint, &spans);
+            put_spans(
+                buffer,
+                0,
+                height - 2,
+                &key_line,
+                width,
+                plain,
+                &key_spans,
+                &|span| {
+                    let mut style = palette.style(span.tone);
+                    if span.bold {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    style
+                },
+                ascii,
+                height,
+            );
+        }
+        // Line two: the prioritised status segments.
+        let (status_line, status_spans) = crate::statusbar::status_line(app, width);
         put_spans(
             buffer,
             0,
             height - 1,
-            &hint,
+            &status_line,
             width,
             plain,
-            &spans,
-            &|span| {
-                let mut style = palette.style(span.tone);
-                if span.bold {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            },
+            &status_spans,
+            &|span| palette.style(span.tone),
             ascii,
             height,
         );
@@ -3248,8 +3281,11 @@ fn draw_agents(
             let row_y = height.saturating_sub(3 + at as u16);
             put(buffer, 0, row_y, row, width, text, ascii, height);
         }
-        if let Some(line) = prompt {
-            if height > 1 {
+        // Line one: the prompt while one reads (which replaces the
+        // key bar), else the hint bar with the short poll-error
+        // prefix. Line two: the prioritised status segments.
+        if height > 1 {
+            if let Some(line) = prompt {
                 // The kept search position reads text-2, `no match`
                 // reads err; editing prompts read plain.
                 let spans = prompt_spans(line);
@@ -3265,10 +3301,36 @@ fn draw_agents(
                     ascii,
                     height,
                 );
+            } else if let Some(hint) = fr.lines.last() {
+                let (key_line, key_spans) = crate::statusbar::prefixed_hint_line(app, hint, &[]);
+                put_spans(
+                    buffer,
+                    0,
+                    height - 2,
+                    &key_line,
+                    width,
+                    text,
+                    &key_spans,
+                    &|span| palette.style(span.tone),
+                    ascii,
+                    height,
+                );
             }
         }
-        if let Some(line) = fr.lines.last() {
-            put(buffer, 0, height - 1, line, width, text, ascii, height);
+        {
+            let (status_line, status_spans) = crate::statusbar::status_line(app, width);
+            put_spans(
+                buffer,
+                0,
+                height - 1,
+                &status_line,
+                width,
+                text,
+                &status_spans,
+                &|span| palette.style(span.tone),
+                ascii,
+                height,
+            );
         }
     }
 }
@@ -3353,11 +3415,10 @@ pub fn draw_home<B: Backend>(
             .into_iter()
             .take(height.saturating_sub(3) as usize)
             .collect();
-        // Reserve the bottom row for the hint bar, one more for the
-        // prompt while a search, command or notice reads, and one
-        // per candidate row above it.
-        let reserved: u16 =
-            1 + u16::from(prompt.is_some()) + candidates.len().min(u16::MAX as usize) as u16;
+        // Reserve the bottom two rows for the two-line status bar:
+        // the key bar (or the prompt while one reads, which replaces
+        // it) plus the status line, and one per candidate row above.
+        let reserved: u16 = 2 + candidates.len().min(u16::MAX as usize) as u16;
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
@@ -3659,14 +3720,18 @@ pub fn draw_home<B: Backend>(
             y += 1;
         }
         if height > 0 {
-            // The candidates stack upward from the prompt: the first
+            // The candidates stack upward from the key bar: the first
             // match sits directly above it.
             for (at, row) in candidates.iter().enumerate() {
                 let row_y = height.saturating_sub(3 + at as u16);
                 put(buffer, 0, row_y, row, width, text, ascii, height);
             }
-            if let Some(line) = &prompt {
-                if height > 1 {
+            // Line one of the status bar: the prompt while one reads
+            // (which replaces the key bar), else the hint bar with
+            // the short poll-error prefix. Keys read accent bold,
+            // labels text-2.
+            if height > 1 {
+                if let Some(line) = &prompt {
                     // The kept search position reads text-2, `no
                     // match` reads err; editing prompts read plain.
                     let spans = prompt_spans(line);
@@ -3682,27 +3747,46 @@ pub fn draw_home<B: Backend>(
                         ascii,
                         height,
                     );
+                } else {
+                    let (key_line, key_spans) =
+                        crate::statusbar::prefixed_hint_line(app, &fr.hint, &fr.hint_spans);
+                    put_spans(
+                        buffer,
+                        0,
+                        height - 2,
+                        &key_line,
+                        width,
+                        text,
+                        &key_spans,
+                        &|span| {
+                            let mut style = palette.style(span.tone);
+                            if span.bold {
+                                style = style.add_modifier(Modifier::BOLD);
+                            }
+                            style
+                        },
+                        ascii,
+                        height,
+                    );
                 }
             }
-            // The hint bar: keys accent bold, labels text-2.
-            put_spans(
-                buffer,
-                0,
-                height - 1,
-                &fr.hint,
-                width,
-                text,
-                &fr.hint_spans,
-                &|span| {
-                    let mut style = palette.style(span.tone);
-                    if span.bold {
-                        style = style.add_modifier(Modifier::BOLD);
-                    }
-                    style
-                },
-                ascii,
-                height,
-            );
+            // Line two of the status bar: the prioritised status
+            // segments, fitted by dropping the lowest priority first.
+            {
+                let (status_line, status_spans) = crate::statusbar::status_line(app, width);
+                put_spans(
+                    buffer,
+                    0,
+                    height - 1,
+                    &status_line,
+                    width,
+                    text,
+                    &status_spans,
+                    &|span| palette.style(span.tone),
+                    ascii,
+                    height,
+                );
+            }
             // Modal overlays draw last: the Enter popup over the
             // dimmed Home (never covering row 0), the boxed help in
             // its place, and the toast above any popup. The toast
@@ -5654,16 +5738,21 @@ mod tests {
                     true,
                 );
                 let body = &lines[..lines.len() - 1];
+                let (key_line, _) =
+                    crate::statusbar::key_bar_line(&app, &lines[lines.len() - 1], width);
+                let (status_line, _) = crate::statusbar::status_line(&app, width);
                 let mut expected = Vec::new();
                 for row in 0..height as usize {
-                    if row < height as usize - 1 {
+                    if row < height as usize - 2 {
                         if row < body.len() {
                             expected.push(truncate_line(&body[row], width, ascii));
                         } else {
                             expected.push(String::new());
                         }
+                    } else if row == height as usize - 2 {
+                        expected.push(truncate_line(&key_line, width, ascii));
                     } else {
-                        expected.push(truncate_line(&lines[lines.len() - 1], width, ascii));
+                        expected.push(truncate_line(&status_line, width, ascii));
                     }
                 }
                 let out = rendered(&terminal);
@@ -9207,8 +9296,8 @@ mod tests {
         let out = rendered(&terminal);
         assert_eq!(
             out.matches("Cannot reach the server").count(),
-            1,
-            "the agent view names the outage once, got {out:?}"
+            2,
+            "the agent view names the outage in the header and the status line, got {out:?}"
         );
         app.footer = Some(Footer::Ok {
             age_s: 3,
@@ -9902,9 +9991,9 @@ mod tests {
 
     #[test]
     fn the_prompt_line_renders_above_the_hint_bar() {
-        // While `/` search edits, the buffer shows the query on the
-        // row above the hint bar; with no query the bar sits alone
-        // on the bottom row, exactly as the pinned screens show.
+        // While `/` search edits, the prompt replaces the key bar on
+        // the row above the status line; with no query the key bar
+        // sits there, exactly as the pinned screens show.
         use crate::home::HomeState;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
@@ -9929,12 +10018,12 @@ mod tests {
         let out: Vec<&str> = out_text.lines().collect();
         assert!(
             out[22].starts_with("/a"),
-            "the prompt sits above the hint bar, got {:?}",
+            "the prompt replaces the key bar, got {:?}",
             out[22]
         );
         assert!(
-            out[23].contains("quit") && out[23].contains('?'),
-            "the hint bar keeps the bottom row, got {:?}",
+            out[23].contains("data as of") || out[23].contains("waiting for"),
+            "the status line keeps the bottom row, got {:?}",
             out[23]
         );
     }
@@ -10434,7 +10523,7 @@ mod tests {
                 buffer[(vx, vy)].modifier.contains(Modifier::BOLD),
                 "{tag}: verdict bold"
             );
-            let hy = height - 1;
+            let hy = height - 2;
             let hrow = out.lines().nth(hy as usize).unwrap();
             let hx = hrow[..hrow.find("q quit").expect("the hint draws")]
                 .chars()
@@ -10541,12 +10630,12 @@ mod tests {
                     Color::Indexed(231),
                     "{tag}: no 231"
                 );
-                let hrow = out.lines().nth(height as usize - 1).unwrap();
+                let hrow = out.lines().nth(height as usize - 2).unwrap();
                 let hx = hrow[..hrow.find("q quit").expect("the hint draws")]
                     .chars()
                     .count() as u16;
                 assert_eq!(
-                    buffer[(hx, height - 1)].fg,
+                    buffer[(hx, height - 2)].fg,
                     rgb(hexes.3),
                     "{tag}: hint accent {theme:?}"
                 );
@@ -10586,9 +10675,10 @@ mod tests {
 
     #[test]
     fn prompt_open_pins_across_sizes() {
-        // The prompt row sits above the hint bar at every section 6
-        // size, including the 40x12 floor; under 40x12 the too-small
-        // line still owns the whole screen even with a query open.
+        // The prompt replaces the key bar above the status line at
+        // every section 6 size, including the 40x12 floor; under
+        // 40x12 the too-small line still owns the whole screen even
+        // with a query open.
         use crate::home::HomeState;
         for (width, height) in [(80u16, 24u16), (60, 20), (40, 12)] {
             let mut app = App::default();
@@ -10606,12 +10696,13 @@ mod tests {
             let out: Vec<&str> = out_text.lines().collect();
             assert!(
                 out[(height - 2) as usize].starts_with("/a"),
-                "{width}x{height}: the prompt sits above the hint bar, got {:?}",
+                "{width}x{height}: the prompt replaces the key bar, got {:?}",
                 out[(height - 2) as usize]
             );
             assert!(
-                out[(height - 1) as usize].contains('?'),
-                "{width}x{height}: the hint bar keeps the bottom row, got {:?}",
+                out[(height - 1) as usize].contains("data as of")
+                    || out[(height - 1) as usize].contains("waiting for"),
+                "{width}x{height}: the status line keeps the bottom row, got {:?}",
                 out[(height - 1) as usize]
             );
             check_screen(&format!("search-{width}x{height}.txt"), &out_text);
@@ -10688,8 +10779,8 @@ mod tests {
         );
         assert_eq!(out[22], ":4", "the prompt keeps its row, got {:?}", out[22]);
         assert!(
-            out[23].contains('?'),
-            "the hint bar keeps the bottom row, got {:?}",
+            out[23].contains("data as of") || out[23].contains("waiting for"),
+            "the status line keeps the bottom row, got {:?}",
             out[23]
         );
         check_screen("goto-80x24.txt", &out_text);

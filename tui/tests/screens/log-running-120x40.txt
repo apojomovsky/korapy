@@ -36,5 +36,5 @@ pipeline: not reported
 
 
 
-
 q quit Tab panes a agents j/k move Enter open y yank / search : command ? help
+host-1  data as of 22:43:56, 3 s ago | mouse off

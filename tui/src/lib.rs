@@ -25,6 +25,7 @@ pub mod popup;
 pub mod render;
 pub mod search;
 pub mod snapshot_run;
+pub mod statusbar;
 pub mod table;
 pub mod terminal;
 pub mod theme;
