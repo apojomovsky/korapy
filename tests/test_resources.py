@@ -368,6 +368,13 @@ class ShareReserve(unittest.TestCase):
         self.assertIn("reserve", verdict.reason)
         self.assertIn("admission.reserve_for_resumes", verdict.reason)
 
+    def test_a_fresh_over_cap_refusal_omits_the_reserve_band(self):
+        verdict = R.admit(
+            req("web", "worker"), self.full(), self.host(), NOW, fresh=True, reserve=1
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertNotIn("reserve", verdict.reason)
+
     def test_a_fresh_start_below_the_reserved_share_is_admitted(self):
         roomy = charged(
             total=(3000, 6144, 300),
@@ -441,6 +448,34 @@ class ShareReserve(unittest.TestCase):
             verdict.reason.index("my-repo#13 (worker)"),
         )
         self.assertNotIn("korapy-agent", verdict.reason)
+
+    def test_mapping_holders_name_the_same_holders(self):
+        holders = {
+            "web": [
+                {"repo": "my-repo", "number": 13, "role": "worker"},
+                {"repo": "my-repo", "number": 12, "role": "worker"},
+                {"repo": "my-repo", "number": 14, "role": "reviewer"},
+                {"repo": "", "number": 0, "role": "worker"},
+            ]
+        }
+        overrun = charged(
+            total=(5500, 11264, 550),
+            by_project={"web": (4500, 9216, 450), "other": (1000, 2048, 100)},
+        )
+        verdict = R.admit(
+            req("web", "reviewer"),
+            overrun,
+            self.host(),
+            NOW,
+            fresh=False,
+            reserve=1,
+            holders=holders,
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("my-repo#12 (worker)", verdict.reason)
+        self.assertIn("my-repo#13 (worker)", verdict.reason)
+        self.assertIn("my-repo#14 (reviewer)", verdict.reason)
+        self.assertIn("no ticket (worker)", verdict.reason)
 
     def test_no_holders_names_no_holders(self):
         verdict = R.admit(

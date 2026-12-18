@@ -427,10 +427,13 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
     the snapshot reads, so the gate and the report agree. Returns
     `(charged, holders)`: the charged usage plus, per owning project,
     the live `(repo, number, role)` occupants holding its share, so a
-    share refusal can name what filled the share. A listed unit with no
-    registry entry reads as the default role with no ticket, as does a
-    hand-corrupted entry: a capacity gate never becomes a config error.
-    Unit names never leave this helper.
+    share refusal can name what filled the share. Roles read through
+    `resources.holder_role`, the same normalization the charged sum
+    uses: a listed unit with no registry entry reads as the default
+    role with no ticket, while a hand-corrupted non-string role reads
+    as an unknown role that implies the same zero charge. A capacity
+    gate never becomes a config error. Unit names never leave this
+    helper.
     """
     live_by_owner = resources.live_units_by_owner(
         [(project.name, project.unit_prefix) for project in registered],
@@ -447,9 +450,7 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
     holders: dict = {}
     for unit, (owner, _cost) in per_unit.items():
         record = entries.get(unit) or {}
-        role = record.get("role")
-        if not isinstance(role, str) or not role:
-            role = prompts.DEFAULT_ROLE
+        role = resources.holder_role(record)
         ticket = record.get("ticket")
         ticket = ticket if isinstance(ticket, dict) else {}
         repo = ticket.get("repo")
