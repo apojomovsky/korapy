@@ -1446,6 +1446,35 @@ class ChargeLiveUnits(unittest.TestCase):
         self.assertEqual(R.LimitsError.exit_code, 4)
 
 
+class HolderDisplayRole(unittest.TestCase):
+    """The display-safe role string, distinct from the drive reviewer lookup."""
+
+    ROLES = {
+        "worker": {"cpu_m": 1000, "memory_mb": 2048, "pids": 100},
+        "reviewer": {"cpu_m": 500, "memory_mb": 1024, "pids": 50},
+    }
+
+    def test_a_string_role_reads_as_is(self):
+        self.assertEqual(R.holder_display_role({"role": "worker"}), "worker")
+        self.assertEqual(R.holder_display_role({"role": "bogus"}), "bogus")
+
+    def test_a_missing_or_falsy_role_reads_as_the_default_role(self):
+        self.assertEqual(R.holder_display_role({}), prompts.DEFAULT_ROLE)
+        self.assertEqual(R.holder_display_role({"role": ""}), prompts.DEFAULT_ROLE)
+        self.assertEqual(R.holder_display_role({"role": None}), prompts.DEFAULT_ROLE)
+
+    def test_a_truthy_non_string_role_reads_as_an_unknown_role(self):
+        role = R.holder_display_role({"role": 5})
+        self.assertIsInstance(role, str)
+        self.assertTrue(role)
+        self.assertIn("unknown role", role)
+        with self.assertRaises(R.LimitsError):
+            R.role_charge(dict(self.ROLES), role)
+
+    def test_resources_exposes_no_bare_holder_role(self):
+        self.assertFalse(hasattr(R, "holder_role"))
+
+
 class LiveUnitsByOwner(unittest.TestCase):
     """The one listing the gate and the snapshot intersect the registry with."""
 
