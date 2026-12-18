@@ -258,6 +258,10 @@ pub struct App {
     /// timeline refetch from here (at most every 10 s while open),
     /// so the pure core needs no clock of its own.
     pub tick_s: u64,
+    /// Seconds waiting for the first snapshot: ticked once per
+    /// second while no snapshot has arrived, so the status line
+    /// counts the wait instead of naming a bare interval.
+    pub wait_s: u64,
 }
 
 /// Events into the pure transition: time arrives inside them.
@@ -872,6 +876,9 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 if toast.ticks_left == 0 {
                     app.toast = None;
                 }
+            }
+            if app.snapshot.is_none() {
+                app.wait_s = app.wait_s.saturating_add(1);
             }
             // The Log tab refetches while its popup stays open: a
             // newer snapshot generation refetches at once, otherwise
@@ -3954,6 +3961,7 @@ impl App {
                 self.last_schema = Some(snapshot.schema_version);
                 self.snapshot = Some(*snapshot);
                 self.missed = 0;
+                self.wait_s = 0;
                 // The first success clears the countdown residue: the
                 // next scheduled poll is one interval out, like the
                 // worker's own reset.

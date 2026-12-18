@@ -16,5 +16,5 @@ p┃Land the dashboard fix (repo-a#40)                      ┃
 │┃Worker running  ?  ?                                    ┃│
 ├┃✓ done  worker finished                                 ┃┤
 │┃↓ 14 more lines                                         ┃│
-└┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━┛┘
-q Tab a j/k Enter y za / : r ?
+q┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━┛
+host-1  data as of 22:43:56, 3 s ago | mouse off

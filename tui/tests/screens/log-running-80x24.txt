@@ -20,5 +20,5 @@ pi┏ ● running repo-a#41  Summary [Log] Peek━━━━━━━━━━━
   ┃? unknown Merged            ?         ?   no pull yet                     ┃
   ┃? unknown Closed            ?         ?   close not recorded              ┃
   ┗ Enter open agent  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━┛
-
 q quit Tab panes a j/k move Enter open y yank / search : command ? help
+host-1  data as of 22:43:56, 3 s ago | mouse off

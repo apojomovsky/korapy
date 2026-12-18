@@ -16,9 +16,9 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┃a coordinator reads it                                                    ┃ │
 │ ┃Send answer on repo-a#38 "x"? Enter send, Esc back                        ┃ │
 │ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
-└─┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                            ┃─┘
-┌─┃                         ┌──────────────────────────────────────────────────┐
-│ ┗ Enter send  Esc back━━━━│failed, draft kept (exit 3: tracker unreachable)  │
-├──────────────┴────────────└──────────────────────────────────────────────────┘
-└─ 7 more below ───────────────────────────────────────────────────────────────┘
+└─┃Dashboard: http://127.0.0┌──────────────────────────────────────────────────┐
+┌─┃                         │failed, draft kept (exit 3: tracker unreachable)  │
+│ ┗ Enter send  Esc back━━━━└──────────────────────────────────────────────────┘
+├──────────────┴───────────────────────────────────────────────────────────────┤
 q quit Tab panes a j/k move Enter details y yank / search : command ? help
+host-1  data as of 19:42:16, 3 s ago | last pass 2m ago, started 1

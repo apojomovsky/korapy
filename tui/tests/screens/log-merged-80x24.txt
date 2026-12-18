@@ -20,5 +20,5 @@ pipeline: not reported
   ┃✓ done    Merged            ?    ?   pull 88 merged                       ┃
   ┃? unknown Closed            ?    ?   close not recorded                   ┃
   ┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━┛
-
 q quit Tab panes a j/k move Enter details y yank / search : command ? help
+host-1  data as of 22:43:56, 3 s ago | mouse off
