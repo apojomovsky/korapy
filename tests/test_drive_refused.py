@@ -286,8 +286,8 @@ class WaitingKindAgreementTest(unittest.TestCase):
         self.assertIs(drive.REFUSED_KINDS, starve.REFUSED_KINDS)
         self.assertIs(dashboard._WAIT_KINDS, starve.REFUSED_KINDS)
 
-    def test_every_refused_kind_renders_verbatim(self):
-        for kind in drive.REFUSED_KINDS:
+    def test_known_refused_kinds_render_verbatim(self):
+        for kind in ("share", "cap", "load", "pause"):
             with self.subTest(kind=kind):
                 ticket = {
                     "stage": "queued",
@@ -298,6 +298,24 @@ class WaitingKindAgreementTest(unittest.TestCase):
                 self.assertIn(
                     f"waiting for a slot ({kind})", dashboard.describe_ticket(ticket) or ""
                 )
+
+    def test_unknown_refused_shape_reads_the_generic_slot(self):
+        ticket = {
+            "stage": "queued",
+            "round": 0,
+            "pull": None,
+            "wait": "app#7: waiting for a slot (slot), next try in 2m",
+        }
+        self.assertEqual(dashboard.describe_ticket(ticket), "waiting for a free slot, round 0")
+
+    def test_two_kinds_read_the_first_known_kind_in_tuple_order(self):
+        ticket = {
+            "stage": "queued",
+            "round": 0,
+            "pull": None,
+            "wait": "app#7: waiting for a slot (pause) waiting for a slot (share)",
+        }
+        self.assertEqual(dashboard.describe_ticket(ticket), "waiting for a slot (share), round 0")
 
 
 class RepairBackoffQuietTest(unittest.TestCase):
