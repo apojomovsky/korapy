@@ -269,18 +269,25 @@ def _usable_round(value):
 #: records.
 _WAIT_KINDS = starve.REFUSED_KINDS
 
+#: Waiting kinds rendered verbatim in the agent table and the Doing
+#: line. `slot` (an unrecognized refusal shape) is absent on purpose,
+#: like `starve`'s waiting causes and notes: it reads the generic
+#: `waiting for a free slot` instead of `waiting for a slot (slot)`.
+_DISPLAY_KINDS = tuple(kind for kind in _WAIT_KINDS if kind != "slot")
+
 
 def _waiting_sentence(wait) -> str:
     """The waiting stage words for a queued ticket's wait reason. Pure.
 
     A backoff wait already names its kind (`waiting for a slot
     (share)`); it renders verbatim so the agent table and the Doing
-    line show why the ticket waits instead of a failure. Any other
-    wait reads `waiting for a free slot`, as before.
+    line show why the ticket waits instead of a failure. An
+    unrecognized refusal shape (`slot`) and any other wait read
+    `waiting for a free slot`, as before.
     """
     if isinstance(wait, str):
         lowered = wait.lower()
-        for kind in _WAIT_KINDS:
+        for kind in _DISPLAY_KINDS:
             if f"waiting for a slot ({kind})" in lowered:
                 return f"waiting for a slot ({kind})"
     return "waiting for a free slot"
@@ -298,7 +305,8 @@ def describe_ticket(ticket, *, reviewer_live=False, ci=None):
     on PR N` leads when the checks failed). A watched ticket with no
     recorded pull reads its CI clause beside its stage. A queued
     ticket the loop waits on reads `waiting for a free slot`, or
-    `waiting for a slot (kind)` when its wait names the refusal kind;
+    `waiting for a slot (kind)` when its wait names a known refusal
+    kind (share, cap, load, pause);
     an in review ticket with a live reviewer reads `reviewer running`
     beside the pull, or `in review, reviewer running` with none.
     Every shape keeps the pull number early; the sentence reads at
