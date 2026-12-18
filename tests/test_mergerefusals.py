@@ -10,6 +10,7 @@ root. No `gh`, no network, no real state dir.
 """
 
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -162,6 +163,44 @@ class StaleWindowTest(unittest.TestCase):
     def test_setting_default_is_one_hour(self):
         self.assertEqual(mergerefusals.DEFAULT_MAX_AGE_S, 3600)
 
+    def test_dead_records_never_list(self):
+        records = {REF: refusal(first_seen=NOW, last_seen=NOW)}
+        self.assertEqual(
+            mergerefusals.stale(records, NOW + 25 * 3600.0, 3600),
+            [],
+        )
+
+    def test_refusal_at_the_bound_still_lists(self):
+        records = {REF: refusal(first_seen=NOW, last_seen=NOW)}
+        (row,) = mergerefusals.stale(records, NOW + 24 * 3600.0, 3600)
+        self.assertEqual(row["ref"], REF)
+
+
+class PruneTest(unittest.TestCase):
+    def test_live_records_survive(self):
+        records = {REF: refusal(first_seen=NOW, last_seen=NOW + 100.0)}
+        self.assertEqual(mergerefusals.prune(records, NOW + 3600.0, 3600), records)
+
+    def test_dead_records_drop(self):
+        live = refusal(first_seen=NOW, last_seen=NOW)
+        dead = refusal(first_seen=NOW - 25 * 3600.0, last_seen=NOW - 25 * 3600.0)
+        records = {REF: live, "acme/app#10": dead}
+        self.assertEqual(mergerefusals.prune(records, NOW, 3600), {REF: live})
+
+    def test_records_without_a_usable_stamp_drop(self):
+        records = {REF: {"repo": REPO, "pr": PR, "reason": "tests", "count": 1}}
+        self.assertEqual(mergerefusals.prune(records, NOW, 3600), {})
+
+    def test_unusable_now_prunes_nothing(self):
+        records = {REF: refusal(first_seen=NOW, last_seen=NOW)}
+        self.assertEqual(mergerefusals.prune(records, "soon", 3600), records)
+
+    def test_prune_never_mutates_its_input(self):
+        dead = refusal(first_seen=NOW - 25 * 3600.0, last_seen=NOW - 25 * 3600.0)
+        records = {REF: dead}
+        self.assertEqual(mergerefusals.prune(records, NOW, 3600), {})
+        self.assertEqual(records, {REF: dead})
+
 
 class RecordIOTest(unittest.TestCase):
     def setUp(self):
@@ -195,6 +234,34 @@ class RecordIOTest(unittest.TestCase):
             handle.write("{not json")
         with self.assertRaises(ValueError):
             mergerefusals.load()
+
+    def test_future_schema_version_raises(self):
+        target = mergerefusals.record_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"schema_version": 2, "refusals": {}}) + "\n")
+        with self.assertRaises(ValueError):
+            mergerefusals.load()
+
+    def test_missing_schema_version_loads(self):
+        target = mergerefusals.record_path()
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        entry = refusal()
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"refusals": {REF: entry}}) + "\n")
+        self.assertEqual(mergerefusals.load(), {REF: entry})
+
+    def test_record_prunes_dead_records(self):
+        mergerefusals.record(REPO, PR, "tests", now=NOW)
+        mergerefusals.record(REPO, PR + 1, "tests", now=NOW + 25 * 3600.0)
+        records = mergerefusals.load()
+        self.assertEqual(list(records), [f"{REPO}#{PR + 1}"])
+
+    def test_record_keeps_live_records(self):
+        mergerefusals.record(REPO, PR, "tests", now=NOW)
+        mergerefusals.record(REPO, PR + 1, "tests", now=NOW + 3600.0)
+        records = mergerefusals.load()
+        self.assertEqual(sorted(records), sorted([REF, f"{REPO}#{PR + 1}"]))
 
 
 class DriveStepTest(unittest.TestCase):

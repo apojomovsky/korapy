@@ -377,6 +377,14 @@ class CoreTest(MergeCase):
                 self.assertFalse(result.merged)
                 self.assertEqual(fake.calls, [])
 
+    def test_closed_pr_state_round_trips_through_evaluate(self):
+        for state in ("closed", "merged"):
+            with self.subTest(state=state):
+                result = self.do_merge(self.fake(state=state))
+                self.assertEqual(merge.closed_pr_state(result.checks), state)
+        result = self.do_merge(self.fake())
+        self.assertIsNone(merge.closed_pr_state(result.checks))
+
     def test_fork_refuses(self):
         fake = self.fake(from_fork=True)
         result = self.do_merge(fake)

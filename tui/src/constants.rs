@@ -77,6 +77,6 @@ mod tests {
         // with it (the Python `tests/test_tui_contract.py` pins
         // them against the server as well).
         let line = version_string();
-        assert_eq!(line, "korapy-tui 0.1.0 (api 1 schema 15)");
+        assert_eq!(line, "korapy-tui 0.1.0 (api 1 schema 16)");
     }
 }
