@@ -33,6 +33,7 @@ EVENTS = (
     "merged_closed",
     "limit_fired",
     "budget_spent",
+    "head_green",
     "decision_cleared",
     "design_due",
     "merge_refused",
@@ -76,6 +77,7 @@ _TRANSITIONS = {
     ("merging", "merged_closed"): ("done", "release"),
     ("merging", "merge_refused"): ("stuck", "flag_stuck"),
     ("stuck", "merged_closed"): ("done", "release"),
+    ("stuck", "head_green"): ("sent_back", "none"),
     ("stuck", "decision_cleared"): ("sent_back", "request_fix_round"),
     ("needs_design", "worker_finished"): ("needs_design", "none"),
     ("needs_design", "merged_closed"): ("done", "release"),
@@ -166,6 +168,8 @@ def derive_event(
     limit_fired=False,
     budget_spent=False,
     merge_refused=False,
+    stuck_head=None,
+    observed_head=None,
 ):
     """Exactly one event for one row, or None for wait. Pure.
 
@@ -175,14 +179,18 @@ def derive_event(
     `needs-decision` label, the record grade, the linked-pull
     checks state, `worker_finished` a finished worker round (a
     recorded design in `needs_design`), `design_due` a design round
-    owed, the fix-round limit, and the execution results
+    owed, the fix-round limit, the execution results
     `budget_spent` (the launch path refusing a fix round the pass
-    just ordered) and `merge_refused` (a refused `merging` merge).
-    The last two never derive from reads: the caller hands in what
-    execution just reported, so the two halves of the shared cell
+    just ordered) and `merge_refused` (a refused `merging` merge),
+    and the stuck release (`stuck_head` the head recorded when the
+    row got stuck, `observed_head` the linked pull's head now).
+    The last three never derive from reads alone: the caller hands
+    in what execution just reported (`budget_spent`, `merge_refused`)
+    or compares the two heads, so the two halves of the shared cell
     never race. Precedence follows section 1: merged/closed first
     (it releases even when held), then the hold check (a held row
-    derives no event), then decision cleared, then the record
+    derives no event), then decision cleared, then the stuck release
+    (a new green head), then the record
     grade, then the checks state, then worker finished (or design
     due), then the limit and the execution results. A pending
     checks read derives no event only in a stage with a checks
@@ -201,6 +209,13 @@ def derive_event(
         return None
     if _truthy(decision_cleared) and (stage, "decision_cleared") in _TRANSITIONS:
         return "decision_cleared"
+    if (
+        _truthy(checks_green)
+        and observed_head
+        and observed_head != stuck_head
+        and (stage, "head_green") in _TRANSITIONS
+    ):
+        return "head_green"
     if _truthy(record_block) and (stage, "record_block") in _TRANSITIONS:
         return "record_block"
     if _truthy(record_approve) and (stage, "record_approve") in _TRANSITIONS:

@@ -495,8 +495,9 @@ def pipeline_merge_step(
     review head): a landing moves the row to `done` and releases the
     claim, a lost lock race (exit 2) keeps `merging` for the next pass,
     and a refusal (a moved head, a failed precondition on the approved
-    head) moves the row to `stuck` with one journal line naming the
-    cause and the `needs-decision` label routed to the maintainer. A
+    head) moves the row to `stuck` with the refused head recorded,
+    one journal line naming the cause, and the `needs-decision`
+    label routed to the maintainer. A
     hand-merged ticket moves straight to `done` and releases the claim.
 
     `forge` is the pass's own forge and is required, so a missing seam
@@ -639,11 +640,82 @@ def pipeline_merge_step(
         if err is not None:
             print(f"korapy drive: {ref}: needs-decision write failed ({problem})", file=err)
         return "merging"
-    store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
+    store.pipeline_set(
+        repo, number, next_stage, now=now, fix_rounds=fix_rounds, stuck_head=head_sha
+    )
     if events is not None:
         events.append({"event": "merge_refused", "at": now, "ticket": ref, "cause": cause})
     if err is not None:
         print(f"korapy drive: merge refused for {ref} ({cause}); moved to stuck", file=err)
+    return next_stage
+
+
+def pipeline_stuck_step(
+    store,
+    repo,
+    number,
+    *,
+    now,
+    observed_head,
+    checks_state,
+    merged_closed=False,
+    decision_cleared=False,
+    out=None,
+    err=None,
+    events=None,
+) -> str:
+    """One `stuck` pipeline row's head-green release; returns the resulting stage.
+
+    The loop-owned half of the ticket 2235 rule: a stuck ticket whose
+    pull head changed and whose CI is green at the new head leaves
+    `stuck` for `sent_back` with the fix-round count reset, so the
+    next pass looks at it again (a review, or a resume for
+    conflicts). A new red head, a pending read, the same head, or no
+    pull at all keeps `stuck`. A ticket stuck on review findings
+    stays stuck at the same head: only a new head releases it.
+
+    `observed_head` is the linked pull's head now (None when the pass
+    read no pull) and `checks_state` one of `"passing"`, `"pending"`
+    or `"failing"` (anything else raises `ValueError`); both are
+    reads the pass already makes, so the step takes plain data and
+    the caller injects the CI read. The row must carry `stuck`
+    (anything else is a caller bug and raises ValueError). A release
+    moves through `pipeline.advance`, clears the recorded stuck head,
+    logs once with the head, and appends one `unstick` journal entry:
+    the stage move itself makes the log fire-once per head. Any other
+    derived event (a hand merge, a clearing decision) is left for its
+    owner with the stage kept.
+    """
+    if checks_state not in ("passing", "pending", "failing"):
+        raise ValueError(f"pipeline_stuck_step needs a known checks_state, not {checks_state!r}")
+    row = store.pipeline_get(repo, number)
+    stage = row["stage"] if row is not None else None
+    if stage != "stuck":
+        raise ValueError(
+            f"pipeline_stuck_step needs a stuck row for {repo}#{number}, not {stage!r}"
+        )
+    ref = f"{repo}#{number}"
+    checks = {
+        "passing": {"checks_green": True},
+        "pending": {"checks_pending": True},
+        "failing": {"checks_red": True},
+    }[checks_state]
+    event = pipeline.derive_event(
+        "stuck",
+        merged_closed=merged_closed,
+        decision_cleared=decision_cleared,
+        stuck_head=row.get("stuck_head"),
+        observed_head=observed_head,
+        **checks,
+    )
+    if event != "head_green":
+        return "stuck"
+    next_stage, _ = pipeline.advance("stuck", event)
+    store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=0)
+    if events is not None:
+        events.append({"event": "unstick", "at": now, "ticket": ref, "head": observed_head})
+    if err is not None:
+        print(f"korapy drive: {ref} unstuck at {observed_head}; back to sent_back", file=err)
     return next_stage
 
 
