@@ -1601,15 +1601,16 @@ def entry_role(entry):
     return role or prompts.DEFAULT_ROLE
 
 
-def holder_role(entry):
-    """The holder-safe role string for a registry entry.
+def holder_display_role(entry):
+    """The display-safe role string for a registry entry.
 
-    ``entry_role`` read through a Holder-safe lens: strings read
+    ``entry_role`` read through a display-safe lens (named apart from
+    the drive reviewer lookup ``drive.holder_role``): strings read
     as-is, so a priced role still names its cost and an unknown string
     role still zero-charges; a truthy non-string role (a hand-corrupted
     ``"role": 5``) reads as ``"unknown role 5"``, which no launchable
     role names, so its implied charge stays zero like the charged sum.
-    Holder roles stay non-empty strings, so the verdict note sorts and
+    Display roles stay non-empty strings, so the verdict note sorts and
     the holders map validates instead of turning the gate into exit 4.
     """
 
