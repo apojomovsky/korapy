@@ -747,11 +747,6 @@ def is_human_pr(pr):
     return bool(names & set(HUMAN_PR_LABELS))
 
 
-#: The terminal ticket stage: rows past it are still on the board.
-#: `tickets` owns the stage vocabulary; this names only the one stage
-#: the brief excludes, so a renamed stage reads unknown below.
-_MERGED_STAGE = "merged"
-
 #: Snapshot attention lists flattened into the brief, with the brief kind.
 #: The attention panel owns the rows; this only tags the kind the text
 #: renderer prints. Held and doctor rows stay in the snapshot panel:
@@ -772,12 +767,17 @@ def fleet_from_snapshot(snapshot):
     """Fleet counts from the snapshot document, unknown as None (pure).
 
     The one reader behind `brief`: `units_active` is the fleet
-    header's live count, `board_open` counts the ticket rows past the
-    merged stage, and `prs_open` counts the ones carrying an open
-    pull. A missing or unreadable section reads None, never a silent
-    zero; a non-mapping snapshot fails closed, so a renamed key errors
-    instead of reading an idle fleet.
+    header's live count, `board_open` counts the ticket rows outside
+    the terminal stages, and `prs_open` counts the ones carrying an
+    open pull. The stage vocabulary stays owned by `tickets`: a stage
+    outside `STAGES` reads unknown, so a rename never silently
+    inflates or empties the board count. A missing or unreadable
+    section reads None, never a silent zero; a non-mapping snapshot
+    fails closed, so a renamed key errors instead of reading an
+    idle fleet.
     """
+    from korapy import tickets as tickets_mod
+
     if not isinstance(snapshot, Mapping):
         raise SnapshotError(f"snapshot reader returned {type(snapshot).__name__}, not a mapping")
     units_active = None
@@ -790,9 +790,12 @@ def fleet_from_snapshot(snapshot):
     board_open = 0
     prs_open = 0
     for row in rows:
-        if not isinstance(row, Mapping) or not isinstance(row.get("stage"), str):
+        if not isinstance(row, Mapping):
             return {"board_open": None, "prs_open": None, "units_active": units_active}
-        if row.get("stage") == _MERGED_STAGE:
+        stage = row.get("stage")
+        if not isinstance(stage, str) or stage not in tickets_mod.STAGES:
+            return {"board_open": None, "prs_open": None, "units_active": units_active}
+        if stage in tickets_mod.TERMINAL_STAGES:
             continue
         board_open += 1
         pull = row.get("pull")
@@ -844,7 +847,7 @@ def brief(
     rules_path=RULES_PATH,
     events_fn=None,
 ):
-    """Everything a fresh coordinator needs; makes no write.
+    """Everything a fresh coordinator needs; makes no write itself.
 
     `snapshot_fn` returns the host snapshot document (`snapshot.build`);
     the fleet counts and attention items are derived from its real
@@ -852,7 +855,10 @@ def brief(
     so a missing section reads unknown instead of zero. `prs_fn`
     returns the forge PRs (None when no project supplies a reader);
     only PRs waiting on the maintainer are kept. Either reader
-    returning a wrong-shaped value raises `SnapshotError`.
+    returning a wrong-shaped value raises `SnapshotError`. With
+    injected readers the call stays read-only; the production wiring
+    (`coordcli._coord_snapshot`) builds the host snapshot, which
+    stamps the registry tree-CPU watermarks like `korapy snapshot`.
     """
     lease = describe(root=root, now=now, proc=proc)
     with _journal_locked(exclusive=False, root=root):

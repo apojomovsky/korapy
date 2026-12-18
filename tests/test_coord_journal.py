@@ -406,6 +406,96 @@ class BriefFromRealSnapshotTest(unittest.TestCase):
                 prs_fn=lambda: {},
             )
 
+    def test_terminal_stages_agree_with_tickets(self):
+        from korapy import tickets as tickets_mod
+
+        self.assertTrue(set(tickets_mod.TERMINAL_STAGES) <= set(tickets_mod.STAGES))
+        self.assertIn("merged", tickets_mod.TERMINAL_STAGES)
+        doc = real_snapshot_doc()
+        merged_rows = [row for row in doc["tickets"] if row["stage"] == "merged"]
+        self.assertTrue(merged_rows)
+        fleet = coord.fleet_from_snapshot(doc)
+        open_rows = [row for row in doc["tickets"] if row["stage"] != "merged"]
+        self.assertEqual(fleet["board_open"], len(open_rows))
+
+    def test_bad_ticket_row_reads_unknown(self):
+        base = real_snapshot_doc()
+        cases = []
+        bad_stage = dict(base["tickets"][0])
+        bad_stage["stage"] = 7
+        cases.append(bad_stage)
+        unknown_stage = dict(base["tickets"][0])
+        unknown_stage["stage"] = "dropped"
+        cases.append(unknown_stage)
+        bad_pull = dict(base["tickets"][1])
+        bad_pull["pull"] = "101"
+        cases.append(bad_pull)
+        bool_pull = dict(base["tickets"][1])
+        bool_pull["pull"] = True
+        cases.append(bool_pull)
+        for bad_row in cases:
+            with self.subTest(stage=bad_row.get("stage"), pull=bad_row.get("pull")):
+                doc = dict(base)
+                doc["tickets"] = [bad_row] + base["tickets"][1:]
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertEqual(
+                    data["fleet"],
+                    {"board_open": None, "prs_open": None, "units_active": 1},
+                )
+                self.assertIn("board_open=unknown", coord.render_brief_text(data))
+
+    def test_unready_attention_panel_reads_unknown(self):
+        base = real_snapshot_doc()
+        panels = [
+            {
+                "state": "error",
+                "error": "boom",
+                "needs_decision": [],
+                "ready_to_merge": [],
+                "research": [],
+            },
+            {
+                "state": "unknown",
+                "needs_decision": "unknown",
+                "ready_to_merge": "unknown",
+                "research": "unknown",
+            },
+            {"state": "ready", "needs_decision": {}, "ready_to_merge": [], "research": []},
+            {"state": "ready", "needs_decision": ["app#7"], "ready_to_merge": [], "research": []},
+        ]
+        for panel in panels:
+            with self.subTest(state=panel.get("state")):
+                doc = dict(base)
+                doc["attention"] = panel
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertIsNone(data["attention"])
+                self.assertIn("attention: unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_pr_row_fails_closed(self):
+        with self.assertRaises(coord.SnapshotError):
+            coord.brief(
+                root=self.root,
+                now=T0,
+                snapshot_fn=real_snapshot_doc,
+                prs_fn=lambda: [{"repo": "lib", "labels": []}, "bad"],
+            )
+
+    def test_cli_snapshot_error_exits_usage(self):
+        env = mock.patch.dict(os.environ, {"KORAPY_STATE": self.root, "KORAPY_PROJECT": "demo"})
+        env.start()
+        self.addCleanup(env.stop)
+        with mock.patch.object(coordcli, "_coord_snapshot", lambda: []):
+            with mock.patch.object(coordcli, "_coord_human_prs", fake_prs):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = cli.main(["coord", "brief"])
+        self.assertEqual(code, 4)
+        self.assertIn("not a mapping", err.getvalue())
+
     def test_cli_brief_shows_real_counts(self):
         env = mock.patch.dict(os.environ, {"KORAPY_STATE": self.root, "KORAPY_PROJECT": "demo"})
         env.start()
