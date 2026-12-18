@@ -76,6 +76,17 @@ pub enum Footer {
         /// The address being tried; set before the first read.
         addr: Option<String>,
     },
+    /// The local fleet read failed, retrying with backoff: the
+    /// title and footer name what failed with the last-good age (or
+    /// the live retry countdown before the first read), never old
+    /// numbers as current. Only the direct read folds this; a dead
+    /// API never touches the fleet footer anymore.
+    DirectError {
+        /// The direct reader's failure detail.
+        detail: String,
+        /// Seconds since the last good snapshot's `now`.
+        age_s: u64,
+    },
     /// Bad answer, retrying with backoff; keeps the last-good
     /// as-of time, or the tried address before the first read. The
     /// server answered but its answer is unreadable (an undecodable
@@ -136,19 +147,10 @@ pub struct KeyState {
 pub struct App {
     /// The current screen.
     pub screen: Screen,
-    /// The last good snapshot, when one arrived.
+    /// The last good snapshot, when one arrived: always a direct
+    /// read of the local host, never a saved copy, so old numbers
+    /// can never present as current.
     pub snapshot: Option<Snapshot>,
-    /// Whether the shown snapshot is a saved copy, not live state:
-    /// a saved copy is never mistaken for live readings, so the
-    /// header labels its age and every row carries the saved mark.
-    /// The dashboard answer flow must refuse while the screen
-    /// shows a saved copy (issue #1596 tracks that wiring).
-    pub is_saved: bool,
-    /// The saved copy's build time: the shown saved age counts from
-    /// here, never from the snapshot's own `now`.
-    pub saved_built_at: Option<u64>,
-    /// The ETag of the last good snapshot, for 304s.
-    pub etag: Option<String>,
     /// The last `schema_version` seen on either route: the startup
     /// version answer and every fresh snapshot mirror it here, so a
     /// snapshot carrying a different schema emits a version re-check
@@ -837,6 +839,7 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 Some(Footer::Ok { age_s: slot, .. })
                 | Some(Footer::Down { age_s: slot, .. })
                 | Some(Footer::Slow { age_s: slot, .. })
+                | Some(Footer::DirectError { age_s: slot, .. })
                 | Some(Footer::BadSnapshot { age_s: slot, .. })
                 | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
                 _ => {}
@@ -848,6 +851,7 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 app.footer,
                 Some(Footer::Down { .. })
                     | Some(Footer::Slow { .. })
+                    | Some(Footer::DirectError { .. })
                     | Some(Footer::BadSnapshot { .. })
             ) {
                 app.retry_in_s = app.retry_in_s.saturating_sub(1);
@@ -898,18 +902,10 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             if let Some(doc) = version {
                 let check = check_version(&doc);
                 app.note_version(&doc);
-                if !was_refused && matches!(check, VersionCheck::ApiMismatch { .. }) {
-                    // A mid-run major change refuses the panes too,
-                    // not just the footer: the stored fleet data was
-                    // fetched under a compatible major and must go. A
-                    // refused major at startup drops the saved copy
-                    // the same way: refused fleet data never renders,
-                    // saved or live.
-                    app.snapshot = None;
-                    app.etag = None;
-                    app.is_saved = false;
-                    app.saved_built_at = None;
-                }
+                // A mid-run major change refuses the API-fed panes
+                // only, never the directly-read fleet: the footer
+                // carries the refusal while Home and Agents keep
+                // drawing from the host.
                 if was_refused && !matches!(check, VersionCheck::ApiMismatch { .. }) {
                     // The server was rebuilt back to a compatible
                     // major: drop the refusal and resume snapshot
@@ -1659,15 +1655,13 @@ fn timeline_fetch_for_popup(app: &mut App) -> Vec<Effect> {
         return Vec::new();
     }
     log.inflight = true;
-    log.etag = app.etag.clone();
     vec![Effect::FetchTimeline {
         repo: log.repo.clone(),
         number: log.number,
     }]
 }
 
-/// Whether the Log tab wants a (re)fetch: a newer snapshot
-/// generation refetches at once, otherwise at most every 10 s.
+/// Whether the Log tab wants a (re)fetch: at most every 10 s.
 /// Retries after a failed fetch pace like refreshes instead of
 /// hammering the route every tick. Never
 /// while a fetch is in flight: the fold restarts the pace. Never
@@ -1682,9 +1676,6 @@ fn log_fetch_due(app: &App, now_s: u64) -> bool {
     };
     if log.inflight {
         return false;
-    }
-    if log.etag != app.etag {
-        return true;
     }
     match log.fetched_at_s {
         Some(fetched) => now_s.saturating_sub(fetched) >= 10,
@@ -1769,10 +1760,10 @@ pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
     })
 }
 
-/// The send refusal for this screen, with its sentence: saved
-/// copies, dead servers and stale reads refuse, everything else
-/// answers. One function, so the key handler and the plain path
-/// can never disagree.
+/// The send refusal for this screen, with its sentence: dead
+/// servers, failed direct reads and stale reads refuse, everything
+/// else answers. One function, so the key handler and the plain
+/// path can never disagree.
 pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let age_s = app.footer_age().unwrap_or(0);
     if let Some(Footer::BadSnapshot { age_s, detail, .. }) = &app.footer {
@@ -1783,11 +1774,20 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
         let sentence = words::answer_refused_bad_snapshot(*age_s, detail);
         return Some((refusal, sentence));
     }
-    let down = matches!(&app.footer, Some(Footer::Down { .. }));
-    let refusal = popup::answer_guard(app.is_saved, age_s, down, age_s)?;
+    let down = matches!(
+        &app.footer,
+        Some(Footer::Down { .. }) | Some(Footer::DirectError { .. })
+    );
+    let refusal = popup::answer_guard(down, age_s)?;
     let sentence = match &refusal {
-        popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
-        popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(*age_s),
+        popup::AnswerRefusal::Down { age_s } => match &app.footer {
+            // A failed direct read names what failed, never a
+            // server: the fleet path holds no server to be down.
+            Some(Footer::DirectError { detail, .. }) => {
+                words::answer_refused_direct(&crate::render::clean(detail), *age_s)
+            }
+            _ => words::answer_refused_down(*age_s),
+        },
         // `answer_guard` never builds this variant (the early
         // return above owns every bad-snapshot footer), so the arm
         // carries the stored detail instead of an empty reason.
@@ -3747,6 +3747,7 @@ impl App {
             Some(Footer::Ok { age_s, .. })
             | Some(Footer::Down { age_s, .. })
             | Some(Footer::Slow { age_s, .. })
+            | Some(Footer::DirectError { age_s, .. })
             | Some(Footer::BadSnapshot { age_s, .. })
             | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
             _ => None,
@@ -3759,16 +3760,14 @@ impl App {
     /// snapshot yet counts the startup direct poll, which never
     /// stepped the worker schedule, so it reads one step back: the
     /// first failed poll names one interval, the second two,
-    /// matching the worker's walk exactly. A saved copy counts the
-    /// same way: the direct poll ran after the copy loaded, so the
-    /// copy on screen never inflates the countdown.
+    /// matching the worker's walk exactly.
     fn scheduled_retry_s(&self) -> u64 {
         if self.missed == 0 {
             return self.poll_s;
         }
         let stepped = self
             .missed
-            .saturating_sub(u32::from(self.snapshot.is_none() || self.is_saved));
+            .saturating_sub(u32::from(self.snapshot.is_none()));
         retry_interval_s(self.poll_s, stepped)
     }
 
@@ -3781,15 +3780,7 @@ impl App {
 
     /// Seconds since the snapshot's own `now`: the pure age for one
     /// tick, falling back to the carried age before the first read.
-    /// A saved copy counts from its build time instead, so the shown
-    /// age keeps counting while the copy stays on screen.
     fn as_of_age(&self, now_epoch_s: u64) -> u64 {
-        if self.is_saved {
-            return self
-                .saved_built_at
-                .map(|built| now_epoch_s.saturating_sub(built))
-                .unwrap_or_else(|| self.footer_age().unwrap_or(0));
-        }
         self.snapshot
             .as_ref()
             .and_then(|doc| doc.fleet_header.as_ref())
@@ -3839,16 +3830,19 @@ impl App {
 
     /// Fold one fetch answer into the app state. Pure: the caller
     /// performs the IO and hands the answer over. A 401 keeps its
-    /// own footer instead of the down state. A refused API major is
-    /// sticky: the snapshot is refused and the footer is kept, so the
-    /// interactive path never renders fleet data after a refusal.
-    /// Like the `Event::Fetched` arm, a fresh snapshot carrying a
+    /// own footer instead of the down state. A refused API major
+    /// keeps its footer (only the version re-check clears it) while
+    /// the directly-read fleet keeps updating beneath it, so a
+    /// refusal never blocks fleet data. A fresh snapshot carrying a
     /// schema different from the last one seen emits a version
     /// re-check, and a snapshot at the warned-about schema keeps the
     /// startup warning instead of flipping back to ok. Before any
     /// version answer arrived the first snapshot compares against
     /// the built-for schema, so down-at-startup then up at a newer
-    /// schema still re-checks instead of absorbing the change.
+    /// schema still re-checks instead of absorbing the change. A
+    /// failed direct read names what failed with the last-good age
+    /// (or the retry countdown before the first read) instead of
+    /// presenting kept rows as current.
     /// Fold a failed poll into the footer: Slow, Down and BadSnapshot share it.
     ///
     /// `template` names the variant (Slow keeps its elapsed read);
@@ -3921,28 +3915,44 @@ impl App {
         }
     }
 
-    pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) -> Vec<Effect> {
-        if matches!(self.footer, Some(Footer::ApiMismatch { .. })) {
-            return Vec::new();
+    /// Fold a failed direct read into the footer: the kept rows stay
+    /// on screen but never present as current. The footer names what
+    /// failed with the last-good age (or the live retry countdown
+    /// before the first read), and the miss streak re-arms the header
+    /// countdown like every other failed poll.
+    fn note_direct_failure(&mut self, detail: String) {
+        self.missed += 1;
+        self.arm_retry();
+        if self.snapshot.is_none() {
+            self.footer = Some(Footer::DirectError { detail, age_s: 0 });
+            return;
         }
+        // A wrong token, a schema warning, or an API refusal keeps
+        // its own sentence: a later failed poll must not flip it back.
+        let sticky = matches!(
+            self.footer,
+            Some(Footer::WrongToken)
+                | Some(Footer::SchemaWarning { .. })
+                | Some(Footer::ApiMismatch { .. })
+        );
+        if !sticky {
+            let age_s = self.footer_age().unwrap_or(0);
+            self.footer = Some(Footer::DirectError { detail, age_s });
+        }
+    }
+
+    pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) -> Vec<Effect> {
+        // No refusal gate: the fleet reads directly from the host,
+        // so a refused API major never blocks fleet data (the
+        // refusal footer stays for the API-fed panes).
         match answer {
-            Ok(SnapshotFetch::Fresh {
-                snapshot,
-                etag,
-                read_s,
-            }) => {
+            Ok(SnapshotFetch::Fresh { snapshot, read_s }) => {
                 let changed = match self.last_schema {
                     Some(seen) => seen != snapshot.schema_version,
                     None => snapshot.schema_version != BUILT_SCHEMA_VERSION,
                 };
                 self.last_schema = Some(snapshot.schema_version);
                 self.snapshot = Some(*snapshot);
-                // The first live answer replaces the saved copy with
-                // no residue: the saved mark and its build time go
-                // with the copy.
-                self.is_saved = false;
-                self.saved_built_at = None;
-                self.etag = etag;
                 self.missed = 0;
                 // The first success clears the countdown residue: the
                 // next scheduled poll is one interval out, like the
@@ -3977,9 +3987,15 @@ impl App {
                     self.search.current.min(hits.len() - 1)
                 };
                 // The header shows its own read time past 2 s, so a
-                // slow server reads as slow even on a good poll.
+                // slow read names itself even on a good poll. A
+                // refusal footer sticks: the version route said
+                // refused, and only its re-check clears it. The
+                // directly-read fleet keeps updating beneath the
+                // refusal line either way.
                 let read = if read_s > 2 { Some(read_s) } else { None };
-                if changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })) {
+                if !matches!(self.footer, Some(Footer::ApiMismatch { .. }))
+                    && (changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })))
+                {
                     self.footer = Some(Footer::Ok {
                         age_s: 0,
                         read_s: read,
@@ -3990,42 +4006,10 @@ impl App {
                     return vec![Effect::FetchVersion];
                 }
             }
-            Ok(SnapshotFetch::NotModified) => {
-                // A 304 proves the server answered: the miss streak
-                // ends here exactly like the worker's own reset, so
-                // the two counts stay in lockstep.
-                self.missed = 0;
-                self.arm_retry();
-            }
             Err(ClientError::Unauthorized) => {
                 self.missed += 1;
                 self.arm_retry();
                 self.footer = Some(Footer::WrongToken);
-            }
-            Err(ClientError::Warming) => {
-                // Warming proves the server is up: a cold down state
-                // flips back to waiting, the miss streak clears, and
-                // the next poll stays one interval out. Data keeps its
-                // footer; only the countdown restarts.
-                self.missed = 0;
-                self.arm_retry();
-                if self.snapshot.is_none()
-                    && !matches!(self.footer, Some(Footer::Waiting { .. }))
-                    && !matches!(
-                        self.footer,
-                        Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
-                    )
-                {
-                    let addr = match self.footer.clone() {
-                        Some(Footer::Down { addr, .. })
-                        | Some(Footer::Slow { addr, .. })
-                        | Some(Footer::BadSnapshot { addr, .. }) => {
-                            addr.unwrap_or_else(|| self.server_addr.clone())
-                        }
-                        _ => self.server_addr.clone(),
-                    };
-                    self.footer = Some(Footer::Waiting { addr });
-                }
             }
             Err(ClientError::Slow { elapsed_s, .. }) => {
                 self.note_unreachable(Footer::Slow {
@@ -4033,6 +4017,9 @@ impl App {
                     addr: None,
                     elapsed_s,
                 });
+            }
+            Err(ClientError::Direct(detail)) => {
+                self.note_direct_failure(detail);
             }
             Err(ClientError::BadSnapshot(detail)) => {
                 self.note_unreachable(Footer::BadSnapshot {
@@ -4062,20 +4049,25 @@ impl App {
             self.footer,
             Some(Footer::Down { .. })
                 | Some(Footer::Slow { .. })
+                | Some(Footer::DirectError { .. })
                 | Some(Footer::BadSnapshot { .. })
         );
         // Before the first success the honest empty screen names the
         // outage in the title row with the retry countdown; no toast
         // fires until live data exists to keep showing.
         let slow = matches!(self.footer, Some(Footer::Slow { .. }));
+        let direct = matches!(self.footer, Some(Footer::DirectError { .. }));
         let bad = matches!(self.footer, Some(Footer::BadSnapshot { .. }));
         if is_down && !self.was_down && self.snapshot.is_some() {
             // A slow server did answer TCP, so its toast names the
-            // slowness instead of an outage; a bad snapshot names the
-            // bad data instead of unreachable.
+            // slowness instead of an outage; a failed direct read
+            // names itself the same way, and a bad snapshot names
+            // the bad data instead of unreachable.
             self.toast = Some(popup::Toast {
                 message: if slow {
                     "server slow; retrying".to_string()
+                } else if direct {
+                    "snapshot read failed; retrying".to_string()
                 } else if bad {
                     "bad snapshot; retrying".to_string()
                 } else {
@@ -4132,24 +4124,6 @@ impl App {
             }
         }
     }
-
-    /// Apply the saved copy loaded at startup: the snapshot renders
-    /// at once with the header labelling its age, every row carrying
-    /// the saved mark. The saved copy's own poll runs right after,
-    /// and the first live answer replaces it with no residue.
-    pub fn apply_saved(&mut self, snapshot: Snapshot, built_at: u64, now_epoch_s: u64) {
-        self.snapshot = Some(snapshot);
-        self.is_saved = true;
-        self.saved_built_at = Some(built_at);
-        self.etag = None;
-        self.missed = 0;
-        self.footer = Some(Footer::Ok {
-            age_s: now_epoch_s.saturating_sub(built_at),
-            read_s: None,
-        });
-        self.arm_retry();
-        home::ensure_selection(&mut self.home, &mut self.selected, self.snapshot.as_ref());
-    }
 }
 
 #[cfg(test)]
@@ -4168,6 +4142,130 @@ mod tests {
         // against the default `--addr`.
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app
+    }
+
+    fn direct_doc_with_now(now: f64) -> Snapshot {
+        let mut doc = snapshot_with_agent("agent-a9", "repo-a", 41, "worker");
+        doc.fleet_header = Some(crate::model::FleetHeader {
+            now: Some(now),
+            ..Default::default()
+        });
+        doc.schema_version = crate::constants::BUILT_SCHEMA_VERSION;
+        doc
+    }
+
+    #[test]
+    fn direct_success_draws_the_fleet_with_no_api_contact() {
+        // The API source is absent (no version answer, no HTTP
+        // fetch): the local fleet still draws from the direct read.
+        use crate::client::SnapshotFetch;
+        let mut app = App::default();
+        app.poll_s = 5;
+        let effects = update(
+            &mut app,
+            Event::Started {
+                version: None,
+                fetch: Some(Ok(SnapshotFetch::Fresh {
+                    snapshot: Box::new(direct_doc_with_now(1000.0)),
+                    read_s: 0,
+                })),
+            },
+        );
+        assert!(effects.is_empty(), "a current schema re-checks nothing");
+        assert_eq!(app.missed, 0);
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            }),
+            "the fleet draws live with no API contact at all"
+        );
+        let rows = app.snapshot.as_ref().and_then(|doc| doc.agents.as_ref());
+        assert!(matches!(rows, Some(crate::model::Section::Data(rows)) if rows.len() == 1));
+    }
+
+    #[test]
+    fn api_failures_mid_run_leave_the_direct_fleet() {
+        // Killing the API mid-run changes nothing on screen: peek,
+        // timeline and version failures degrade their own panes, and
+        // the directly-read agent list stays put with its live footer.
+        use crate::client::SnapshotFetch;
+        let mut app = App::default();
+        app.poll_s = 5;
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(direct_doc_with_now(1000.0)),
+                read_s: 0,
+            })),
+        );
+        update(&mut app, Event::Version { version: None });
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            }),
+            "a dead version route keeps the live footer"
+        );
+        let rows = app.snapshot.as_ref().and_then(|doc| doc.agents.as_ref());
+        assert!(matches!(rows, Some(crate::model::Section::Data(rows)) if rows.len() == 1));
+    }
+
+    #[test]
+    fn direct_failure_names_what_failed_and_the_last_success() {
+        // A failed direct read keeps the kept rows but never
+        // presents them as current: the footer names the failure
+        // with the last-success age.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = App::default();
+        app.poll_s = 5;
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(direct_doc_with_now(1000.0)),
+                read_s: 0,
+            })),
+        );
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        app.note_fetch(Err(ClientError::Direct(
+            "exit 3: nothing to report".to_string(),
+        )));
+        assert_eq!(
+            app.footer,
+            Some(Footer::DirectError {
+                detail: "exit 3: nothing to report".to_string(),
+                age_s: 40,
+            }),
+            "the failure names what failed and when data last read"
+        );
+        assert_eq!(app.missed, 1);
+        let rows = app.snapshot.as_ref().and_then(|doc| doc.agents.as_ref());
+        assert!(matches!(rows, Some(crate::model::Section::Data(rows)) if rows.len() == 1));
+    }
+
+    #[test]
+    fn direct_failure_before_the_first_read_is_cold() {
+        // No snapshot yet: the failure carries no age, and the cold
+        // frame names the retry instead of an as-of line.
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.footer = Some(Footer::Waiting {
+            addr: crate::constants::DEFAULT_ADDR.to_string(),
+        });
+        app.note_fetch(Err(ClientError::Direct(
+            "korapy not found on PATH".to_string(),
+        )));
+        assert_eq!(
+            app.footer,
+            Some(Footer::DirectError {
+                detail: "korapy not found on PATH".to_string(),
+                age_s: 0,
+            })
+        );
+        assert!(app.snapshot.is_none());
     }
 
     #[test]
@@ -4717,7 +4815,6 @@ mod tests {
             })),
             ..Default::default()
         });
-        app.etag = Some("tag-1".to_string());
         assert_eq!(
             press(&mut app, "L"),
             vec![Effect::FetchTimeline {
@@ -4747,7 +4844,6 @@ mod tests {
         assert!(log.doc.is_some(), "the document folds in");
         assert!(!log.failed, "a good fetch clears the note");
         assert!(!log.inflight, "the fold releases the flight");
-        assert_eq!(log.etag.as_deref(), Some("tag-1"));
         assert_eq!(log.fetched_at_s, Some(1000));
         // A failure keeps the ladder and marks older data.
         update(&mut app, Event::Tick { now_epoch_s: 1011 });
@@ -4779,66 +4875,8 @@ mod tests {
     }
 
     #[test]
-    fn timeline_fold_keeps_the_park_generation_on_mid_flight_regen() {
-        // The fold keeps the generation the fetch went out under: a
-        // snapshot regeneration mid-flight reads as a newer
-        // generation (and refetches at once) instead of silently
-        // adopting a stale document as current.
-        use crate::model::{Section, TimelineDoc};
-        let mut app = app_with_snapshot();
-        app.snapshot = Some(crate::model::Snapshot {
-            needs_you: Some(Section::Data(crate::model::NeedsYou {
-                items: vec![crate::model::NeedsYouItem {
-                    kind: Some("decision".to_string()),
-                    ref_: Some("repo-a#38".to_string()),
-                    link: Some("#/t/repo-a/38".to_string()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })),
-            ..Default::default()
-        });
-        app.etag = Some("tag-1".to_string());
-        assert_eq!(
-            press(&mut app, "L"),
-            vec![Effect::FetchTimeline {
-                repo: "repo-a".to_string(),
-                number: 38,
-            }]
-        );
-        update(&mut app, Event::Tick { now_epoch_s: 1000 });
-        app.etag = Some("tag-2".to_string());
-        update(
-            &mut app,
-            Event::TimelineFetched {
-                repo: "repo-a".to_string(),
-                number: 38,
-                result: Ok(Some(TimelineDoc::default())),
-            },
-        );
-        assert_eq!(
-            app.popup
-                .as_ref()
-                .and_then(|pop| pop.log.as_ref())
-                .and_then(|log| log.etag.clone())
-                .as_deref(),
-            Some("tag-1"),
-            "the fold keeps the park generation"
-        );
-        assert_eq!(
-            update(&mut app, Event::Tick { now_epoch_s: 1001 }),
-            vec![Effect::FetchTimeline {
-                repo: "repo-a".to_string(),
-                number: 38,
-            }],
-            "the newer generation refetches at once"
-        );
-    }
-
-    #[test]
-    fn log_tab_paces_generation_changes_and_ten_seconds() {
-        // The beat refetches while the popup stays open: a newer
-        // snapshot generation refetches at once, otherwise at most
+    fn log_tab_paces_ten_seconds() {
+        // The beat refetches while the popup stays open, at most
         // every 10 s. A folded fetch restarts the pace.
         use crate::model::{Section, TimelineDoc};
         let mut app = app_with_snapshot();
@@ -4854,7 +4892,6 @@ mod tests {
             })),
             ..Default::default()
         });
-        app.etag = Some("tag-1".to_string());
         assert_eq!(
             press(&mut app, "L"),
             vec![Effect::FetchTimeline {
@@ -4872,19 +4909,10 @@ mod tests {
                 result: Ok(Some(TimelineDoc::default())),
             },
         );
-        // Same generation inside 10 s: quiet.
+        // Inside 10 s: quiet.
         assert_eq!(
             update(&mut app, Event::Tick { now_epoch_s: 1005 }),
             Vec::new()
-        );
-        // A newer generation refetches at once.
-        app.etag = Some("tag-2".to_string());
-        assert_eq!(
-            update(&mut app, Event::Tick { now_epoch_s: 1006 }),
-            vec![Effect::FetchTimeline {
-                repo: "repo-a".to_string(),
-                number: 38,
-            }]
         );
         update(
             &mut app,
@@ -4894,7 +4922,7 @@ mod tests {
                 result: Err(ClientError::Down("silent".to_string())),
             },
         );
-        // Same generation inside 10 s of the failed fetch: quiet.
+        // Inside 10 s of the failed fetch: quiet.
         assert_eq!(
             update(&mut app, Event::Tick { now_epoch_s: 1010 }),
             Vec::new()
@@ -5360,28 +5388,30 @@ mod tests {
     }
 
     #[test]
-    fn answer_refuses_on_a_saved_copy_and_a_dead_server() {
-        // Saved copies and dead servers refuse with a visible
-        // sentence naming why and when: the decision shown may
-        // already be answered or changed. Nothing runs.
-        for (saved, footer) in [
+    fn answer_refuses_on_a_dead_server_and_a_failed_direct_read() {
+        // Dead servers and failed direct reads refuse with a
+        // visible sentence naming why and when: the decision shown
+        // may already be answered or changed. The direct failure
+        // names what failed, never a server. Nothing runs.
+        for (footer, why, when) in [
             (
-                true,
-                Footer::Ok {
-                    age_s: 240,
-                    read_s: None,
-                },
-            ),
-            (
-                false,
                 Footer::Down {
                     age_s: 60,
                     addr: None,
                 },
+                "server down",
+                "1m",
+            ),
+            (
+                Footer::DirectError {
+                    detail: "exit 3: nothing to report".to_string(),
+                    age_s: 60,
+                },
+                "snapshot read failed (exit 3: nothing to report)",
+                "1m",
             ),
         ] {
             let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
-            app.is_saved = saved;
             app.footer = Some(footer);
             assert_eq!(press(&mut app, "1"), Vec::new());
             assert_eq!(press(&mut app, "Enter"), Vec::new());
@@ -5390,17 +5420,10 @@ mod tests {
                 .as_ref()
                 .map(|toast| toast.message.clone())
                 .unwrap_or_default();
-            if saved {
-                assert!(
-                    toast.contains("saved copy") && toast.contains("refreshing first"),
-                    "saved refusal names the copy and the refresh, got {toast:?}"
-                );
-            } else {
-                assert!(
-                    toast.contains("server down") && toast.contains("1m"),
-                    "down refusal names why and when, got {toast:?}"
-                );
-            }
+            assert!(
+                toast.contains(why) && toast.contains(when),
+                "refusal names why and when, got {toast:?}"
+            );
             assert!(app.answer_inflight.is_none(), "refused sends never run");
         }
     }
@@ -7075,7 +7098,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(crate::model::Snapshot::default()),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -7138,7 +7160,6 @@ mod tests {
                     agents: Some(Section::Data(Vec::new())),
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -7154,7 +7175,6 @@ mod tests {
                     agents: Some(Section::Data(Vec::new())),
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -7984,7 +8004,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -8004,78 +8023,31 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_copy_applies_with_its_age_and_marks_the_screen() {
-        // Startup with a valid copy: the snapshot renders at once,
-        // the screen reads saved, and the shown age counts from the
-        // copy's build time.
-        let mut app = App::default();
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        let mut snapshot = Snapshot::default();
-        snapshot.fleet_header = Some(crate::model::FleetHeader {
-            now: Some(900.0),
-            host: Some("host-1".to_string()),
-            ..Default::default()
-        });
-        app.apply_saved(snapshot, 900, 960);
-        assert!(app.is_saved, "the screen reads saved until live arrives");
-        assert_eq!(app.saved_built_at, Some(900));
-        assert_eq!(
-            app.footer,
-            Some(Footer::Ok {
-                age_s: 60,
-                read_s: None
-            })
-        );
-        assert!(app.is_saved, "the saved mark stays set while saved");
-        update(&mut app, Event::Tick { now_epoch_s: 970 });
-        assert_eq!(
-            app.footer,
-            Some(Footer::Ok {
-                age_s: 70,
-                read_s: None
-            }),
-            "the copy's age keeps counting while it stays on screen"
-        );
-    }
-
-    #[test]
-    fn a_failed_first_poll_keeps_the_saved_copy_and_a_live_one_replaces_it() {
-        // A failed first request keeps the copy on screen and flips
-        // the footer to down; the first live answer replaces it with
-        // no residue, clearing the saved mark.
+    fn a_failed_first_direct_read_is_cold_and_a_live_one_replaces_it() {
+        // A failed first direct read names the failure with the
+        // retry countdown; the first live answer replaces it with
+        // the live footer.
         use crate::client::{ClientError, SnapshotFetch};
         let mut app = App::default();
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app.poll_s = 5;
-        let mut snapshot = Snapshot::default();
-        snapshot.fleet_header = Some(crate::model::FleetHeader {
-            now: Some(900.0),
-            host: Some("host-1".to_string()),
-            ..Default::default()
+        app.footer = Some(Footer::Waiting {
+            addr: crate::constants::DEFAULT_ADDR.to_string(),
         });
-        app.apply_saved(snapshot, 900, 960);
-        app.note_fetch(Err(ClientError::Down("refused".to_string())));
-        assert!(app.is_saved, "a failed poll keeps the saved copy");
+        app.note_fetch(Err(ClientError::Direct(
+            "korapy not found on PATH".to_string(),
+        )));
+        assert!(app.snapshot.is_none(), "no rows before the first read");
         assert!(
-            app.snapshot.as_ref().is_some_and(|doc| doc
-                .fleet_header
-                .as_ref()
-                .is_some_and(|header| header.host.as_deref() == Some("host-1"))),
-            "a failed first request keeps the copy on screen"
-        );
-        assert!(
-            matches!(app.footer, Some(Footer::Down { .. })),
-            "a failed first request adds the down sentence, got {:?}",
+            matches!(app.footer, Some(Footer::DirectError { .. })),
+            "a failed first read names the failure, got {:?}",
             app.footer
         );
         assert_eq!(app.retry_in_s, 5, "the first miss names one interval");
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
-        assert!(!app.is_saved, "the first live answer clears the saved mark");
-        assert_eq!(app.saved_built_at, None);
         assert_eq!(
             app.footer,
             Some(Footer::Ok {
@@ -8086,94 +8058,107 @@ mod tests {
     }
 
     #[test]
-    fn an_hour_old_snapshot_restarts_labelled_1h() {
-        // The restart path: the copy the writer stamped an hour
-        // back loads the way startup loads it, applies, and the
-        // header reads `saved copy, 1h` (the data's age, never
-        // `just now`).
-        let built_at: u64 = 1_700_000_000;
-        let now = built_at + 3600;
-        let snapshot = Snapshot {
-            fleet_header: Some(crate::model::FleetHeader {
-                now: Some(built_at as f64),
-                host: Some("host-1".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let body = serde_json::to_value(&snapshot).expect("snapshot serializes");
-        let root = std::env::temp_dir().join(format!("korapy-restart-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let env = crate::saved::Env {
-            korapy_cache: Some(root.to_str().unwrap().to_string()),
-            ..crate::saved::Env::default()
-        };
-        crate::saved::write("127.0.0.1:8420", &env, &body, built_at).expect("write lands");
-        let (back, at) =
-            crate::saved::load("127.0.0.1:8420", &env, now, false).expect("the copy loads");
-        let mut app = App::default();
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.apply_saved(back, at, now);
-        assert!(app.is_saved);
-        assert_eq!(crate::render::saved_title(&app), "host-1  saved copy, 1h");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn yank_still_copies_on_a_saved_screen() {
-        // `y` works while the screen shows the saved copy: the
-        // ticket requires it, so a future liveness gate must not
-        // swallow it.
+    fn yank_still_copies_on_a_direct_failure_screen() {
+        // `y` works while the screen shows a failed direct read:
+        // the failure sentence must not swallow it.
         use crate::model::Section;
         let mut app = App::default();
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.apply_saved(
-            Snapshot {
-                needs_you: Some(Section::Data(crate::model::NeedsYou {
-                    items: vec![crate::model::NeedsYouItem {
-                        kind: Some("decision".to_string()),
-                        ref_: Some("repo-a#38".to_string()),
-                        link: Some("#/t/repo-a/38".to_string()),
-                        ..Default::default()
-                    }],
+        app.snapshot = Some(Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
                     ..Default::default()
-                })),
+                }],
                 ..Default::default()
-            },
-            900,
-            960,
-        );
-        assert!(app.is_saved, "the screen reads saved");
+            })),
+            ..Default::default()
+        });
+        app.footer = Some(Footer::DirectError {
+            detail: "exit 3: nothing to report".to_string(),
+            age_s: 40,
+        });
         assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank(
                 "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
             )],
-            "`y` copies on a saved screen exactly like on a live one"
+            "`y` copies on a failure screen exactly like on a live one"
+        );
+    }
+
+    #[test]
+    fn a_direct_refusal_masks_a_pasted_credential() {
+        // The refusal sentence and the popup toast share one
+        // builder: a provider credential in the failure detail
+        // masks to the marker there exactly like on the title and
+        // footer lines. The token stays built, never literal.
+        let leaked = [["gh", "p_"].join(""), "abcDEF1234567890".to_string()].join("");
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::DirectError {
+            detail: format!("exit 3: {leaked}"),
+            age_s: 40,
+        });
+        let (_, sentence) = refusal_for(&app).expect("a failed direct read refuses answers");
+        assert!(
+            sentence.contains("[redacted]") && !sentence.contains("abcDEF1234567890"),
+            "the refusal masks the credential, got {sentence:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_direct_poll_keeps_the_api_refusal_footer() {
+        // The refusal names the API-fed panes, not the fleet: one
+        // transient direct failure must not replace it with the
+        // direct-error sentence. The miss streak still advances so
+        // the retry countdown re-arms.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.poll_s = 5;
+        app.snapshot = Some(Snapshot::default());
+        app.footer = Some(Footer::ApiMismatch {
+            line: "API v99 refused.".to_string(),
+        });
+        app.note_fetch(Err(ClientError::Direct(
+            "korapy not found on PATH".to_string(),
+        )));
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "the refusal survives a failed direct poll, got {:?}",
+            app.footer
+        );
+        assert_eq!(app.missed, 1, "the miss streak still advances");
+        assert!(
+            app.snapshot.is_some(),
+            "a failed poll keeps the last good data"
+        );
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            read_s: 0,
+        }));
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "a good direct poll keeps the refusal too, got {:?}",
+            app.footer
         );
     }
 
     #[test]
     fn the_startup_event_folds_both_answers_in_poll_order() {
         // The probe's one event carries the version check and the
-        // first snapshot poll: a saved copy on screen is replaced by
-        // the live answer in a single fold, with no intermediate
-        // frame between them.
+        // first direct read: the live answer lands in a single fold,
+        // with no intermediate frame between them.
         use crate::client::{ClientError, SnapshotFetch};
         use crate::model::VersionDoc;
         let mut app = App::default();
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app.poll_s = 5;
-        let mut snapshot = Snapshot::default();
-        snapshot.fleet_header = Some(crate::model::FleetHeader {
-            now: Some(900.0),
-            host: Some("host-1".to_string()),
-            ..Default::default()
-        });
-        app.apply_saved(snapshot, 900, 960);
         let live = SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         };
         update(
@@ -8186,18 +8171,16 @@ mod tests {
                 fetch: Some(Ok(live)),
             },
         );
-        assert!(!app.is_saved, "the startup answers clear the saved mark");
-        assert_eq!(app.saved_built_at, None);
         assert!(
             matches!(app.footer, Some(Footer::Ok { .. })),
             "the startup answers land the live footer, got {:?}",
             app.footer
         );
-        // A refused major arrives the same way but skips the poll:
-        // the saved copy goes with the refusal, like the direct path.
+        // A refused major arrives the same way but never blocks the
+        // direct read: the fleet lands while the footer refuses the
+        // API-fed panes.
         let mut refused = App::default();
         refused.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        refused.apply_saved(Snapshot::default(), 900, 960);
         update(
             &mut refused,
             Event::Started {
@@ -8205,11 +8188,16 @@ mod tests {
                     api: crate::constants::BUILT_API_VERSION + 1,
                     schema_version: crate::constants::BUILT_SCHEMA_VERSION,
                 }),
-                fetch: None,
+                fetch: Some(Ok(SnapshotFetch::Fresh {
+                    snapshot: Box::new(Snapshot::default()),
+                    read_s: 0,
+                })),
             },
         );
-        assert!(refused.snapshot.is_none(), "a refusal drops fleet data");
-        assert!(!refused.is_saved, "a refusal drops the saved mark");
+        assert!(
+            refused.snapshot.is_some(),
+            "a refusal never drops directly-read fleet data"
+        );
         assert!(
             matches!(refused.footer, Some(Footer::ApiMismatch { .. })),
             "a refusal lands the refusal footer, got {:?}",
@@ -8260,7 +8248,6 @@ mod tests {
         assert_eq!(app.missed, 1);
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -8370,30 +8357,11 @@ mod tests {
     }
 
     #[test]
-    fn a_warming_server_keeps_waiting_instead_of_reading_down() {
-        use crate::client::ClientError;
-        let mut app = App::default();
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.footer = Some(Footer::Waiting {
-            addr: app.server_addr.clone(),
-        });
-        app.note_fetch(Err(ClientError::Warming));
-        assert_eq!(
-            app.footer,
-            Some(Footer::Waiting {
-                addr: crate::constants::DEFAULT_ADDR.to_string(),
-            })
-        );
-        assert_eq!(app.missed, 0);
-    }
-
-    #[test]
     fn a_slow_read_over_two_seconds_rides_the_ok_footer() {
         use crate::client::SnapshotFetch;
         let mut app = app_with_snapshot();
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 3,
         }));
         assert_eq!(
@@ -8405,7 +8373,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -8960,7 +8927,6 @@ mod tests {
             String::new(),
             "",
             &app.peek,
-            false,
         );
         let title = frame.lines.iter().position(|line| line.contains("Peek: "));
         match title {
@@ -9461,7 +9427,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(snapshot_with_agent("agent-other", "repo-b", 7, "worker")),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10156,7 +10121,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_is_sticky_against_later_snapshots() {
+    fn a_refusal_keeps_its_footer_while_later_snapshots_land() {
         use crate::client::SnapshotFetch;
         let mut app = App::default();
         app.footer = Some(Footer::ApiMismatch {
@@ -10164,10 +10129,12 @@ mod tests {
         });
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
-        assert!(app.snapshot.is_none(), "refused fleet data is never stored");
+        assert!(
+            app.snapshot.is_some(),
+            "directly-read fleet data lands beneath a refusal"
+        );
         assert!(
             matches!(app.footer, Some(Footer::ApiMismatch { .. })),
             "the refusal footer survives a later poll"
@@ -10176,11 +10143,13 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(Snapshot::default()),
-                etag: None,
                 read_s: 0,
             })),
         );
-        assert!(app.snapshot.is_none(), "worker answers are refused too");
+        assert!(
+            app.snapshot.is_some(),
+            "worker answers land beneath a refusal too"
+        );
         assert!(
             matches!(app.footer, Some(Footer::ApiMismatch { .. })),
             "the refusal footer survives a worker poll"
@@ -10204,7 +10173,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10217,7 +10185,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10231,7 +10198,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10255,7 +10221,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -10281,7 +10246,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(quiet, Vec::new());
@@ -10313,7 +10277,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -10334,7 +10297,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(again, vec![Effect::FetchVersion]);
@@ -10365,7 +10327,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             Vec::new()
@@ -10380,7 +10341,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             Vec::new(),
@@ -10399,7 +10359,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             vec![Effect::FetchVersion]
@@ -10416,7 +10375,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             vec![Effect::FetchVersion],
@@ -10490,16 +10448,12 @@ mod tests {
     }
 
     #[test]
-    fn a_401_keeps_its_own_footer_and_a_304_keeps_the_screen() {
+    fn a_401_keeps_its_own_footer() {
         use crate::client::ClientError;
-        use crate::client::SnapshotFetch;
         let mut app = app_with_snapshot();
         app.note_fetch(Err(ClientError::Unauthorized));
         assert_eq!(app.footer, Some(Footer::WrongToken));
         assert!(app.snapshot.is_some());
-        app.note_fetch(Ok(SnapshotFetch::NotModified));
-        assert!(app.snapshot.is_some());
-        assert_eq!(app.footer, Some(Footer::WrongToken));
         let mut plain = app_with_snapshot();
         plain.note_fetch(Err(ClientError::Down("boom".to_string())));
         assert!(matches!(plain.footer, Some(Footer::Down { .. })));
@@ -10575,7 +10529,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -10656,7 +10609,6 @@ mod tests {
         // The first success clears the sentence with no residue.
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -10723,24 +10675,6 @@ mod tests {
     }
 
     #[test]
-    fn a_304_ends_the_miss_streak_like_the_worker() {
-        use crate::client::{ClientError, SnapshotFetch};
-        // A 304 proves the server answered: the streak ends here
-        // exactly like the worker's own reset, so the two counts
-        // stay in lockstep and the next poll rides the bare
-        // interval again.
-        let mut app = app_with_snapshot();
-        app.poll_s = 5;
-        app.note_fetch(Err(ClientError::Down("boom".to_string())));
-        app.note_fetch(Err(ClientError::Down("boom".to_string())));
-        assert_eq!(app.missed, 2);
-        app.note_fetch(Ok(SnapshotFetch::NotModified));
-        assert_eq!(app.missed, 0, "a 304 ends the streak");
-        assert_eq!(app.retry_in_s, 5, "the next poll rides the bare interval");
-        assert!(app.snapshot.is_some(), "a 304 keeps the panes");
-    }
-
-    #[test]
     fn a_direct_poll_keeps_the_startup_schema_warning() {
         use crate::client::SnapshotFetch;
         use crate::model::VersionDoc;
@@ -10757,7 +10691,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(effects, Vec::new());
@@ -10773,7 +10706,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 2,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -10794,7 +10726,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10826,7 +10757,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
@@ -10845,7 +10775,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             Vec::new()
@@ -11135,7 +11064,6 @@ mod tests {
         };
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(small),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(app.search.current, 0);
@@ -11434,10 +11362,9 @@ mod tests {
     }
 
     #[test]
-    fn a_mid_run_api_major_change_clears_the_panes() {
+    fn a_mid_run_api_major_change_keeps_the_directly_read_panes() {
         use crate::model::VersionDoc;
         let mut app = app_with_snapshot();
-        app.etag = Some("abc".to_string());
         app.last_schema = Some(BUILT_SCHEMA_VERSION);
         update(
             &mut app,
@@ -11450,9 +11377,8 @@ mod tests {
         );
         assert!(matches!(app.footer, Some(Footer::ApiMismatch { .. })));
         assert!(
-            app.snapshot.is_none(),
-            "refused fleet data leaves the panes"
+            app.snapshot.is_some(),
+            "a refusal never drops directly-read fleet data"
         );
-        assert!(app.etag.is_none(), "the refused tag is dropped too");
     }
 }

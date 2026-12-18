@@ -1,8 +1,11 @@
 # korapy-tui
 
-A read-only terminal dashboard for `korapy serve`, designed in
-`docs/20-tui-dashboard.md`. It polls `GET /v1/snapshot` on loopback,
-formats only what the snapshot sends, and quits from Home with `q`.
+A read-only terminal dashboard for the local fleet, designed
+in `docs/20-tui-dashboard.md`. Home and Agents read
+`korapy snapshot --json` directly on a worker thread, never the
+dashboard API (stopping or crashing the API changes nothing on
+screen); peek, timeline and version still read the loopback API.
+It quits from Home with `q`.
 It sends only GET requests, except the `y` copy path named in
 `docs/20-tui-dashboard.md` section 2.1. The full key map
 lives in `docs/20-tui-dashboard.md` section 3; press `?` in the TUI
@@ -84,8 +87,8 @@ legend.
 
 - `--plain` (or a stdout that is not a tty) prints the Home view once
   as plain lines, with no hint bar, and exits: 0 with data, 3 when
-  the server is unreachable or its answer is unreadable.
-  `--plain agents` prints the Agents
+  the direct read fails (naming what failed with the retry
+  countdown). `--plain agents` prints the Agents
   table instead, with lowercase heads and uncut values.
   `--plain log <ref>` prints one ticket's Log ladder (a header
   line, the `now:` line and the table) with the now step bold, 1
@@ -95,8 +98,8 @@ legend.
   `--plain choices <ref>` prints one decision's answer choices
   once (its numbered options with the recommended mark, the
   discuss and own-answer rows, and who would act on an answer),
-  refusing with a sentence on a saved copy, a dead server or a
-  stale read.
+  refusing with a sentence on a failed direct read, a dead server
+  or a stale read.
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
@@ -152,23 +155,27 @@ prompt row stays clear. Every status line fits in 80
 columns with a normal URL; a longer URL truncates at the draw
 layer, never the verdict words. The same copying notes live in
 the `?` help overlay. The payload is exactly the shown URL,
-bounded at 100 KB, and `tmux` is the one subprocess binary the
-TUI runs (see `docs/20-tui-dashboard.md`, section 2.1).
+bounded at 100 KB, and `tmux`, `korapy answer` and
+`korapy snapshot` are the three subprocess shapes the TUI runs
+(two binaries: `tmux` and `korapy`; see
+`docs/20-tui-dashboard.md`, section 2.1).
 
 ## Flags
 
 Every flag, as `korapy-tui --help` prints:
 
 ```text
-korapy-tui: the read-only terminal dashboard for `korapy serve`
+korapy-tui: the read-only terminal dashboard for the local fleet
+The fleet reads `korapy snapshot --json` directly, never the
+dashboard API; the API serves peek, timeline and version only.
 
 Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek | choices <ref>]
                    [--theme dark|light|auto] [--color auto|16|256|truecolor]
-                   [--no-saved-copy] [--verbose] [--version] [--help]
+                   [--version] [--help]
 
 Flags:
-  --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
-  --poll-s SECS     snapshot poll interval in seconds (default 5)
+  --addr HOST:PORT  the loopback server for peek, timeline and version (default 127.0.0.1:8420)
+  --poll-s SECS     direct snapshot poll interval in seconds (default 5)
   --connect-timeout-s SECS  connect timeout in seconds (default 3)
   --read-timeout-s SECS    read timeout in seconds (default 5)
   --plain           print once as plain lines and exit (Home, the
@@ -190,30 +197,26 @@ Flags:
   --color auto|16|256|truecolor
                     colour depth (default auto: 16 named colours,
                     truecolor on COLORTERM=truecolor or 24bit)
-  --no-saved-copy   never read or write the saved copy
-  --verbose         one debug line per ignored saved copy
   --version         print the crate version and the built-for pair
   --help            print this help and exit
+
+Direct reads: Home and Agents poll `korapy snapshot --json` on
+the worker thread every poll interval, so stopping or crashing
+the API changes nothing on screen. A failed read names what
+failed with the last-good age, never old numbers as current.
 ```
 
-## Saved copies
+## Direct reads
 
-After every good snapshot the TUI writes one saved copy per server
-address (`--addr`) under the cache dir, owner-only (the file `0600`,
-its directory `0700`), atomically and at most once every 10 seconds.
-At start, before the first request, a valid copy for this address
-renders at once with the header showing `saved copy, <age>` in place
-of `data as of ...`, and every pane title carries the `(saved)` mark;
-the first live answer replaces it with no residue, while a failed
-first request keeps it and adds the down sentence with the retry
-countdown (the slow sentence with the elapsed read when the build
-outlasts the read timeout). `Enter` on a Decision shows the popup
-and `y` still works; the dashboard answer
-flow must refuse while the copy shows (issue #1596 tracks that wiring),
-and `r` refetches at once. Pass `--no-saved-copy` (or set `KORAPY_TUI_NO_SAVED_COPY=1`,
-for shared machines) and the TUI neither reads nor writes the file.
-`korapy doctor` checks the saved-copy directory and file modes with
-its `tui-saved-copy` row.
+Home and Agents poll `korapy snapshot --json` on the worker
+thread every poll interval (`--poll-s`, default 5 s), so stopping
+or crashing the API changes nothing on screen. A failed read
+never presents old numbers as current: the title and footer name
+what failed with the last-good age (`Snapshot read failed
+(<detail>); showing data from 40s.`), or the retry countdown
+before the first read. The TUI keeps no saved copy: every number
+on screen is a direct read of the local host. `r` refetches at
+once.
 
 ## Build
 

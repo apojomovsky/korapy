@@ -314,7 +314,9 @@ HOST_ONLY_READS: dict[str, str] = {}
 #: `", "` joins display words (the header counts), `"  "` joins the
 #: bottom-border labels, `" | "` joins the header count clauses;
 #: none reads a path.
-KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n", ", ", " | ", "/"}
+#: `"korapy"` names the fake binary the snapshot-seam tests write
+#: into a temp dir (never a repo read).
+KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n", ", ", " | ", "/", "korapy"}
 
 JOIN_ARG = re.compile(r'\.join\("([^"]+)"\)')
 REPO_PATH_LITERAL = re.compile(r'"((?:src|docs)/[^"\s]+)"')
@@ -766,31 +768,32 @@ class TuiBuiltFor(unittest.TestCase):
 class TuiSavedCopy(unittest.TestCase):
     """One fact, one place: the saved-copy location lives in `paths`.
 
-    The Rust copy (`tui/src/saved.rs`) mirrors the resolver
-    (`KORAPY_CACHE`, `XDG_CACHE_HOME`, the `korapy` suffix) and the
-    file shape; a rename on either side fails here instead of
-    splitting the copies across two directories.
+    The TUI no longer reads or writes saved copies (Home and Agents
+    read the local fleet directly), so there is no Rust copy left to
+    mirror: `tui/src/saved.rs` is gone. The `paths` helpers stay for
+    `korapy doctor`, whose `tui-saved-copy` row still checks the
+    directory and file modes of copies older versions wrote.
     """
 
-    def _rust_const(self, name):
-        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
-        match = re.search(rf'pub const {name}\s*:\s*[^=]+=\s*"([^"]+)"', text)
-        self.assertIsNotNone(match, f"{name} missing in saved.rs")
-        assert match is not None
-        return match.group(1)
+    def test_no_rust_source_touches_a_saved_copy(self):
+        for path in sorted((ROOT / "tui" / "src").rglob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "is_saved",
+                text,
+                f"{path.name} still feeds a saved copy into the fleet view",
+            )
+            self.assertNotIn(
+                "SAVED_COPY",
+                text,
+                f"{path.name} still names the removed saved-copy words",
+            )
+        self.assertFalse(
+            (ROOT / "tui" / "src" / "saved.rs").exists(),
+            "the removed saved-copy module is back",
+        )
 
-    def test_the_rust_copy_lives_under_the_python_cache_dir(self):
-        from korapy import paths
-
-        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
-        for var in ("KORAPY_CACHE", "XDG_CACHE_HOME"):
-            self.assertIn(f'"{var}"', text, f"saved.rs no longer resolves {var}")
-        self.assertIn('korapy"', text, "saved.rs no longer carries the korapy suffix")
-        self.assertEqual(self._rust_const("SUBDIR"), paths.TUI_SAVED_COPY_DIRNAME)
-        self.assertEqual(self._rust_const("PREFIX"), paths.TUI_SAVED_COPY_PREFIX)
-        self.assertEqual(self._rust_const("NO_SAVED_COPY_ENV"), "KORAPY_TUI_NO_SAVED_COPY")
-
-    def test_the_rust_and_python_file_names_agree(self):
+    def test_saved_copy_paths_stay_inside_the_cache_dir(self):
         from korapy import paths
 
         env = {"KORAPY_CACHE": "/o/cache"}
@@ -801,12 +804,8 @@ class TuiSavedCopy(unittest.TestCase):
                 f"{addr} escapes the saved-copy dir: {expected}",
             )
             self.assertTrue(expected.endswith(".json"))
-        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
-        self.assertIn("5 * 1024 * 1024", text, "the 5 MB cap moved")
-        self.assertIn("7 * 24 * 3600", text, "the 7-day ignore moved")
-        self.assertIn("WRITE_THROTTLE_S: u64 = 10", text, "the 10 s throttle moved")
 
-    def test_both_resolvers_build_byte_identical_paths(self):
+    def test_the_python_resolver_builds_stable_paths(self):
         from korapy import paths
 
         cases = (
@@ -850,26 +849,19 @@ class TuiSavedCopy(unittest.TestCase):
                 del os.environ["HOME"]
             else:
                 os.environ["HOME"] = old_home
-        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
-        for expected in (case[2] for case in cases):
-            self.assertIn(expected, text, f"rust no longer builds {expected}; see saved.rs")
 
     def test_a_relative_override_is_an_error_not_a_fallback(self):
         from korapy import paths
 
         with self.assertRaises(paths.PathError):
             paths.tui_saved_copy_path("127.0.0.1:8420", {"KORAPY_CACHE": "relative/dir"})
-        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
-        self.assertIn("override_refused", text, "rust must refuse the override, not fall through")
 
-    def test_home_unset_is_a_pinned_difference(self):
-        """With HOME unset the two sides deliberately disagree, fail-safe.
+    def test_home_unset_still_resolves(self):
+        """With HOME unset python still resolves, fail-safe.
 
         Python expands the `~/.cache` default through the passwd
-        fallback, so it still resolves a dir; the Rust copy resolves
-        to no base and skips the copy entirely. Either direction is
-        safe (never a relative surprise), and this test pins the
-        difference so a future edit cannot silently reunite them.
+        fallback, so it still resolves an absolute dir (never a
+        relative surprise) for the doctor check.
         """
         from korapy import paths
 
@@ -884,12 +876,6 @@ class TuiSavedCopy(unittest.TestCase):
         finally:
             if old_home is not None:
                 os.environ["HOME"] = old_home
-        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
-        self.assertIn(
-            "No HOME means no base",
-            text,
-            "rust must pin skipping the copy without HOME",
-        )
 
 
 class TuiDrafts(unittest.TestCase):

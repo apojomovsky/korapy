@@ -263,13 +263,11 @@ fn scrub_home_paths(text: &str) -> String {
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
-/// 1 Hz ticker keeps in the footer, and the slow read past 2 s. A
-/// saved copy labels its age instead, so the line never passes for
-/// live data.
+/// 1 Hz ticker keeps in the footer, and the slow read past 2 s. The
+/// fleet always reads directly from the host, so the line never
+/// passes old numbers for live data: a failed direct read names
+/// its failure through `down_sentence` instead.
 fn as_of_line(app: &App) -> String {
-    if app.is_saved {
-        return saved_title(app);
-    }
     title_for(
         app.snapshot.as_ref(),
         app.footer_age().unwrap_or(0),
@@ -277,120 +275,19 @@ fn as_of_line(app: &App) -> String {
     )
 }
 
-/// The saved-copy title: the host plus the saved label in place of
-/// `data as of ...`, so the saved copy reads as a saved reading on
-/// every surface that names the as-of line.
-pub(crate) fn saved_title(app: &App) -> String {
-    let host = app
-        .snapshot
-        .as_ref()
-        .and_then(|doc| doc.fleet_header.as_ref())
-        .map(|header| clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)))
-        .unwrap_or_else(|| words::UNKNOWN_HOST.to_string());
-    format!(
-        "{host}  {}",
-        words::saved_copy_line(app.footer_age().unwrap_or(0))
-    )
-}
-
-/// The outage sentence for a saved screen, if the server is out:
-/// the existing down sentence with the retry countdown, or the
-/// slow sentence with the elapsed read when the build outlasts the
-/// read timeout. Home prints it below the saved title; the footer
-/// and agent views pair it with the saved line through
-/// `down_sentence`, so every surface names the same sentence.
-fn saved_outage_sentence(app: &App) -> Option<String> {
-    match &app.footer {
-        // A saved copy behind an unreadable answer names the
-        // answered-but-unreadable sentence with its reason (the
-        // `down_sentence` saved prefix adds the copy age beside
-        // it), so days-old data never passes for a live view.
-        Some(Footer::BadSnapshot { detail, .. }) => Some(words::bad_snapshot_at_line(
-            &clean(&app.server_addr),
-            app.retry_in_s.max(1),
-            detail,
-        )),
-        Some(Footer::Down { .. }) => Some(words::cannot_reach_at_line(
-            &clean(&app.server_addr),
-            app.retry_in_s.max(1),
-        )),
-        Some(Footer::Slow { elapsed_s, .. }) => {
-            let age_s = app.footer_age().unwrap_or(0);
-            Some(words::slow_line(&words::compact_age(age_s), *elapsed_s))
-        }
-        _ => None,
-    }
-}
-
-/// Mark the Home frame as a saved reading: the header title names
-/// the saved copy and its age, and the Needs-you, Running-now and
-/// Limits titles carry the saved mark, so every row reads as a saved
-/// reading. A failed or timed-out first request adds the outage
-/// sentence below the saved title, so the copy on screen never
-/// passes for live state. The peek pane stays live (it fetches on
-/// its own cadence), so it carries no mark.
-pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
-    if !frame.header.is_empty() {
-        // The header carries its tone inside the line (not in a
-        // parallel array), so the saved title keeps the title's own
-        // tone and resets the rest, exactly what a fresh plain line
-        // would read as.
-        let tone = frame.header[0].tone;
-        frame.header[0] = crate::home::HeaderLine::plain(saved_title(app), tone);
-    }
-    if let Some(sentence) = saved_outage_sentence(app) {
-        frame
-            .header
-            .push(crate::home::HeaderLine::plain(sentence, Tone::Err));
-    }
-    // The titles the frame draws live in the body halves (a title
-    // overlaid on its table border); the legacy title fields name
-    // the same text. Mark each Needs, Running and Limits title in
-    // place, so the count survives beside the mark and an overlong
-    // row still truncates instead of widening. The peek pane stays
-    // live, so it carries no mark.
-    let marks = [
-        (crate::home::TableTag::Needs, frame.needs_title.clone()),
-        (crate::home::TableTag::Agents, frame.agents_title.clone()),
-        (crate::home::TableTag::Limits, frame.limits_title.clone()),
-    ];
-    for line in &mut frame.body {
-        for half in &mut line.halves {
-            if half.role != crate::home::LineRole::Title {
-                continue;
-            }
-            for (tag, title) in &marks {
-                if half.table == *tag && !title.is_empty() {
-                    let marked = format!("{title} ({})", words::SAVED_MARK);
-                    half.text = half.text.replacen(title.as_str(), &marked, 1);
-                }
-            }
-        }
-    }
-}
-
-/// The down or slow sentence for the app state, if the server is
-/// out: the one sentence every surface names, so Home, the agent
-/// view and `--plain` can never disagree. Before the first read it
-/// names the tried address and the live retry countdown; after that
-/// it names the last-good age beside the elapsed read for slow.
+/// The down, slow or direct-failure sentence for the app state: the
+/// one sentence every surface names, so Home, the agent view and
+/// `--plain` can never disagree. Before the first read it names the
+/// tried address and the live retry countdown (or the direct
+/// failure and its countdown); after that it names the last-good
+/// age beside the elapsed read for slow, or what failed beside the
+/// last-good age for a failed direct read.
 pub(crate) fn down_sentence(app: &App) -> Option<String> {
-    // A failed first request keeps the saved copy on screen and adds
-    // the outage sentence below the saved line, so the copy never
-    // passes for live data while out: the existing down sentence
-    // with the retry countdown, or the slow sentence with the
-    // elapsed read for a timed-out first request (the 8 s build
-    // past the 5 s read timeout). The countdown names the worker's
-    // live retry, and the age keeps counting on the 1 Hz beat.
-    if app.is_saved {
-        if let Some(sentence) = saved_outage_sentence(app) {
-            return Some(format!(
-                "{}  {sentence}",
-                words::saved_copy_line(app.footer_age().unwrap_or(0))
-            ));
-        }
-        return None;
-    }
+    // A failed direct read keeps the kept rows on screen but names
+    // what failed: the last-good age beside the failure once data
+    // read, the live retry countdown before the first read. The
+    // countdown names the worker's live retry, and the age keeps
+    // counting on the 1 Hz beat.
     match &app.footer {
         Some(Footer::Slow {
             addr: Some(addr),
@@ -415,6 +312,13 @@ pub(crate) fn down_sentence(app: &App) -> Option<String> {
         )),
         Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
         Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::compact_age(*age_s))),
+        Some(Footer::DirectError { detail, .. }) if app.snapshot.is_none() => Some(
+            words::direct_failed_cold_line(&clean(detail), app.retry_in_s.max(1)),
+        ),
+        Some(Footer::DirectError { detail, age_s }) => Some(words::direct_failed_line(
+            &clean(detail),
+            &words::compact_age(*age_s),
+        )),
         Some(Footer::BadSnapshot {
             addr: Some(addr),
             detail,
@@ -467,11 +371,21 @@ pub enum Outage<'a> {
         /// The tried address and retry countdown before the first read.
         cold: Option<(&'a str, u64)>,
     },
+    /// The direct read failed; cold as above. The address slot stays
+    /// empty (the read is local), so the cold line names the retry
+    /// from the shared tuple and never an address.
+    Direct {
+        /// The direct reader's failure detail.
+        detail: &'a str,
+        /// The retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+    },
 }
 
 impl<'a> Outage<'a> {
     /// The outage a footer reads as: slow keeps its elapsed time, ok
-    /// keeps its slow read, everything else reads live or down.
+    /// keeps its slow read, a failed direct read keeps its detail,
+    /// everything else reads live or down.
     /// One value travels from the footer to every title instead of a
     /// bool plus a cold tuple, so a new state can never split the
     /// header from the footer.
@@ -486,6 +400,10 @@ impl<'a> Outage<'a> {
                 reason: Some(detail.as_str()),
             },
             Some(crate::app::Footer::Down { .. }) => Outage::Down { cold },
+            Some(crate::app::Footer::DirectError { detail, .. }) => Outage::Direct {
+                detail: detail.as_str(),
+                cold,
+            },
             Some(crate::app::Footer::Ok { read_s, .. }) => Outage::Live { read_s: *read_s },
             _ => Outage::Live { read_s: None },
         }
@@ -502,6 +420,7 @@ impl<'a> Outage<'a> {
             Outage::Live { .. } => None,
             Outage::Down { cold }
             | Outage::Slow { cold, .. }
+            | Outage::Direct { cold, .. }
             | Outage::BadSnapshot { cold, .. } => cold,
         }
     }
@@ -539,6 +458,12 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                         words::slow_line(&words::compact_age(age_s), elapsed_s)
                     );
                 }
+                Outage::Direct { detail, .. } => {
+                    return format!(
+                        "{host}  {}",
+                        words::direct_failed_line(&clean(detail), &words::compact_age(age_s))
+                    );
+                }
                 Outage::Live { .. } => {}
             }
             match &doc.fleet_header {
@@ -572,6 +497,13 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 cold: Some((addr, retry_s)),
             } => words::cannot_reach_at_line(&clean(addr), retry_s.max(1)),
             Outage::Down { cold: None } => words::down_line(words::NEVER),
+            Outage::Direct {
+                detail,
+                cold: Some((_, retry_s)),
+            } => words::direct_failed_cold_line(&clean(detail), retry_s.max(1)),
+            Outage::Direct { detail, cold: None } => {
+                words::direct_failed_cold_line(&clean(detail), 1)
+            }
             Outage::BadSnapshot {
                 cold: Some((addr, retry_s)),
                 reason,
@@ -586,9 +518,11 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
 
 /// The footer line: every sticky state reaches the screen. Waiting
 /// names the address it is trying; down names the last-good age (or
-/// `never` before the first read); the schema warning keeps the
-/// as-of line beside the warning; the API refusal shows its line
-/// only, never the refused data.
+/// `never` before the first read); a failed direct read names what
+/// failed with the last-good age (or the retry countdown before the
+/// first read); the schema warning keeps the as-of line beside the
+/// warning; the API refusal shows its line only, never the
+/// API-fed data.
 pub fn footer_line(app: &App) -> String {
     match &app.footer {
         // The address is operator config, not screen text: it runs
@@ -599,6 +533,9 @@ pub fn footer_line(app: &App) -> String {
         | Some(Footer::Slow { .. })
         | Some(Footer::BadSnapshot { .. }) => {
             down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
+        }
+        Some(Footer::DirectError { .. }) => {
+            down_sentence(app).unwrap_or_else(|| words::direct_failed_line("", words::NEVER))
         }
         Some(Footer::WrongToken) => words::WRONG_TOKEN.to_string(),
         Some(Footer::SchemaWarning { line, .. }) => {
@@ -759,13 +696,11 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     let mut y = 0u16;
     // Down, the agent header keeps its rows and names the outage
     // once below them: the same sentence Home titles, so the two
-    // surfaces can never disagree or double it. A saved copy names
-    // itself first, so the agent view never passes for live state.
+    // surfaces can never disagree or double it. A failed direct
+    // read names itself there too, so the agent view never passes
+    // kept rows for live state.
     let mut agent_header =
         crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref(), ascii);
-    if app.is_saved {
-        agent_header.insert(0, saved_title(app));
-    }
     if let Some(down) = down_sentence(app) {
         agent_header.push(down);
     }
@@ -946,12 +881,7 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
         );
     }
     let (kind_word, reference) = need_popup_words(app);
-    let mut title = popup::popup_title(&kind_word, &reference, ascii);
-    // A saved copy never passes for live state: the popup title
-    // carries the saved mark with the Home panes.
-    if app.is_saved {
-        title = format!("{title} ({})", words::SAVED_MARK);
-    }
+    let title = popup::popup_title(&kind_word, &reference, ascii);
     let tabs = popup_tabs(pop.tab, ascii);
     // The Enter verb names what Enter does here: the agent view on
     // an agent popup; on a Decision the rows choose, the confirm
@@ -1152,20 +1082,10 @@ fn log_rows(
         ),
         None => crate::logtab::header_lines(facts, now, age_s),
     };
-    // A saved or down reading never passes for live state: the age
-    // line names the saved age or the frozen data clock instead.
+    // A down or failed-direct reading never passes for live state:
+    // the age line names the frozen data clock instead.
     let mut age_span = Vec::new();
-    if app.is_saved {
-        header.pop();
-        let line = words::saved_copy_line(age_s);
-        age_span = vec![ToneSpan {
-            start: 0,
-            end: crate::table::display_width(&line),
-            tone: crate::theme::Tone::Warn,
-            bold: true,
-        }];
-        header.push(line);
-    } else if matches!(Outage::of(&app.footer, None), Outage::Down { .. }) {
+    if matches!(Outage::of(&app.footer, None), Outage::Down { .. }) {
         header.pop();
         let line = format!("server down, showing {}", snapshot_clock(snapshot));
         age_span = vec![ToneSpan {
@@ -2130,9 +2050,9 @@ fn boxed_help_main(term_w: usize, ascii: bool) -> Vec<HelpLine> {
         .iter()
         .position(|line| line.starts_with("Help:"))
         .unwrap_or(help_lines.len());
-    let saved_start = help_lines
+    let direct_start = help_lines
         .iter()
-        .position(|line| line.starts_with("Saved copies:"))
+        .position(|line| line.starts_with("Direct reads:"))
         .unwrap_or(help_lines.len());
     let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
     let prose_block = |prefix: &str, block: &[&str]| -> Vec<HelpLine> {
@@ -2190,7 +2110,7 @@ fn boxed_help_main(term_w: usize, ascii: bool) -> Vec<HelpLine> {
         term_w,
         ascii,
     ));
-    main.extend(prose_block("Saved copies", &help_lines[saved_start..]));
+    main.extend(prose_block("Direct reads", &help_lines[direct_start..]));
     main
 }
 
@@ -2244,7 +2164,7 @@ fn boxed_help_spans(line: &str, ascii: bool, key_row: bool) -> Vec<crate::table:
         "Agents screen:",
         "Search:",
         "Command line:",
-        "Saved copies:",
+        "Direct reads:",
         "legend:",
     ] {
         if let Some(pos) = line.find(head) {
@@ -2870,6 +2790,12 @@ pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
         | Some(Footer::BadSnapshot {
             addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
+        // The direct read is local, so no address rides along: the
+        // shared slot carries the retry countdown the cold line
+        // names, and the title never prints an address.
+        Some(Footer::DirectError { .. }) if app.snapshot.is_none() => {
+            Some(("", app.retry_in_s.max(1)))
+        }
         _ => None,
     }
 }
@@ -3229,7 +3155,7 @@ fn draw_agents(
     // (120x40 and up): under that the table owns every row. The
     // frame windows the pane's tail itself, where the rows left are
     // known, so the pane reads the newest entries.
-    let mut fr = crate::agents_view::agents_frame(
+    let fr = crate::agents_view::agents_frame(
         app.agents.sort,
         app.agents.reverse,
         app.home.fold_ended,
@@ -3245,32 +3171,7 @@ fn draw_agents(
         hint,
         &app.search.query,
         &app.peek,
-        app.is_saved,
     );
-    // A saved copy marks the Agents frame after assembly, like Home
-    // does: the header names the copy and its age, and a failed or
-    // timed-out first request adds the outage sentence below the
-    // saved title, so the copy on screen never passes for live
-    // state. The inserted sentence shifts the table header and the
-    // selection down one row, so both indices ride along.
-    if app.is_saved && !fr.lines.is_empty() {
-        fr.lines[0] = saved_title(app);
-        if let Some(sentence) = saved_outage_sentence(app) {
-            fr.lines.insert(1, sentence);
-            fr.tones.insert(1, Tone::Err);
-            fr.spans.insert(1, Vec::new());
-            if let Some(selected_at) = fr.selected.as_mut() {
-                if *selected_at >= 1 {
-                    *selected_at += 1;
-                }
-            }
-            if let Some(header_at) = fr.header_row.as_mut() {
-                if *header_at >= 1 {
-                    *header_at += 1;
-                }
-            }
-        }
-    }
     let buffer = frame.buffer_mut();
     let palette = app.palette;
     let text = palette.style(Tone::Text);
@@ -3521,12 +3422,6 @@ pub fn draw_home<B: Backend>(
             &app.search.query,
             coloured,
         );
-        // A saved copy marks the frame after assembly: the header
-        // names the copy and its age, and every pane title carries
-        // the saved mark, so no row passes for live state.
-        if app.is_saved {
-            mark_saved_frame(app, &mut fr);
-        }
         // The Enter popup and the boxed help hold the one focus over
         // a dimmed Home: the heavy frame glyphs go thin while open
         // (render-only, so home.rs keeps owning the frame). Only the
@@ -4912,13 +4807,14 @@ mod tests {
         }]
     }
 
-    /// The Log tab with a timeline answer, a saved copy and a
+    /// The Log tab with a timeline answer, no snapshot and a
     /// down server: the timeline maps its steps (with the required
     /// UI review step and its per-round sub-rows) and lists the
-    /// folded events; the saved copy names its age; the down server
-    /// names the frozen clock while the durations stop ticking.
+    /// folded events; the missing snapshot names never-had-data;
+    /// the down server names the frozen clock while the durations
+    /// stop ticking.
     #[test]
-    fn log_tab_reads_timeline_saved_and_down() {
+    fn log_tab_reads_timeline_missing_and_down() {
         use crate::model::{AgentRow, TimelineDoc, TimelineEvent, TimelineStep};
         let now = 1_794_091_436.0;
         let mut app = log_screen_app(
@@ -5024,21 +4920,8 @@ mod tests {
             !joined.contains("older data"),
             "an answered timeline names no older data, got {joined:?}"
         );
-        // A saved copy never passes for live state.
-        app.is_saved = true;
-        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Log);
-        let joined: String = body
-            .into_iter()
-            .map(|line| line.text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            joined.contains("saved copy"),
-            "the saved copy names its age, got {joined:?}"
-        );
         // A down server names the frozen clock; the ladder still
         // reads the snapshot steps.
-        app.is_saved = false;
         app.footer = Some(Footer::Down {
             age_s: 60,
             addr: None,
@@ -5537,6 +5420,56 @@ mod tests {
         let text = std::fs::read_to_string(root.join("docs/assets/dashboard-fixture.json"))
             .expect("fixture reads");
         serde_json::from_str(&text).expect("fixture deserializes")
+    }
+
+    #[test]
+    fn direct_failure_frame_names_the_failure_not_live_numbers() {
+        // Rendered-frame test: the API source is absent and the
+        // direct read failed after a good read, so the title names
+        // what failed and the last-good age instead of `data as of`.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::DirectError {
+            detail: "exit 3: nothing to report".to_string(),
+            age_s: 40,
+        });
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains(
+                "Snapshot read failed (exit 3: nothing to report); showing data from 40s."
+            ),
+            "the failure frame names the failure and the last success, got {out:?}"
+        );
+        assert!(
+            !out.contains("data as of"),
+            "stale numbers never present as current, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn direct_failure_cold_frame_names_the_retry() {
+        // No snapshot yet: the honest empty frame names the direct
+        // failure and the retry countdown, never the server sentence.
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.retry_in_s = 5;
+        app.footer = Some(Footer::DirectError {
+            detail: "korapy not found on PATH".to_string(),
+            age_s: 0,
+        });
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("Snapshot read failed (korapy not found on PATH); retrying in 5 s."),
+            "the cold frame names the failure and the retry, got {out:?}"
+        );
+        assert!(
+            !out.contains("Cannot reach the server"),
+            "a local read failure never reads as a server outage, got {out:?}"
+        );
     }
 
     /// One Home screen through the real draw path: the fixture
@@ -6962,7 +6895,7 @@ mod tests {
             "the first keys scroll off, got {out:?}"
         );
         for marker in [
-            "saved-copy read and write.",
+            "never old numbers as",
             "legend: glyph plus word, never colour alone",
             "colour: 16 (no colour), theme dark",
         ] {
@@ -6995,7 +6928,7 @@ mod tests {
         draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
         assert!(
-            out.contains("saved-copy read and write."),
+            out.contains("at once."),
             "the 60x20 help scrolls to its last line, got {out:?}"
         );
         assert!(
@@ -8030,7 +7963,7 @@ mod tests {
             "Agents screen:",
             "Search:",
             "Command line:",
-            "Saved copies:",
+            "Direct reads:",
         ] {
             assert!(
                 lines.iter().any(|line| line == head),
@@ -9159,133 +9092,93 @@ mod tests {
         );
     }
 
-    /// A saved-copy app: the fixture snapshot applied with a
-    /// four-minute-old build time, like the ticket's example.
-    fn saved_app() -> App {
+    /// A direct-failure app: the fixture snapshot kept while the
+    /// direct read failed, four minutes after the last good read.
+    fn failed_app() -> App {
         let mut app = App::default();
         app.poll_s = 5;
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.apply_saved(fixture_snapshot(), 900, 900 + 240);
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(crate::app::Footer::DirectError {
+            detail: "exit 3: nothing to report".to_string(),
+            age_s: 240,
+        });
         app
     }
 
     #[test]
-    fn the_saved_header_labels_the_copy_with_its_age() {
-        // The header shows `saved copy, 4m` in place of `data as
-        // of ...`, every pane title carries the saved mark, and the
-        // footer names the same line: the copy never passes for live
-        // state.
-        let app = saved_app();
-        assert_eq!(footer_line(&app), "host-1  saved copy, 4m");
+    fn the_failed_header_names_the_failure_with_its_age() {
+        // The header names what failed with the last-good age in
+        // place of `data as of ...`, and the footer names the same
+        // line: the kept rows never present as current.
+        let app = failed_app();
+        assert_eq!(
+            footer_line(&app),
+            "Snapshot read failed (exit 3: nothing to report); showing data from 4m."
+        );
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
         assert!(
-            out.contains("saved copy, 4m"),
-            "the header labels the copy with its age, got {out:?}"
+            out.contains("Snapshot read failed (exit 3: nothing to report); showing data from 4m."),
+            "the header names the failure with its age, got {out:?}"
         );
         assert!(
             !out.contains("data as of"),
-            "no live as-of line survives on a saved screen, got {out:?}"
-        );
-        for pane in ["Needs you", "Running now", "Limits"] {
-            assert!(
-                out.lines()
-                    .any(|line| line.contains(pane) && line.contains("(saved)")),
-                "the {pane} title carries the saved mark, got {out:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_failed_first_request_adds_the_down_sentence_and_the_retry() {
-        // The copy stays on screen and the footer adds the existing
-        // down sentence with the retry countdown; the saved age keeps
-        // counting on the tick.
-        use crate::client::ClientError;
-        let mut app = saved_app();
-        app.note_fetch(Err(ClientError::Down("refused".to_string())));
-        let line = footer_line(&app);
-        assert!(
-            line.contains("saved copy, 4m"),
-            "the down footer keeps the saved line, got {line:?}"
-        );
-        assert!(
-            line.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
-            "the down footer adds the down sentence and the retry, got {line:?}"
-        );
-        let mut terminal = backend(80, 24);
-        draw_home(&mut terminal, &app, false).unwrap();
-        let out = rendered(&terminal);
-        assert!(
-            out.contains("saved copy, 4m"),
-            "the saved header survives the outage, got {out:?}"
-        );
-        assert!(
-            out.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
-            "the drawn screen adds the down sentence below the saved title, got {out:?}"
+            "no live as-of line survives a failed read, got {out:?}"
         );
     }
 
     #[test]
-    fn a_timed_out_first_request_adds_the_slow_sentence_beside_the_saved_line() {
-        // An 8 s server build outlasts the 5 s read timeout, so the
-        // first request times out: the copy stays on screen and the
-        // footer pairs the saved line with the slow sentence and its
-        // elapsed read, never the never-had-data line.
+    fn a_timed_out_poll_after_a_failure_pairs_the_slow_sentence() {
+        // A slow poll after a failed direct read pairs the kept age
+        // with the slow sentence and its elapsed read, never the
+        // never-had-data line.
         use crate::client::ClientError;
-        let mut app = saved_app();
+        let mut app = failed_app();
         app.note_fetch(Err(ClientError::Slow {
             elapsed_s: 5,
             detail: "read timed out".to_string(),
         }));
         let line = footer_line(&app);
         assert!(
-            line.contains("saved copy, 4m"),
-            "the slow footer keeps the saved line, got {line:?}"
-        );
-        assert!(
             line.contains("Server slow (5 s); showing data from 4m."),
             "the slow footer adds the slow sentence with the elapsed read, got {line:?}"
         );
         assert!(
             !line.contains(words::NEVER),
-            "no never-had-data line beside a saved copy, got {line:?}"
+            "no never-had-data line beside kept rows, got {line:?}"
         );
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
         assert!(
-            out.contains("saved copy, 4m"),
-            "the saved header survives the timeout, got {out:?}"
-        );
-        assert!(
             out.contains("Server slow (5 s); showing data from 4m."),
-            "the drawn screen adds the slow sentence below the saved title, got {out:?}"
+            "the drawn screen adds the slow sentence, got {out:?}"
         );
     }
 
     #[test]
-    fn an_unreadable_first_request_adds_the_reason_beside_the_saved_age() {
-        // The server answered but the body does not decode: the copy
-        // stays on screen and the footer pairs the saved age with
-        // the answered-but-unreadable sentence and its reason, so a
-        // days-old copy never passes for a live view.
+    fn an_unreadable_first_request_adds_the_reason_beside_the_retry() {
+        // The first direct read answers a body that is not a
+        // snapshot: the screen stays an honest empty and names the
+        // reason with the live retry countdown, so nothing passes
+        // for a live view.
         use crate::client::ClientError;
-        let mut app = saved_app();
-        app.note_fetch(Err(ClientError::BadSnapshot("expected value".to_string())));
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.note_fetch(Err(ClientError::Direct(
+            "invalid snapshot: expected value".to_string(),
+        )));
         let line = footer_line(&app);
         assert!(
-            line.contains("saved copy, 4m"),
-            "the unreadable footer keeps the saved line, got {line:?}"
-        );
-        assert!(
-            line.contains("The server answered, but the TUI could not read its answer"),
-            "the unreadable footer names the answer, got {line:?}"
-        );
-        assert!(
-            line.contains("expected value"),
+            line.contains("Snapshot read failed (invalid snapshot: expected value)"),
             "the unreadable footer names the reason, got {line:?}"
+        );
+        assert!(
+            line.contains("retrying in"),
+            "the unreadable footer counts down the retry, got {line:?}"
         );
         assert!(
             !line.contains("Cannot reach") && !line.contains("unreachable"),
@@ -9295,12 +9188,12 @@ mod tests {
         draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
         assert!(
-            out.contains("saved copy, 4m"),
-            "the saved header survives the unreadable answer, got {out:?}"
+            out.contains("invalid snapshot: expected value"),
+            "the drawn screen names the reason, got {out:?}"
         );
         assert!(
-            out.contains("expected value"),
-            "the drawn screen names the reason below the saved title, got {out:?}"
+            !out.contains("data as of"),
+            "no live as-of line without a first read, got {out:?}"
         );
     }
 
@@ -9359,17 +9252,14 @@ mod tests {
     }
 
     #[test]
-    fn the_agents_screen_labels_a_saved_copy() {
-        // The Agents screen carries the same saved label as Home:
-        // the first line names the saved copy and its age in the
-        // compact form (`saved copy, 1h`), never the live as-of
-        // line and never the down title, at both pinned sizes.
+    fn the_agents_screen_labels_a_direct_failure() {
+        // The Agents screen carries the same failure sentence as
+        // Home: the first line names what failed with the last-good
+        // age, never the live as-of line and never the down title,
+        // at both pinned sizes.
         use crate::app::Screen;
         for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
-            let mut app = App::default();
-            app.poll_s = 5;
-            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-            app.apply_saved(fixture_snapshot(), 0, 3659);
+            let mut app = failed_app();
             app.screen = Screen::Agents;
             app.selected = Some("agent-b2".to_string());
             let mut terminal = backend(width, height);
@@ -9377,70 +9267,63 @@ mod tests {
             let out = rendered(&terminal);
             let first = out.lines().next().unwrap_or_default();
             assert!(
-                first.contains("saved copy, 1h"),
-                "{width}x{height}: the Agents title labels the saved age, got {first:?}"
+                first.contains("Snapshot read failed (exit 3: nothing to report)"),
+                "{width}x{height}: the Agents title names the failure, got {first:?}"
             );
             assert!(
                 !first.contains("Cannot reach"),
-                "{width}x{height}: the saved title never reads as down, got {first:?}"
+                "{width}x{height}: the failure title never reads as down, got {first:?}"
             );
             assert!(
                 !out.contains("data as of"),
-                "{width}x{height}: no live as-of line survives on a saved Agents screen, got {out:?}"
+                "{width}x{height}: no live as-of line survives on a failed Agents screen, got {out:?}"
             );
             assert!(
                 out.contains("Agents"),
-                "{width}x{height}: the table still draws under the saved title, got {out:?}"
-            );
-            let table = out
-                .lines()
-                .find(|line| line.contains("Agents ("))
-                .unwrap_or_else(|| panic!("{width}x{height}: the table title draws, got {out:?}"));
-            assert!(
-                table.contains("(saved)"),
-                "{width}x{height}: the table title carries the saved mark, got {table:?}"
+                "{width}x{height}: the table still draws under the failure title, got {out:?}"
             );
         }
     }
 
     #[test]
-    fn the_agents_screen_with_a_down_server_keeps_the_saved_title() {
+    fn the_agents_screen_with_a_down_server_names_the_outage_below() {
         // With the server down after a live start the Agents screen
-        // keeps the saved title on the first line and names the
-        // outage below it, exactly like Home does: the copy never
-        // passes for live data.
+        // keeps the as-of title on the first line and names the
+        // outage below it, exactly like Home does: the kept rows
+        // never pass for live data.
         use crate::app::Screen;
         use crate::client::ClientError;
         for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
-            let mut app = saved_app();
+            let mut app = App::default();
+            app.poll_s = 5;
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(crate::app::Footer::Ok {
+                age_s: 240,
+                read_s: None,
+            });
             app.note_fetch(Err(ClientError::Down("refused".to_string())));
             app.screen = Screen::Agents;
             app.selected = Some("agent-b2".to_string());
             let mut terminal = backend(width, height);
             draw_home(&mut terminal, &app, false).unwrap();
             let out = rendered(&terminal);
-            let mut lines = out.lines();
-            let first = lines.next().unwrap_or_default();
-            let second = lines.next().unwrap_or_default();
+            let first = out.lines().next().unwrap_or_default();
             assert!(
-                first.contains("saved copy, 4m"),
-                "{width}x{height}: the Agents title keeps the saved label, got {first:?}"
+                first.contains("Cannot reach the server; showing data from 4m."),
+                "{width}x{height}: the Agents title names the outage with the last-good age, got {first:?}"
             );
             assert!(
-                !first.contains("Cannot reach"),
-                "{width}x{height}: the first line never reads as down, got {first:?}"
-            );
-            assert!(
-                second.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
-                "{width}x{height}: the outage sentence rides below the saved title, got {second:?}"
+                out.contains("Agents"),
+                "{width}x{height}: the table still draws under the outage title, got {out:?}"
             );
         }
     }
 
     #[test]
-    fn the_agents_screen_without_a_saved_copy_stays_live() {
-        // A live snapshot draws the as-of title with no saved
-        // label, so the saved mark never leaks onto live data.
+    fn the_agents_screen_without_a_failure_stays_live() {
+        // A live direct read draws the as-of title with no failure
+        // sentence, so stale words never leak onto live data.
         use crate::app::Screen;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
@@ -10880,7 +10763,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(doc),
-                etag: None,
                 read_s: 0,
             })),
             &mut terminal,

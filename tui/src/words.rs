@@ -52,14 +52,6 @@ pub const LOOP_FROZEN: &str = "Loop frozen";
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
 pub const CANNOT_REACH: &str = "Cannot reach the server; showing data from ";
-/// The saved-copy header word: a saved reading is labelled with its
-/// age (`saved copy, 4m`) in place of `data as of ...`, so it is
-/// never mistaken for live state.
-pub const SAVED_COPY: &str = "saved copy";
-/// The saved-copy row mark: every pane title carries it while the
-/// screen shows the saved copy, so every row reads as a saved
-/// reading.
-pub const SAVED_MARK: &str = "saved";
 /// The cold down-state stem: no snapshot yet, so the header names
 /// the address it is trying and the poll interval before the next
 /// try. The address rides through `render::clean` at the call site,
@@ -396,9 +388,8 @@ pub fn down_line(age: &str) -> String {
 }
 
 /// A compact age in words, mirroring the web's `formatDuration`
-/// (`just now`, `40s`, `4m`, `4h`, `4d`): the saved-copy header
-/// labels the copy with this, so `saved copy, 4m` reads like the
-/// sibling dashboard's saved label.
+/// (`just now`, `40s`, `4m`, `4h`, `4d`): the as-of titles and the
+/// failure sentences label their age with this.
 pub fn compact_age(age_s: u64) -> String {
     if age_s < 5 {
         return JUST_NOW.to_string();
@@ -407,9 +398,24 @@ pub fn compact_age(age_s: u64) -> String {
     format!("{value}{unit}")
 }
 
-/// The saved-copy header line for an age (`saved copy, 4m`).
-pub fn saved_copy_line(age_s: u64) -> String {
-    format!("{SAVED_COPY}, {}", compact_age(age_s))
+/// The direct-read failure stem: the local snapshot read failed, so
+/// the title and footer name what failed and the last-good age
+/// instead of presenting old numbers as current.
+pub const SNAPSHOT_READ_FAILED: &str = "Snapshot read failed";
+
+/// The direct-read failure line for an age phrase and the failure
+/// detail: the detail is the direct reader's first error line, so
+/// the screen says plainly what failed and when the kept data last
+/// read.
+pub fn direct_failed_line(detail: &str, age: &str) -> String {
+    format!("{SNAPSHOT_READ_FAILED} ({detail}); showing data from {age}.")
+}
+
+/// The cold direct-read failure line: no snapshot yet, so the title
+/// names the failure and the live retry countdown instead of an
+/// age.
+pub fn direct_failed_cold_line(detail: &str, retry_s: u64) -> String {
+    format!("{SNAPSHOT_READ_FAILED} ({detail}); retrying in {retry_s} s.")
 }
 /// The slow-state sentence: the server answered TCP but its reply
 /// never arrived, so the footer names the elapsed read beside the
@@ -688,21 +694,22 @@ pub fn note_title(number: usize) -> String {
 pub const DISCUSS_TITLE: &str = "Discuss it: ask a question";
 /// The own-answer box title.
 pub const OWN_TITLE: &str = "My own answer";
-/// The saved-copy refusal: the answer flow never sends while the
-/// screen shows a saved copy, because the decision shown may
-/// already be answered or changed. The age reads once, not doubled.
-pub fn answer_refused_saved(age_s: u64) -> String {
-    format!(
-        "not answering from a saved copy ({} old): refreshing first",
-        compact_age(age_s)
-    )
-}
 /// The dead-server refusal: names why and when the data was taken.
 /// The age reads the compact words (`40s`, `3d`), never raw
 /// seconds, so an old reading names its scale at a glance.
 pub fn answer_refused_down(age_s: u64) -> String {
     format!(
         "not answering: server down, showing data from {}",
+        compact_age(age_s)
+    )
+}
+/// The failed-direct-read refusal: names what failed (the one
+/// `failure_reason` text) with the last-good age, never a server,
+/// because the fleet path holds no server to be down.
+pub fn answer_refused_direct(detail: &str, age_s: u64) -> String {
+    format!(
+        "not answering: snapshot read failed ({}), showing data from {}",
+        detail,
         compact_age(age_s)
     )
 }
@@ -1141,6 +1148,7 @@ mod tests {
             LOOP_FROZEN,
             DATA_AS_OF,
             CANNOT_REACH,
+            SNAPSHOT_READ_FAILED,
             WRONG_TOKEN,
             FOLLOWING,
             PEEK_HELD,
@@ -1194,6 +1202,8 @@ mod tests {
             down_line(NEVER),
             down_line("3 s ago"),
             down_line(&compact_age(40)),
+            direct_failed_line("exit 3: nothing to report", &compact_age(40)),
+            direct_failed_cold_line("korapy not found on PATH", 5),
             waiting_line("127.0.0.1:8420"),
             too_small_line(39, 12),
             age_old(40),
@@ -1259,7 +1269,6 @@ mod tests {
             risky_confirm_title("security"),
             RISKY_CONFIRM_BODY.to_string(),
             ANSWER_BOX_HINT.to_string(),
-            answer_refused_saved(240),
             answer_refused_down(40),
             answer_refused_stale(360),
             sent_line("#/t/repo-a/38"),
@@ -1444,12 +1453,6 @@ mod tests {
             risky_confirm_title("security, money"),
             "needs --confirm: carries security, money"
         );
-        assert!(answer_refused_saved(240).contains("refreshing first"));
-        assert!(
-            !answer_refused_saved(240).contains("saved copy,"),
-            "the age reads once, got {:?}",
-            answer_refused_saved(240)
-        );
         assert_eq!(
             answer_refused_down(40),
             "not answering: server down, showing data from 40s"
@@ -1457,6 +1460,10 @@ mod tests {
         assert_eq!(
             answer_refused_down(3 * 86_400),
             "not answering: server down, showing data from 3d"
+        );
+        assert_eq!(
+            answer_refused_direct("exit 3: nothing to report", 40),
+            "not answering: snapshot read failed (exit 3: nothing to report), showing data from 40s"
         );
         assert_eq!(
             answer_refused_stale(40),
@@ -1935,15 +1942,33 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_copy_line_labels_the_age_like_the_sibling_dashboard() {
-        // The ticket's example: a four-minute-old copy reads
-        // `saved copy, 4m`, the sibling dashboard's saved label.
-        assert_eq!(saved_copy_line(240), "saved copy, 4m");
+    fn the_compact_age_names_every_scale() {
         assert_eq!(compact_age(0), "just now");
         assert_eq!(compact_age(4), "just now");
         assert_eq!(compact_age(40), "40s");
         assert_eq!(compact_age(3600), "1h");
         assert_eq!(compact_age(7 * 24 * 3600), "7d");
-        assert_eq!(SAVED_COPY, "saved copy");
+    }
+
+    #[test]
+    fn the_direct_failure_line_names_the_failure_and_the_last_good_age() {
+        // The local fleet reads directly, so a failed direct read
+        // names what failed and when the kept data last read, never
+        // old numbers as current.
+        assert_eq!(
+            direct_failed_line("exit 3: nothing to report", "40s"),
+            "Snapshot read failed (exit 3: nothing to report); showing data from 40s."
+        );
+        assert_eq!(SNAPSHOT_READ_FAILED, "Snapshot read failed");
+    }
+
+    #[test]
+    fn the_direct_failure_cold_line_names_the_retry() {
+        // No snapshot yet: the header names the failure and the
+        // live retry countdown instead of an age.
+        assert_eq!(
+            direct_failed_cold_line("korapy not found on PATH", 5),
+            "Snapshot read failed (korapy not found on PATH); retrying in 5 s."
+        );
     }
 }

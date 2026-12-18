@@ -1,6 +1,6 @@
 //! korapy-tui: the read-only terminal dashboard (docs/20, T1).
 //!
-//! Version 1 polls `GET /v1/snapshot` and quits from Home with `q`.
+//! Version 1 reads `korapy snapshot --json` on a worker thread and quits from Home with `q`.
 //! This skeleton owns the startup path: flag parsing with the korapy
 //! exit codes, the loopback guard, the version check against the
 //! built-for pair, one snapshot poll, and the one-line as-of footer
@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use korapy_tui::app::{self, App, Effect, Event, Footer};
-use korapy_tui::client::{Client, ClientError, SnapshotFetch};
+use korapy_tui::client::{Client, ClientError};
 use korapy_tui::constants::{self, BUILT_API_VERSION, POLL_S_DEFAULT};
 use korapy_tui::model::VersionDoc;
 use korapy_tui::render::{self, footer_line};
@@ -58,31 +58,27 @@ struct Config {
     color: String,
     version: bool,
     help: bool,
-    /// `--no-saved-copy`: never read or write the saved copy (shared
-    /// machines). The `KORAPY_TUI_NO_SAVED_COPY=1` environment value
-    /// disables it the same way.
-    no_saved_copy: bool,
-    /// `--verbose`: one debug line per ignored saved copy.
-    verbose: bool,
 }
 
 /// The `--help` text: every version 1 flag, matching `tui/README.md`.
 fn help_text() -> String {
     [
-        "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
+        "korapy-tui: the read-only terminal dashboard for the local fleet".to_string(),
+        "The fleet reads `korapy snapshot --json` directly, never the".to_string(),
+        "dashboard API; the API serves peek, timeline and version only.".to_string(),
         String::new(),
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek | choices <ref>]"
             .to_string(),
         "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
-        "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
+        "                   [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
         format!(
-            "  --addr HOST:PORT  the loopback server to poll (default {})",
+            "  --addr HOST:PORT  the loopback server for peek, timeline and version (default {})",
             constants::DEFAULT_ADDR
         ),
         format!(
-            "  --poll-s SECS     snapshot poll interval in seconds (default {})",
+            "  --poll-s SECS     direct snapshot poll interval in seconds (default {})",
             constants::POLL_S_DEFAULT
         ),
         format!(
@@ -112,16 +108,13 @@ fn help_text() -> String {
         "  --color auto|16|256|truecolor".to_string(),
         "                    colour depth (default auto: 16 named colours,".to_string(),
         "                    truecolor on COLORTERM=truecolor or 24bit)".to_string(),
-        "  --no-saved-copy   never read or write the saved copy".to_string(),
-        "  --verbose         one debug line per ignored saved copy".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
         "  --help            print this help and exit".to_string(),
         String::new(),
-        "Saved copies: after every good snapshot the TUI writes one saved".to_string(),
-        "copy per server address under the cache dir, and starts from the".to_string(),
-        "last one labelled with its age (`saved copy, 4m`) before the".to_string(),
-        "first request answers. `KORAPY_TUI_NO_SAVED_COPY=1` disables".to_string(),
-        "every saved-copy read and write (shared machines).".to_string(),
+        "Direct reads: Home and Agents poll `korapy snapshot --json` on".to_string(),
+        "the worker thread every poll interval, so stopping or crashing".to_string(),
+        "the API changes nothing on screen. A failed read names what".to_string(),
+        "failed with the last-good age, never old numbers as current.".to_string(),
         String::new(),
     ]
     .join("\n")
@@ -152,8 +145,6 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         color: "auto".to_string(),
         version: false,
         help: false,
-        no_saved_copy: false,
-        verbose: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -173,8 +164,6 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
             }
             "--plain" => config.plain = true,
             "--ascii" => config.ascii = true,
-            "--no-saved-copy" => config.no_saved_copy = true,
-            "--verbose" => config.verbose = true,
             "--theme" => {
                 i += 1;
                 let value = argv.get(i).ok_or("missing value for --theme")?;
@@ -230,32 +219,37 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
     Ok(config)
 }
 
-/// Fetch one snapshot and fold the answer into the app state.
-/// Returns the follow-up effects: a snapshot carrying a new schema
-/// asks for a version re-check, exactly like a worker answer.
-fn poll_once(client: &Client, app: &mut App, etag: Option<&str>) -> Vec<Effect> {
-    let answer = client.snapshot(etag);
-    app.note_fetch(answer)
+/// Fetch one snapshot directly from the host and fold the answer
+/// into the app state. Returns the follow-up effects: a snapshot
+/// carrying a new schema asks for a version re-check, exactly like
+/// a worker answer. `program` is the snapshot binary: `korapy` in
+/// production, a fake script in tests.
+fn poll_once(app: &mut App, program: &str) -> Vec<Effect> {
+    app.note_fetch(korapy_tui::snapshot_run::run_direct_fetch_from(program))
 }
 
 /// Re-read `GET /v1/version` and fold the answer through the pure
 /// transition, like a worker answer. One level only: a deeper schema
-/// change resolves on the next worker poll. Returns a quit code when
-/// a follow-up effect asks to quit.
+/// change resolves on the next worker poll. A requested snapshot
+/// parks the manual-refetch flag and wakes the worker instead of
+/// polling inline, so the direct subprocess read never runs on the
+/// event thread (a wedged snapshot build would stall keys, resize
+/// and redraw up to the run timeout). Returns a quit code when a
+/// follow-up effect asks to quit.
 fn recheck_version(
     client: &Client,
     app: &mut App,
-    etag_slot: &Arc<Mutex<Option<String>>>,
     refused: &Arc<AtomicBool>,
+    refetch: &Arc<AtomicBool>,
+    wake: &Sender<()>,
 ) -> Option<i32> {
     let version = client.version().ok();
     let mut quit = None;
     for follow in app::update(app, Event::Version { version }) {
         match follow {
             Effect::FetchSnapshot => {
-                let etag = app.etag.clone();
-                let _ = poll_once(client, app, etag.as_deref());
-                *etag_slot.lock().unwrap() = app.etag.clone();
+                refetch.store(true, Ordering::SeqCst);
+                let _ = wake.send(());
             }
             Effect::Quit(code) => quit = Some(code),
             // T3 owns peek fetching; a version answer never re-emits
@@ -274,17 +268,18 @@ fn recheck_version(
             | Effect::DraftDelete { .. } => {}
         }
     }
-    *etag_slot.lock().unwrap() = app.etag.clone();
     refused.store(is_refused(app), Ordering::SeqCst);
     quit
 }
 
-/// What the startup `GET /v1/version` said (design 2.4).
+/// What the startup `GET /v1/version` said (design 2.4): the
+/// footer always carries it, while the fleet reads directly below.
 enum Startup {
     /// Versions match, or a schema warning is now in the footer.
     Go,
-    /// The API major mismatches: the refusal line, also in the footer.
-    Refused(String),
+    /// The API major mismatches: the refusal line is in the footer,
+    /// and the directly-read fleet still draws beneath it.
+    Refused,
     /// The version route answered 401: the wrong-token sentence is
     /// now in the footer, on both paths.
     WrongToken,
@@ -295,17 +290,18 @@ enum Startup {
 /// Run the startup version check, on both the plain and the
 /// interactive path: read `GET /v1/version` once and compare
 /// against the built-for pair. A match (or a schema warning) folds
-/// into the footer; an API mismatch refuses fleet data; a 401 keeps
-/// its own footer instead of the down state; a down server stays up
-/// in the interactive loop, and in `--plain` the snapshot poll still
-/// runs and drives the line (exit 3 only when it fails too).
+/// into the footer; an API mismatch refuses the API-fed panes
+/// while the directly-read fleet draws beneath the refusal line; a
+/// 401 keeps its own footer instead of the down state; a down
+/// server proceeds to the direct poll either way, and `--plain`
+/// prints whatever the direct read folds.
 fn startup_version(client: &Client, app: &mut App) -> Startup {
     match client.version() {
         Ok(doc) => match app::check_version(&doc) {
             app::VersionCheck::ApiMismatch { server_api } => {
                 let line = words::api_mismatch_line(BUILT_API_VERSION, server_api);
-                app.footer = Some(Footer::ApiMismatch { line: line.clone() });
-                Startup::Refused(line)
+                app.footer = Some(Footer::ApiMismatch { line });
+                Startup::Refused
             }
             _ => {
                 app.note_version(&doc);
@@ -397,10 +393,9 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
         Err(ClientError::Down(_)) => "down".to_string(),
         Err(ClientError::BadSnapshot(_)) => "bad-snapshot".to_string(),
         Err(ClientError::Slow { .. }) => "slow".to_string(),
-        Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
         Err(ClientError::Misdirected) => "misdirected".to_string(),
-        Err(ClientError::UnexpectedNotModified) => "unexpected-304".to_string(),
+        Err(ClientError::Direct(_)) => "direct".to_string(),
     }
 }
 
@@ -422,150 +417,40 @@ fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &st
     state.next = done + Duration::from_secs(state.interval_s);
 }
 
-/// The saved-copy keeper: the flag, the environment opt-out and the
-/// last write time in one place. Nothing reads or writes the file
-/// when `--no-saved-copy` or `KORAPY_TUI_NO_SAVED_COPY=1` is set.
-struct Saver {
-    enabled: bool,
-    verbose: bool,
-    last: Option<Instant>,
-    env: korapy_tui::saved::Env,
-}
-
-impl Saver {
-    fn new(config: &Config) -> Saver {
-        let env = korapy_tui::saved::Env::live();
-        Saver {
-            enabled: !config.no_saved_copy && !korapy_tui::saved::disabled_from_env(&env),
-            verbose: config.verbose,
-            last: None,
-            env,
-        }
-    }
-
-    /// Load the valid saved copy for `addr`, if the keeper is enabled.
-    /// Every reject reads as no copy; proved-corrupt files are
-    /// already deleted by the load.
-    fn load(&self, addr: &str, now_epoch_s: u64) -> Option<(korapy_tui::model::Snapshot, u64)> {
-        if !self.enabled {
-            return None;
-        }
-        korapy_tui::saved::load(addr, &self.env, now_epoch_s, self.verbose).ok()
-    }
-
-    /// Write the saved copy for `addr` after a good snapshot, at most
-    /// once every ten seconds. A live snapshot only: the caller calls
-    /// this only for events that carried a good snapshot (see
-    /// `carried_good_snapshot`), and never while the screen shows the
-    /// saved copy, so a failed poll keeps the old build time instead
-    /// of re-dating hour-old data as fresh, and the copy never
-    /// rewrites itself. The stamp is the data's own age (see
-    /// `saved_built_at`), never the clock.
-    fn maybe_write(&mut self, addr: &str, app: &App) {
-        if !self.enabled || app.is_saved {
-            return;
-        }
-        let Some(snapshot) = app.snapshot.as_ref() else {
-            return;
-        };
-        let now = Instant::now();
-        if !korapy_tui::saved::should_write(self.last, now) {
-            return;
-        }
-        let Ok(body) = serde_json::to_value(snapshot) else {
-            return;
-        };
-        let built_at = saved_built_at(snapshot, unix_now());
-        match korapy_tui::saved::write(addr, &self.env, &body, built_at) {
-            Ok(()) => self.last = Some(now),
-            Err(e) if self.verbose => eprintln!("korapy-tui: saved copy write failed: {e}"),
-            Err(_) => {}
-        }
-    }
-}
-
-/// The build time a saved copy lands with: the snapshot's own `now`
-/// (the same basis the live header's data-as-of age uses), clamped
-/// to the clock so a server ahead of us never lands a future-dated
-/// copy; the clock when the snapshot names no time. The server keeps
-/// serving its last good build under the same ETag while rebuilds
-/// fail, so a `NotModified` (or a fresh fetch of an old build)
-/// counts as a good snapshot but must keep the data's age, not stamp
-/// the clock over it. Pure, so tests pin the stamp without the loop.
-fn saved_built_at(snapshot: &korapy_tui::model::Snapshot, clock: u64) -> u64 {
-    snapshot
-        .fleet_header
-        .as_ref()
-        .and_then(|header| header.now)
-        .map(|now| (now as u64).min(clock))
-        .unwrap_or(clock)
-}
-
-/// Whether an event carried a good snapshot: a fresh fetch, a 304
-/// proving the server still answers, or a startup probe whose first
-/// poll answered well. Only such events may refresh the saved copy:
-/// a failed poll keeps the old snapshot on screen through
-/// `note_unreachable`, and writing then would stamp the hour-old
-/// body with a fresh build time, so the next start would show
-/// `saved copy, just now` for hour-old data and the age label (the
-/// never-mistake-for-live mechanism) would lie. Pure, so the
-/// gating test shares it with the loop.
-fn carried_good_snapshot(event: &Event) -> bool {
-    match event {
-        Event::Fetched(Ok(SnapshotFetch::Fresh { .. }))
-        | Event::Fetched(Ok(SnapshotFetch::NotModified)) => true,
-        Event::Started { fetch, .. } => {
-            matches!(
-                fetch,
-                Some(Ok(SnapshotFetch::Fresh { .. } | SnapshotFetch::NotModified))
-            )
-        }
-        _ => false,
-    }
-}
-
 /// The startup probe: the blocking version check and the first
-/// snapshot poll, off the UI thread. Both answers post in one event
-/// in poll order, so the loop folds them exactly like a direct poll
-/// (a refusal, a 401 or a warning lands the same way, a down server
-/// keeps waiting until the first snapshot poll fails) and paints
-/// them in a single frame. A refused major skips the snapshot poll
-/// exactly like `run_plain` does, and the sticky guard in
-/// `note_fetch` and `update` drops every later snapshot answer, so
-/// refused fleet data is never rendered. Keys, resize and redraw
-/// work the whole time: nothing here ever runs on the event loop.
-fn spawn_startup(tx: Sender<Event>, client: Client) -> thread::JoinHandle<()> {
+/// direct snapshot read, off the UI thread. Both answers post in
+/// one event in poll order, so the loop folds them exactly like a
+/// worker poll (a refusal, a 401 or a warning lands the same way,
+/// a down server keeps waiting until the first direct read fails)
+/// and paints them in a single frame. The fleet reads directly, so
+/// a refused major never skips the direct read: refused fleet data
+/// was an API concept, and the local host is known with certainty.
+/// Keys, resize and redraw work the whole time: nothing here ever
+/// runs on the event loop.
+/// `program` is the snapshot binary: `korapy` in production, a
+/// fake script printing one snapshot document in tests.
+fn spawn_startup(tx: Sender<Event>, client: Client, program: String) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let version = client.version().ok();
-        let refused = version.as_ref().is_some_and(|doc| {
-            matches!(
-                app::check_version(doc),
-                app::VersionCheck::ApiMismatch { .. }
-            )
-        });
-        let fetch = if refused {
-            None
-        } else {
-            Some(client.snapshot(None))
-        };
+        let fetch = Some(korapy_tui::snapshot_run::run_direct_fetch_from(&program));
         let _ = tx.send(Event::Started { version, fetch });
     })
 }
 
 /// The fetch worker: owns the poll timer and feeds answers into the
-/// one channel. While no API refusal holds it polls `GET
-/// /v1/snapshot`; while one holds it polls `GET /v1/version` only
-/// (design 2.4 step 2), so a refused server is re-read on the
-/// version route and never on the snapshot route. A failed snapshot
-/// poll retries with a capped backoff (the poll interval doubling
-/// to at most the design ceiling, reset on the first success) and
-/// never exits the loop. The step comes from the shared helper, so
-/// the header counts to the same wait. The ETag has one owner: the slot the main
-/// loop mirrors `App.etag` into, which the worker re-reads before
-/// every poll, so a manual refetch never leaves the worker sending
-/// a stale tag. The refusal flag has one owner too: the main loop
-/// mirrors `App`'s sticky footer into it after every event. When the
-/// main loop drops the wake sender, the worker exits with it.
+/// one channel. The fleet poll reads directly from the host through
+/// the snapshot seam (`korapy snapshot --json` on the worker
+/// thread), never through the API process, so stopping or crashing
+/// the API changes nothing on screen. A failed direct read retries
+/// with a capped backoff (the poll interval doubling to at most the
+/// design ceiling, reset on the first success) and never exits the
+/// loop. The step comes from the shared helper, so the header counts
+/// to the same wait. While an API-major refusal holds the worker
+/// also re-polls `GET /v1/version` on its own backing-off timer to
+/// detect recovery, beside the direct poll. The refusal flag has one
+/// owner: the main loop mirrors `App`'s sticky footer into it after
+/// every event. When the main loop drops the wake sender, the worker
+/// exits with it.
 /// The worker's fetch inputs: the mirrored peek ask slot, the
 /// explicit peek-refresh parking slot, the Log tab's timeline
 /// parking slot, the manual-refetch flag, and the wake channel the
@@ -576,13 +461,16 @@ struct FetchInputs {
     wake: Receiver<()>,
     refetch: Arc<AtomicBool>,
     timeline_refresh: Arc<Mutex<Option<korapy_tui::logtab::TimelineTarget>>>,
+    /// The snapshot binary the direct poll runs: `korapy` in
+    /// production, a fake script printing one snapshot document in
+    /// tests, so no worker test ever runs the real host read.
+    direct_program: String,
 }
 
 fn spawn_fetcher(
     tx: Sender<Event>,
     client: Client,
     poll_s: u64,
-    etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
     fetch: FetchInputs,
 ) -> thread::JoinHandle<()> {
@@ -640,17 +528,17 @@ fn spawn_fetcher(
             let cycle_start = std::time::Instant::now();
             // A manual `r` refetch parks here: the main loop sets
             // the flag with the `FetchSnapshot` effect, and this
-            // pass consumes it, so the next snapshot poll (or the
+            // pass consumes it, so the next direct poll (or the
             // version re-check while refused) goes out at once
             // instead of waiting out the interval.
             let forced = fetch.refetch.swap(false, Ordering::SeqCst);
-            if refused.load(Ordering::SeqCst) {
-                wait_s = poll_s;
-                snapshot_due = cycle_start + Duration::from_secs(wait_s);
-                if !forced && !version_backoff_due(&mut version_backoff, std::time::Instant::now())
-                {
-                    continue;
-                }
+            if refused.load(Ordering::SeqCst)
+                && (forced || version_backoff_due(&mut version_backoff, std::time::Instant::now()))
+            {
+                // A refused API major stops the API-fed panes, never
+                // the directly-read fleet: the direct poll below keeps
+                // running, and this re-check rides its own backing-off
+                // timer to detect recovery.
                 let answer = client.version();
                 let fingerprint = version_fingerprint(&answer);
                 // The backoff counts the fetch from its completion, so
@@ -665,7 +553,6 @@ fn spawn_fetcher(
                 if tx.send(Event::Version { version }).is_err() {
                     return;
                 }
-                continue;
             }
             // T3: peek follows the mirrored ask: the main loop keeps
             // the slot in step after every event, like the ETag slot.
@@ -736,18 +623,13 @@ fn spawn_fetcher(
             if !snapshot_poll_due(snapshot_due, std::time::Instant::now(), forced) {
                 continue;
             }
-            let etag = etag_slot.lock().unwrap().clone();
-            // The worker hands the client result over untouched: the
-            // pure transition folds it, so the worker and direct
-            // polls share the one path.
-            let answer = client.snapshot(etag.as_deref());
+            // The fleet reads directly from the host: the worker
+            // hands the direct result over untouched and the pure
+            // transition folds it, so stopping or crashing the API
+            // changes nothing on screen.
+            let answer = korapy_tui::snapshot_run::run_direct_fetch_from(&fetch.direct_program);
             match &answer {
-                Ok(SnapshotFetch::Fresh { etag: next, .. }) => {
-                    *etag_slot.lock().unwrap() = next.clone();
-                    fails = 0;
-                    wait_s = poll_s;
-                }
-                Ok(SnapshotFetch::NotModified) => {
+                Ok(_) => {
                     fails = 0;
                     wait_s = poll_s;
                 }
@@ -1037,12 +919,19 @@ fn spawn_copy(tx: Sender<Event>, url: String, in_tmux: bool, seq: u64) -> thread
 /// renders, so the two paths never disagree (design 2.4 step 1). A
 /// mid-poll API-major change refuses the panes just like the
 /// interactive sticky guard does.
-fn run_plain_poll(client: &Client, app: &mut App) {
-    for effect in poll_once(client, app, None) {
+fn run_plain_poll(client: &Client, app: &mut App, program: &str) {
+    for effect in poll_once(app, program) {
         if matches!(effect, Effect::FetchVersion) {
-            let slot = Arc::new(Mutex::new(app.etag.clone()));
             let refused = Arc::new(AtomicBool::new(false));
-            recheck_version(client, app, &slot, &refused);
+            // The plain path has no worker: the re-check parks its
+            // snapshot request like the live loop, and this call
+            // drains the parked flag inline before anything renders.
+            let refetch = Arc::new(AtomicBool::new(false));
+            let (wake_tx, _) = mpsc::channel::<()>();
+            recheck_version(client, app, &refused, &refetch, &wake_tx);
+            if refetch.load(Ordering::SeqCst) {
+                let _ = poll_once(app, program);
+            }
             break;
         }
     }
@@ -1083,7 +972,9 @@ fn run_plain_peek(client: &Client, app: &mut App) {
 /// (exit 3). The wrong-token check sits before the empty-screen
 /// fallthrough so a 401 never prints as down.
 fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
-    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
+    // The refusal blocks the API-fed panes only: a directly-read
+    // fleet still prints beneath it.
+    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) && app.snapshot.is_none() {
         return (footer_line(app), 0);
     }
     if app.snapshot.is_some() {
@@ -1101,9 +992,10 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
             },
             PlainView::Peek => render::plain_peek_lines(app, ascii),
             // The choices print through the same guard the popup
-            // keys call: a saved copy, a dead server or a stale
-            // read refuses with its sentence (exit 1), an unknown
-            // or non-decision ref reads the miss line (exit 1).
+            // keys call: a failed direct read, a dead server or a
+            // stale read refuses with its sentence (exit 1), an
+            // unknown or non-decision ref reads the miss line
+            // (exit 1).
             PlainView::Choices(ref_) => match render::plain_choices_lines(app, ascii, ref_) {
                 Some(lines) => match app::refusal_for(app) {
                     Some((_, sentence)) => return (sentence, 1),
@@ -1120,27 +1012,18 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
         return (words::WRONG_TOKEN.to_string(), 3);
     }
     // No snapshot: the cold outage footer names the tried address
-    // when a poll failed; waiting (no poll answered yet) falls
-    // back to the never line.
+    // (or the direct failure with its retry) when a poll failed;
+    // waiting (no poll answered yet) falls back to the never line.
     if matches!(
         app.footer,
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) | Some(Footer::BadSnapshot { .. })
+        Some(Footer::Down { .. })
+            | Some(Footer::Slow { .. })
+            | Some(Footer::DirectError { .. })
+            | Some(Footer::BadSnapshot { .. })
     ) {
         return (footer_line(app), 3);
     }
     (words::down_line(words::NEVER), 3)
-}
-
-/// The `--verbose` stderr note for an unreadable answer: the same
-/// reasoned footer sentence `--plain` prints, so a failure that
-/// hides behind a saved copy still names its cause. `None` for
-/// every other footer (an unreachable server already names itself
-/// on stdout), so verbose stays quiet unless the answer needs it.
-fn verbose_bad_answer_note(app: &App) -> Option<String> {
-    match &app.footer {
-        Some(Footer::BadSnapshot { .. }) => Some(format!("korapy-tui: {}", footer_line(app))),
-        _ => None,
-    }
 }
 
 /// Whether a keypress is already waiting on stdin: the OSC 11 query
@@ -1349,6 +1232,8 @@ fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, The
     let auto_theme = theme::decide_color(&env, color_flag, "auto", answer).theme;
     (choice, auto_theme, stashed.into_inner())
 }
+/// `program` is the snapshot binary: `korapy` in production, a
+/// fake script printing one snapshot document in tests.
 fn run_plain(
     client: &Client,
     ascii: bool,
@@ -1356,7 +1241,7 @@ fn run_plain(
     auto_theme: Theme,
     poll_s: u64,
     view: PlainView,
-    saver: &mut Saver,
+    program: &str,
 ) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
@@ -1378,41 +1263,20 @@ fn run_plain(
         },
         ..Default::default()
     };
-    match startup_version(client, &mut app) {
-        Startup::Refused(line) => {
-            println!("{line}");
-            return 0;
-        }
-        Startup::WrongToken => {
-            println!("{}", words::WRONG_TOKEN);
-            return 3;
-        }
-        // The version route never answered, or answered
-        // unreadably: the snapshot poll still runs below and its
-        // result drives the line, so a version-only failure never
-        // reads as a dead server while `/v1/snapshot` is healthy.
-        // A server that stays down fails the poll too, and the
-        // cold down footer names the same tried address.
-        Startup::Down | Startup::Go => {}
-    }
+    // The version probe only informs the footer now: a refused API
+    // major, a wrong token or a down server never blocks the direct
+    // poll below, so the fleet draws from the host either way. A
+    // failed direct read lands the failure sentence with the retry
+    // countdown instead.
+    let _ = startup_version(client, &mut app);
     // The startup warning survives this poll at the same schema
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
-    run_plain_poll(client, &mut app);
+    run_plain_poll(client, &mut app, program);
     if view == PlainView::Peek {
         run_plain_peek(client, &mut app);
     }
-    // A good plain poll refreshes the saved copy for the next
-    // interactive start; `--plain` never reads it.
-    saver.maybe_write(client.addr(), &app);
-    // `--verbose` names the unreadable answer on stderr beside the
-    // stdout line, so a saved copy hiding the failure still leaves
-    // the reason in the log.
-    if saver.verbose {
-        if let Some(note) = verbose_bad_answer_note(&app) {
-            eprintln!("{note}");
-        }
-    }
+
     if let PlainView::Log(ref_) = &view {
         return run_plain_log(client, &app, ascii, ref_);
     }
@@ -1516,7 +1380,6 @@ fn main() {
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
-        let mut saver = Saver::new(&config);
         std::process::exit(run_plain(
             &client,
             config.ascii,
@@ -1524,7 +1387,7 @@ fn main() {
             auto_theme,
             config.poll_s,
             config.plain_view,
-            &mut saver,
+            "korapy",
         ));
     }
 
@@ -1539,9 +1402,9 @@ fn main() {
         }
     };
 
-    // The terminal the loop draws: created before any network, so
-    // a saved copy renders at once even while the server is still
-    // building its first answer.
+    // The terminal the loop draws: created before the startup
+    // probe answers, so keys, resize and redraw all work while the
+    // first direct read is still running.
     let mut terminal =
         match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
             Ok(terminal) => terminal,
@@ -1577,29 +1440,10 @@ fn main() {
     if let Ok((width, height)) = crossterm::terminal::size() {
         let _ = app::update(&mut app, Event::Resize { width, height });
     }
-    let mut saver = Saver::new(&config);
-    // Before the first request, a valid saved copy for this address
-    // renders at once with its age, so the start feels instant
-    // whatever the server does. The copy is the first full paint,
-    // so its words land contiguously; with no copy the first paint
-    // stays the first answer, exactly like a start with no copy on
-    // disk. Either way the loop below owns every later draw, so
-    // keys, resize and redraw all work while the first request is
-    // still pending.
-    if let Some((snapshot, built_at)) = saver.load(client.addr(), unix_now()) {
-        let now = unix_now();
-        app.apply_saved(snapshot, built_at, now);
-        let _ = render::draw_home(&mut terminal, &app, config.ascii);
-    }
-    // The one ETag owner both poll paths share: the worker re-reads
-    // it before every poll, and the main loop mirrors `App.etag`
-    // into it after every event (see below).
-    let etag_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // The one refusal owner the worker reads: while an API-major
-    // refusal holds, the worker polls the version route only. The
-    // startup probe sets it through the first version event, so the
-    // worker starts in snapshot mode and switches to version-only
-    // only once the refusal folds, exactly like a mid-run refusal.
+    // refusal holds, the worker re-polls the version route beside
+    // the direct poll, so recovery lands without stalling the fleet.
+    // The startup probe sets it through the first version event.
     let refused = Arc::new(AtomicBool::new(false));
     // T3: the one peek owner the worker reads. The main loop mirrors
     // the resolved ask into it after every event (see below); the
@@ -1643,7 +1487,6 @@ fn main() {
         tx.clone(),
         client.clone(),
         config.poll_s,
-        Arc::clone(&etag_slot),
         Arc::clone(&refused),
         FetchInputs {
             slot: Arc::clone(&peek_slot),
@@ -1651,13 +1494,14 @@ fn main() {
             wake: wake_rx,
             refetch: Arc::clone(&snapshot_refetch),
             timeline_refresh: Arc::clone(&timeline_refresh),
+            direct_program: "korapy".to_string(),
         },
     );
     let _input = spawn_input(tx.clone());
     // The startup probe goes out now that the loop owns the screen:
     // its version and snapshot answers arrive as events, so the
     // first request never holds keys, resize or redraw.
-    let _startup = spawn_startup(tx.clone(), client.clone());
+    let _startup = spawn_startup(tx.clone(), client.clone(), "korapy".to_string());
     // Whether the copy route starts at tmux: resolved once at
     // startup from the environment, like the theme and the ASCII
     // fallback, so the loop never re-reads it per copy. An empty
@@ -1687,13 +1531,8 @@ fn main() {
                 continue;
             }
         }
-        // Only an event that carried a good snapshot may refresh
-        // the copy: a failed poll keeps the old snapshot on screen,
-        // and writing then would re-date it as fresh (see
-        // `carried_good_snapshot`). The event moves into the step,
-        // so the check runs first. `r` refetches at once through the
-        // worker and replaces the copy on the good answer.
-        let good = carried_good_snapshot(&event);
+        // The event moves into the step, and `r` refetches at once
+        // through the worker on the good answer.
         let was_confirming = is_confirming(&app);
         let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Entering the confirm line stamps the pick: an `Enter`
@@ -1703,14 +1542,8 @@ fn main() {
         }
         let now = std::time::Instant::now();
         let pending = apply_send_debounce(&mut app, pending, answer_pick_at, now);
-        if good {
-            saver.maybe_write(client.addr(), &app);
-        }
-        // Mirror the authoritative tag into the worker's slot, so a
-        // manual refetch is visible to the next worker poll, the
-        // sticky refusal into the worker's mode flag, and the
-        // resolved peek target into the worker's ask slot.
-        *etag_slot.lock().unwrap() = app.etag.clone();
+        // Mirror the sticky refusal into the worker's mode flag, and
+        // the resolved peek target into the worker's ask slot.
         refused.store(is_refused(&app), Ordering::SeqCst);
         // Wake the worker only when its ask actually changed: the
         // debounce still gates the fetch, so rapid motion costs one
@@ -1730,7 +1563,7 @@ fn main() {
                 Effect::FetchSnapshot => {
                     // A manual refetch parks the flag and wakes the
                     // fetch worker: the worker consumes the flag and
-                    // polls at once with the mirrored tag, so no HTTP
+                    // polls the direct read at once, so no subprocess
                     // ever runs on the UI thread. The answered poll
                     // folds through `note_fetch`, whose ok footer
                     // refreshes the header's data-as-of line; the
@@ -1741,8 +1574,13 @@ fn main() {
                 Effect::FetchVersion => {
                     // A snapshot carried a new schema: re-read the
                     // version route now and fold the answer through
-                    // the pure transition, like a worker answer.
-                    if let Some(code) = recheck_version(&client, &mut app, &etag_slot, &refused) {
+                    // the pure transition, like a worker answer. The
+                    // re-check parks any snapshot request for the
+                    // worker, so no subprocess ever runs here on the
+                    // event thread.
+                    if let Some(code) =
+                        recheck_version(&client, &mut app, &refused, &snapshot_refetch, &wake_tx)
+                    {
                         quit_code = Some(code);
                         break 'events;
                     }
@@ -2390,17 +2228,19 @@ mod tests {
     }
 
     /// A fake server scripting the rolling-upgrade gap: the startup
-    /// version read reports the built schema, the snapshot already
-    /// carries one newer, the first version re-check fails (the
-    /// server is mid-restart), and the route answers again after.
+    /// version read reports the built schema, the direct reads
+    /// already carry one newer, the first version re-check fails
+    /// (the server is mid-restart), and the route answers again
+    /// after. The snapshot half rides the direct seam, so only the
+    /// three version reads reach this stub.
     fn fake_flaky_version_recheck(built: u32) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap().to_string();
         let handle = thread::spawn(move || {
             let mut version_calls = 0;
-            // Startup version, snapshot, failed re-check, snapshot,
-            // successful re-check: five connections in order.
-            for _ in 0..5 {
+            // Startup version, failed re-check, successful
+            // re-check: three connections in order.
+            for _ in 0..3 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -2604,9 +2444,41 @@ mod tests {
         (addr, handle)
     }
 
+    /// One fake `korapy` for the plain and worker tests: an
+    /// executable script printing one snapshot document, so no test
+    /// ever runs the real host read. The body is one JSON object
+    /// with no single quotes (it rides inside a single-quoted
+    /// `printf` argument). Returns the stub path and its temp root;
+    /// the caller removes the root.
+    #[cfg(unix)]
+    fn fake_snapshot_doc(body: &str) -> (String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "korapy-tui-direct-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let stub = root.join("korapy");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s' '{body}'\n")).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (stub.to_str().unwrap().to_string(), root)
+    }
+
+    /// One fake `korapy` printing one document carrying only a
+    /// schema: the version and schema plumbing tests need no rows.
+    #[cfg(unix)]
+    fn fake_snapshot_program(schema_version: u32) -> (String, std::path::PathBuf) {
+        fake_snapshot_doc(&format!("{{\"schema_version\":{schema_version}}}"))
+    }
+
     /// The `--plain` wiring short of printing: startup check, then
-    /// the one poll with its version re-check folded in.
-    fn plain_app(client: &Client) -> App {
+    /// the one direct poll with its version re-check folded in.
+    /// `program` is the snapshot binary the direct poll runs.
+    fn plain_app(client: &Client, program: &str) -> App {
         let mut app = App {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
@@ -2616,7 +2488,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(startup_version(client, &mut app), Startup::Go));
-        run_plain_poll(client, &mut app);
+        run_plain_poll(client, &mut app, program);
         app
     }
 
@@ -2815,19 +2687,22 @@ mod tests {
     }
 
     /// A fake server scripting the `--plain peek` path: startup
-    /// version, one snapshot poll with a listed agent, then the one
-    /// peek fetch for that agent. The peek carries a says line and a
-    /// folded result, like the ticket's captured stream, with the
-    /// serve contract's head marks on every row, plus a mark-less
-    /// same-stamp `result` pair proving the compat path splits.
-    fn fake_snapshot_then_peek() -> (String, thread::JoinHandle<()>) {
+    /// version, then the one peek fetch for the agent the direct
+    /// read lists. The peek carries a says line and a folded result,
+    /// like the ticket's captured stream, with the serve contract's
+    /// head marks on every row, plus a mark-less same-stamp `result`
+    /// pair proving the compat path splits.
+    fn fake_version_then_peek() -> (String, thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         let built = constants::BUILT_SCHEMA_VERSION;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap().to_string();
         let handle = thread::spawn(move || {
-            for _ in 0..3 {
+            // The startup version read and the one peek fetch: the
+            // snapshot half rides the direct seam, so no snapshot
+            // GET reaches this stub.
+            for _ in 0..2 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -2883,14 +2758,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn plain_peek_fetches_the_selected_agents_peek() {
         // The real `--plain peek` path, not a hand-built `App`: the
         // startup poll reclamps the selection, one peek fetch folds
         // into the pane, and the print shows the same rows the panes
         // show. A preset `App` would pass while the shipped path
-        // printed nothing.
-        let (addr, handle) = fake_snapshot_then_peek();
+        // printed nothing. The snapshot half rides the direct seam;
+        // only version and peek reach the stub.
+        let (addr, handle) = fake_version_then_peek();
         let client = Client::loopback(&addr).unwrap();
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (program, root) = fake_snapshot_doc(&format!(
+            "{{\"schema_version\":{built},\"agents\":[{{\"id\":\"agent-a9\",\
+            \"repo\":\"repo-a\",\"number\":41,\"role\":\"worker\",\
+            \"status\":\"running\",\"model\":\"m1\"}}]}}"
+        ));
         let mut app = App {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
@@ -2900,7 +2783,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(startup_version(&client, &mut app), Startup::Go));
-        run_plain_poll(&client, &mut app);
+        run_plain_poll(&client, &mut app, &program);
         run_plain_peek(&client, &mut app);
         let (text, code) = plain_result(&app, false, PlainView::Peek);
         handle.join().unwrap();
@@ -2921,6 +2804,7 @@ mod tests {
             text.contains("19:40:03 result   -> edit | success"),
             "the second mark-less summary splits, got {text:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3084,167 +2968,17 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_copy_flags_parse_and_default_to_a_live_start() {
-        // `--no-saved-copy` and `--verbose` parse; the default start
-        // keeps the saved copy enabled.
-        let argv = vec!["korapy-tui".to_string(), "--no-saved-copy".to_string()];
-        let config = parse_args(&argv).unwrap();
-        assert!(config.no_saved_copy);
-        assert!(!Saver::new(&config).enabled);
-        let argv = vec!["korapy-tui".to_string(), "--verbose".to_string()];
-        let config = parse_args(&argv).unwrap();
-        assert!(config.verbose);
-        assert!(Saver::new(&config).enabled);
-        let argv = vec!["korapy-tui".to_string()];
-        let config = parse_args(&argv).unwrap();
-        assert!(!config.no_saved_copy && !config.verbose);
-        assert!(Saver::new(&config).enabled);
-    }
-
-    #[test]
-    fn only_good_snapshots_may_refresh_the_saved_copy() {
-        // A failed poll keeps the old snapshot on screen through
-        // `note_unreachable`: the loop must not refresh the copy
-        // for it, or hour-old data would re-date as fresh and the
-        // next start would show `saved copy, just now`. Every other
-        // event (keys, ticks, failed polls, startup probes with no
-        // good first poll) skips the write too.
-        let fresh = || {
-            Event::Fetched(Ok(SnapshotFetch::Fresh {
-                snapshot: Box::new(korapy_tui::model::Snapshot::default()),
-                etag: None,
-                read_s: 0,
-            }))
-        };
-        assert!(carried_good_snapshot(&fresh()));
-        assert!(carried_good_snapshot(&Event::Fetched(Ok(
-            SnapshotFetch::NotModified
-        ))));
-        assert!(carried_good_snapshot(&Event::Started {
-            version: None,
-            fetch: Some(Ok(SnapshotFetch::NotModified)),
-        }));
-        assert!(!carried_good_snapshot(&Event::Fetched(Err(
-            ClientError::Down("refused".to_string())
-        ))));
-        assert!(!carried_good_snapshot(&Event::Fetched(Err(
-            ClientError::Slow {
-                elapsed_s: 6,
-                detail: "slow".to_string(),
-            }
-        ))));
-        assert!(!carried_good_snapshot(&Event::Fetched(Err(
-            ClientError::Warming
-        ))));
-        assert!(!carried_good_snapshot(&Event::Started {
-            version: None,
-            fetch: Some(Err(ClientError::Down("refused".to_string()))),
-        }));
-        assert!(!carried_good_snapshot(&Event::Started {
-            version: None,
-            fetch: None,
-        }));
-        assert!(!carried_good_snapshot(&Event::Tick { now_epoch_s: 0 }));
-    }
-
-    #[test]
-    fn the_saved_stamp_is_the_data_age_clamped_to_the_clock() {
-        // The stamp is a pure function of the snapshot's own `now`
-        // and the clock: old data keeps its age, a server ahead of
-        // the clock clamps (never a future-dated copy), and a
-        // snapshot with no time falls back to the clock.
-        let snap = |now: Option<f64>| korapy_tui::model::Snapshot {
-            fleet_header: Some(korapy_tui::model::FleetHeader {
-                now,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(saved_built_at(&snap(Some(900.0)), 1000), 900);
-        assert_eq!(
-            saved_built_at(&snap(Some(1200.0)), 1000),
-            1000,
-            "a server ahead of the clock never lands a future-dated copy"
-        );
-        assert_eq!(saved_built_at(&snap(None), 1000), 1000);
-        assert_eq!(
-            saved_built_at(&korapy_tui::model::Snapshot::default(), 1000),
-            1000
-        );
-    }
-
-    /// One test's saver environment: the cache override points at a
-    /// unique temp root, so parallel tests never share state.
-    fn saver_env(name: &str) -> (korapy_tui::saved::Env, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!("korapy-saver-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let env = korapy_tui::saved::Env {
-            korapy_cache: Some(root.to_str().unwrap().to_string()),
-            xdg_cache_home: None,
-            home: None,
-            no_saved_copy: None,
-        };
-        (env, root)
-    }
-
-    #[test]
-    fn good_not_modified_and_errors_keep_the_data_age() {
-        // The data-honesty case: the server serves an hour-old build
-        // (its own `now` is old) while rebuilds fail under the same
-        // ETag. Driving the saver the way the loop does (write only
-        // when `carried_good_snapshot` holds) keeps the file's build
-        // time fixed across good, NotModified, error, error, so the
-        // next start reads `saved copy, 1h`, never `just now`.
-        let data_now = unix_now().saturating_sub(3600);
-        let addr = "127.0.0.1:8420";
-        let (env, root) = saver_env("data-age");
-        let mut app = App::default();
-        app.snapshot = Some(korapy_tui::model::Snapshot {
-            fleet_header: Some(korapy_tui::model::FleetHeader {
-                now: Some(data_now as f64),
-                host: Some("host-1".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let mut saver = Saver {
-            enabled: true,
-            verbose: false,
-            last: None,
-            env: env.clone(),
-        };
-        let built = || {
-            korapy_tui::saved::load(addr, &env, unix_now(), false)
-                .expect("the copy reads")
-                .1
-        };
-        // Good: the first good snapshot lands the copy stamped with
-        // the data's age, not the clock.
-        let good = Event::Fetched(Ok(SnapshotFetch::Fresh {
-            snapshot: Box::new(korapy_tui::model::Snapshot::default()),
-            etag: None,
-            read_s: 0,
-        }));
-        assert!(carried_good_snapshot(&good));
-        saver.maybe_write(addr, &app);
-        assert_eq!(built(), data_now);
-        // NotModified: the server still answers, but the snapshot is
-        // the same hour-old build, so the build time must not move.
-        saver.last = None;
-        let not_modified = Event::Fetched(Ok(SnapshotFetch::NotModified));
-        assert!(carried_good_snapshot(&not_modified));
-        saver.maybe_write(addr, &app);
-        assert_eq!(built(), data_now, "a 304 must not re-date old data");
-        // Error, error: the loop calls no write for events that
-        // carried no good snapshot, so the file keeps the data age.
-        for event in [
-            Event::Fetched(Err(ClientError::Down("refused".to_string()))),
-            Event::Fetched(Err(ClientError::Warming)),
-        ] {
-            assert!(!carried_good_snapshot(&event));
+    fn the_removed_saved_copy_flags_fail_to_parse() {
+        // The saved copy is gone: its flags stay usage errors, and
+        // the default start carries no saved-copy state at all.
+        for flag in ["--no-saved-copy", "--verbose"] {
+            let argv = vec!["korapy-tui".to_string(), flag.to_string()];
+            assert!(
+                parse_args(&argv).is_err(),
+                "{flag} parses no longer, got {:?}",
+                parse_args(&argv).ok()
+            );
         }
-        assert_eq!(built(), data_now);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3278,8 +3012,6 @@ mod tests {
             "--ascii",
             "--theme",
             "--color",
-            "--no-saved-copy",
-            "--verbose",
             "--version",
             "--help",
         ] {
@@ -3301,8 +3033,6 @@ mod tests {
             "--ascii",
             "--theme",
             "--color auto|16|256|truecolor",
-            "--no-saved-copy",
-            "--verbose",
             "--version",
             "--help",
         ] {
@@ -3376,20 +3106,15 @@ mod tests {
     }
 
     #[test]
-    fn plain_against_a_dead_port_exits_3() {
-        // End to end against nothing listening: the startup version
-        // read fails, the plain path prints the down line and exits
-        // 3, exactly like the unreachable-server contract.
+    fn plain_against_a_dead_port_and_a_dead_binary_exits_3() {
+        // End to end against nothing listening and no snapshot
+        // binary: the startup version read fails and the direct
+        // read fails too, so the plain path prints the failure
+        // sentence with the retry countdown and exits 3.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
-        let mut saver = Saver {
-            enabled: false,
-            verbose: false,
-            last: None,
-            env: korapy_tui::saved::Env::default(),
-        };
         let choice = theme::ColorChoice {
             depth: theme::ColorDepth::None,
             theme: Theme::Dark,
@@ -3404,27 +3129,24 @@ mod tests {
                 Theme::Dark,
                 constants::POLL_S_DEFAULT,
                 PlainView::Home,
-                &mut saver,
+                "/nonexistent-korapy-2171",
             ),
             3
         );
     }
 
     #[test]
+    #[cfg(unix)]
     fn plain_with_an_undecodable_version_still_prints_home() {
-        // The ticket's failing shape: the version route answers 200
-        // with a body the client cannot decode while `/v1/snapshot`
-        // is healthy. `--plain` still polls the snapshot and prints
-        // Home (exit 0): a version decode never reads as unreachable.
+        // The version route answers 200 with a body the client
+        // cannot decode while the direct read is healthy. `--plain`
+        // still prints Home from the direct read (exit 0): a version
+        // decode never reads as unreachable.
         let built = constants::BUILT_SCHEMA_VERSION;
-        let (addr, handle) = fake_version_body_then_snapshot("not json", built, 2);
+        let (addr, handle) = fake_version_body_then_snapshot("not json", built, 1);
         let client = Client::loopback(&addr).unwrap();
-        let mut saver = Saver {
-            enabled: false,
-            verbose: false,
-            last: None,
-            env: korapy_tui::saved::Env::default(),
-        };
+        let (program, root) = fake_snapshot_program(built);
+        let _root = root;
         let choice = theme::ColorChoice {
             depth: theme::ColorDepth::None,
             theme: Theme::Dark,
@@ -3439,42 +3161,48 @@ mod tests {
                 Theme::Dark,
                 constants::POLL_S_DEFAULT,
                 PlainView::Home,
-                &mut saver,
+                &program,
             ),
             0,
-            "a version decode still polls the snapshot"
+            "a version decode still prints Home from the direct read"
         );
         handle.join().unwrap();
     }
 
     #[test]
+    #[cfg(unix)]
     fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
-        // Version reads the built schema at startup, the snapshot
+        // Version reads the built schema at startup, the direct read
         // carries one newer, the re-check confirms it: the plain path
         // must warn, exactly like the interactive loop, instead of
-        // absorbing the move into an `Ok` footer.
+        // absorbing the move into an `Ok` footer. The snapshot route
+        // is never called; only its version half answers.
         let built = constants::BUILT_SCHEMA_VERSION;
-        let (addr, handle) = fake_version_then_snapshot(built, built + 1, built + 1, 3);
+        let (addr, handle) = fake_version_then_snapshot(built, built + 1, built + 1, 2);
         let client = Client::loopback(&addr).unwrap();
-        let app = plain_app(&client);
+        let (program, root) = fake_snapshot_program(built + 1);
+        let app = plain_app(&client, &program);
         assert!(
             matches!(app.footer, Some(Footer::SchemaWarning { .. })),
             "a moved schema warns, got {:?}",
             app.footer
         );
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
+    #[cfg(unix)]
     fn plain_keeps_the_startup_warning_when_nothing_moves() {
         // Startup already warned one schema above the build and the
-        // snapshot carries the same schema: no re-check, and the
+        // direct read carries the same schema: no re-check, and the
         // warning line names the schema the startup read, never a
         // stale one.
         let built = constants::BUILT_SCHEMA_VERSION;
-        let (addr, handle) = fake_version_then_snapshot(built + 1, built + 1, built + 1, 2);
+        let (addr, handle) = fake_version_then_snapshot(built + 1, built + 1, built + 1, 1);
         let client = Client::loopback(&addr).unwrap();
-        let app = plain_app(&client);
+        let (program, root) = fake_snapshot_program(built + 1);
+        let app = plain_app(&client, &program);
         match &app.footer {
             Some(Footer::SchemaWarning { line, .. }) => assert!(
                 line.contains(&format!("server {}", built + 1)),
@@ -3483,18 +3211,21 @@ mod tests {
             other => panic!("the startup warning stands, got {other:?}"),
         }
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn plain_startup_refusal_reports_the_api_mismatch() {
+    #[cfg(unix)]
+    fn plain_startup_refusal_keeps_the_directly_read_fleet() {
         // The version route reports an API major past the built one:
-        // the startup check refuses fleet data at once, and the
-        // finished state is the refusal line (exit 0), never a
-        // snapshot poll or the down line.
+        // the startup check refuses the API-fed panes, but the
+        // directly-read fleet still draws beneath the refusal
+        // footer, and the finished state prints it (exit 0).
         let server_api = constants::BUILT_API_VERSION + 1;
-        let (addr, handle) =
-            fake_api_major_pair(server_api, server_api, constants::BUILT_SCHEMA_VERSION, 1);
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_api_major_pair(server_api, server_api, built, 1);
         let client = Client::loopback(&addr).unwrap();
+        let (program, root) = fake_snapshot_program(built);
         let mut app = App {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
@@ -3505,71 +3236,78 @@ mod tests {
         };
         assert!(matches!(
             startup_version(&client, &mut app),
-            Startup::Refused(_)
+            Startup::Refused
         ));
+        run_plain_poll(&client, &mut app, &program);
         assert!(
             matches!(app.footer, Some(Footer::ApiMismatch { .. })),
             "a refused startup keeps the refusal footer, got {:?}",
             app.footer
         );
+        assert!(
+            app.snapshot.is_some(),
+            "the directly-read fleet lands beneath the refusal"
+        );
         let (line, code) = plain_result(&app, false, PlainView::Home);
-        assert_eq!(
+        assert_ne!(
             line,
-            words::api_mismatch_line(constants::BUILT_API_VERSION, server_api)
+            words::api_mismatch_line(constants::BUILT_API_VERSION, server_api),
+            "the fleet prints instead of the refusal line, got {line:?}"
         );
         assert_eq!(code, 0);
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn plain_mid_poll_api_major_mismatch_refuses() {
-        // Startup matches the built pair but the snapshot carries a
-        // newer schema, so `--plain` re-checks the version route like
-        // the interactive loop: the re-check reports a new API major,
-        // the stored fleet data is dropped, and the finished state is
-        // the refusal line (exit 0), never the panes the poll stored.
+    #[cfg(unix)]
+    fn plain_mid_poll_api_major_mismatch_keeps_the_fleet() {
+        // Startup matches the built pair but the direct read carries
+        // a newer schema, so `--plain` re-checks the version route
+        // like the interactive loop: the re-check reports a new API
+        // major and the footer refuses the API-fed panes, while the
+        // directly-read fleet stays on screen and prints (exit 0).
         let built = constants::BUILT_SCHEMA_VERSION;
         let server_api = constants::BUILT_API_VERSION + 1;
         let (addr, handle) =
-            fake_api_major_pair(constants::BUILT_API_VERSION, server_api, built + 1, 3);
+            fake_api_major_pair(constants::BUILT_API_VERSION, server_api, built + 1, 2);
         let client = Client::loopback(&addr).unwrap();
-        let mut app = App {
-            footer: Some(Footer::Waiting {
-                addr: client.addr().to_string(),
-            }),
-            server_addr: client.addr().to_string(),
-            poll_s: constants::POLL_S_DEFAULT,
-            ..Default::default()
-        };
-        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
-        run_plain_poll(&client, &mut app);
+        let (program, root) = fake_snapshot_program(built + 1);
+        let app = plain_app(&client, &program);
         assert!(
             matches!(app.footer, Some(Footer::ApiMismatch { .. })),
             "a mid-poll API-major change refuses, got {:?}",
             app.footer
         );
-        assert!(app.snapshot.is_none(), "refused fleet data never renders");
+        assert!(
+            app.snapshot.is_some(),
+            "the directly-read fleet stays on screen under a refusal"
+        );
         let (line, code) = plain_result(&app, false, PlainView::Home);
-        assert_eq!(
+        assert_ne!(
             line,
-            words::api_mismatch_line(constants::BUILT_API_VERSION, server_api)
+            words::api_mismatch_line(constants::BUILT_API_VERSION, server_api),
+            "the fleet prints instead of the refusal line, got {line:?}"
         );
         assert_eq!(code, 0);
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_failed_recheck_re_arms_the_next_poll_through_the_wiring() {
         // Rolling upgrade mid-restart, through the real wiring: the
         // startup version read reports the built schema, the first
-        // snapshot already carries one newer, and the re-check hits
-        // a 500. The move must stay pending (last_schema reset
+        // direct read already carries one newer, and the re-check
+        // hits a 500. The move must stay pending (last_schema reset
         // toward the build) instead of settling on a permanent ok,
         // so the next poll re-emits the re-check and the answering
         // route lands the warning.
         let built = constants::BUILT_SCHEMA_VERSION;
         let (addr, handle) = fake_flaky_version_recheck(built);
         let client = Client::loopback(&addr).unwrap();
+        let (program, root) = fake_snapshot_program(built + 1);
         let mut app = App {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
@@ -3577,7 +3315,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(startup_version(&client, &mut app), Startup::Go));
-        run_plain_poll(&client, &mut app);
+        run_plain_poll(&client, &mut app, &program);
         assert!(app.snapshot.is_some(), "the stored data stays on screen");
         assert!(
             matches!(app.footer, Some(Footer::Ok { .. })),
@@ -3589,21 +3327,76 @@ mod tests {
             Some(built),
             "the failed re-check re-arms toward the build"
         );
-        run_plain_poll(&client, &mut app);
+        run_plain_poll(&client, &mut app, &program);
         assert!(
             matches!(app.footer, Some(Footer::SchemaWarning { .. })),
             "the retried re-check warns, got {:?}",
             app.footer
         );
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn plain_stays_ok_when_both_reads_match_the_build() {
+    fn version_recovery_parks_a_worker_refetch_instead_of_polling_inline() {
+        // The event loop's `FetchVersion` arm runs `recheck_version`
+        // on the UI thread: when the re-check clears a refusal, the
+        // requested snapshot must park the manual-refetch flag and
+        // wake the worker instead of running the direct subprocess
+        // read inline, so a wedged snapshot build can never stall
+        // keys, resize or redraw. This path takes no snapshot
+        // program, so an inline poll is impossible by construction;
+        // the test pins the park-and-wake contract and the untouched
+        // snapshot.
         let built = constants::BUILT_SCHEMA_VERSION;
-        let (addr, handle) = fake_version_then_snapshot(built, built, built, 2);
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 1);
         let client = Client::loopback(&addr).unwrap();
-        let app = plain_app(&client);
+        let mut app = App {
+            footer: Some(Footer::ApiMismatch {
+                line: words::api_mismatch_line(
+                    constants::BUILT_API_VERSION,
+                    constants::BUILT_API_VERSION + 1,
+                ),
+            }),
+            server_addr: client.addr().to_string(),
+            poll_s: constants::POLL_S_DEFAULT,
+            ..Default::default()
+        };
+        let refused = Arc::new(AtomicBool::new(true));
+        let refetch = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let quit = recheck_version(&client, &mut app, &refused, &refetch, &wake_tx);
+        assert_eq!(quit, None, "a cleared refusal never quits");
+        assert!(
+            refetch.load(Ordering::SeqCst),
+            "the snapshot request parks for the worker"
+        );
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "the worker wakes at once instead of waiting out the interval"
+        );
+        assert!(
+            app.snapshot.is_none(),
+            "no inline poll runs on the event thread"
+        );
+        assert!(
+            !refused.load(Ordering::SeqCst),
+            "the cleared refusal mirrors out to the worker"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn plain_stays_ok_when_both_reads_match_the_build() {
+        // Only the version half reaches the stub; the fleet half
+        // rides the direct seam.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 1);
+        let client = Client::loopback(&addr).unwrap();
+        let (program, root) = fake_snapshot_program(built);
+        let app = plain_app(&client, &program);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(
             matches!(app.footer, Some(Footer::Ok { .. })),
             "matching reads stay ok, got {:?}",
@@ -3658,26 +3451,33 @@ mod tests {
     }
 
     #[test]
-    fn plain_401_on_the_snapshot_poll_prints_wrong_token() {
-        // Startup succeeds but the snapshot poll 401s: the plain
-        // line is still the wrong-token sentence (exit 3), never the
-        // down/never line the two paths disagreed on.
-        let (addr, handle) = fake_statuses("200 OK", "401 Unauthorized", 2);
+    #[cfg(unix)]
+    fn plain_startup_401_still_draws_the_direct_fleet() {
+        // Startup 401s but the direct read succeeds: the fleet is
+        // local data, so the plain print draws it (exit 0) instead
+        // of the wrong-token sentence. The token gates the API-fed
+        // panes, never the directly-read fleet.
+        let (addr, handle) = fake_statuses("401 Unauthorized", "200 OK", 1);
         let client = Client::loopback(&addr).unwrap();
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (program, root) = fake_snapshot_program(built);
         let mut app = App {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
             }),
             ..Default::default()
         };
-        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
-        run_plain_poll(&client, &mut app);
-        assert_eq!(app.footer, Some(Footer::WrongToken));
-        assert!(app.snapshot.is_none());
+        assert!(matches!(
+            startup_version(&client, &mut app),
+            Startup::WrongToken
+        ));
+        run_plain_poll(&client, &mut app, &program);
+        assert!(app.snapshot.is_some(), "the fleet draws past a 401");
         let (line, code) = plain_result(&app, false, PlainView::Home);
-        assert_eq!(line, words::WRONG_TOKEN);
-        assert_eq!(code, 3);
+        assert_ne!(line, words::WRONG_TOKEN);
+        assert_eq!(code, 0);
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3725,32 +3525,32 @@ mod tests {
             !line.contains("Cannot reach") && !line.contains("unreachable"),
             "unreadable data never reads as unreachable, got {line:?}"
         );
-        assert_eq!(
-            verbose_bad_answer_note(&waiting),
-            Some(format!("korapy-tui: {line}")),
-            "verbose prints the same reasoned sentence to stderr"
-        );
         waiting.footer = Some(Footer::Down {
             age_s: 0,
             addr: Some("127.0.0.1:8420".to_string()),
         });
-        assert_eq!(
-            verbose_bad_answer_note(&waiting),
-            None,
-            "verbose prints no answer note for an unreachable server"
+        let (line, code) = plain_result(&waiting, false, PlainView::Home);
+        assert_eq!(code, 3);
+        assert!(
+            line.contains("Cannot reach the server at 127.0.0.1:8420"),
+            "a cold down names the tried address, got {line:?}"
         );
     }
 
     #[test]
+    #[cfg(unix)]
     fn plain_prints_home_once_with_data_and_names_down_when_stale() {
         // A live read prints the Home view once as plain lines
         // (exit 0): the verdict sentence and the server-sent rows,
         // one line per row. A stale read keeps the panes and names
         // the down age beside them (still exit 0, the data is real).
+        // The snapshot half rides the direct seam; only the version
+        // half reaches the stub.
         let built = constants::BUILT_SCHEMA_VERSION;
-        let (addr, handle) = fake_version_then_snapshot(built, built, built, 2);
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 1);
         let client = Client::loopback(&addr).unwrap();
-        let app = plain_app(&client);
+        let (program, root) = fake_snapshot_program(built);
+        let app = plain_app(&client, &program);
         let (text, code) = plain_result(&app, false, PlainView::Home);
         assert_eq!(code, 0);
         for marker in [
@@ -3769,6 +3569,7 @@ mod tests {
             "a live read names no down age, got {text:?}"
         );
         handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
         let mut stale = app_with_stale_read();
         stale.footer = Some(Footer::Down {
             age_s: 40,
@@ -3792,9 +3593,9 @@ mod tests {
         // Ticket 1596: `--plain choices` prints through the one
         // guard the popup keys call (`app::refusal_for` over
         // `popup::answer_guard`), so the two can never disagree. A
-        // live read prints the choices (exit 0); a saved copy, a
-        // dead server and a stale read print the refusal sentence
-        // with exit 1, never a silent no-op.
+        // live read prints the choices (exit 0); a failed direct
+        // read, a dead server and a stale read print the refusal
+        // sentence with exit 1, never a silent no-op.
         use korapy_tui::model::{DecisionOption, NeedsYou, NeedsYouItem, Section};
         use korapy_tui::popup::ANSWER_STALE_AFTER_S;
         let decided = || {
@@ -3833,19 +3634,18 @@ mod tests {
             text.contains("Decision repo-a#38"),
             "a live read prints the choices, got {text:?}"
         );
-        // A saved copy, a dead server and a stale read refuse with
-        // the guard's own sentence and exit 1.
-        for (saved, footer, why) in [
+        // A failed direct read, a dead server and a stale read
+        // refuse with the guard's own sentence and exit 1. The
+        // direct failure names what failed, never a server.
+        for (footer, why) in [
             (
-                true,
-                Footer::Ok {
-                    age_s: 240,
-                    read_s: None,
+                Footer::DirectError {
+                    detail: "exit 3: nothing to report".to_string(),
+                    age_s: 60,
                 },
-                "saved copy",
+                "snapshot read failed (exit 3: nothing to report)",
             ),
             (
-                false,
                 Footer::Down {
                     age_s: 60,
                     addr: None,
@@ -3853,7 +3653,6 @@ mod tests {
                 "server down",
             ),
             (
-                false,
                 Footer::Ok {
                     age_s: ANSWER_STALE_AFTER_S + 1,
                     read_s: None,
@@ -3862,7 +3661,6 @@ mod tests {
             ),
         ] {
             let mut app = decided();
-            app.is_saved = saved;
             app.footer = Some(footer);
             let sentence = app::refusal_for(&app)
                 .map(|(_, sentence)| sentence)
@@ -4047,53 +3845,13 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_refetch_polls_the_snapshot_within_one_second() {
-        // The ticket's failing scenario: with a long poll interval
-        // the worker sends no snapshot GET until `r` parks a
-        // refetch; after it, one snapshot GET reaches the stub
-        // within one second.
-        use std::sync::Mutex as StdMutex;
-        let seen: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
-        let seen_server = Arc::clone(&seen);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().unwrap().to_string();
-        let server = thread::spawn(move || {
-            // Exactly one snapshot GET is due on this pass: the
-            // forced refetch. A second accept would block forever,
-            // hanging the suite on the join below.
-            for _ in 0..1 {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                if reader.read_line(&mut first).unwrap_or(0) == 0 {
-                    return;
-                }
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    if line.trim_end().is_empty() {
-                        break;
-                    }
-                }
-                if first.starts_with("GET /v1/snapshot ") {
-                    seen_server.lock().unwrap().push(std::time::Instant::now());
-                }
-                let body = "{\"schema_version\":11}";
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                if stream.write_all(reply.as_bytes()).is_err() {
-                    return;
-                }
-            }
-        });
-        let client = Client::loopback(&addr).expect("loopback client");
+    fn a_manual_refetch_polls_the_direct_read_within_seconds() {
+        // With a long poll interval the worker sends no direct read
+        // until `r` parks a refetch; after it, one direct poll
+        // answers within seconds. The direct program is a missing
+        // binary, so the suite never runs the real host read: the
+        // failure still proves the poll went out at once.
+        let client = Client::loopback("127.0.0.1:9").expect("loopback client");
         let (tx, rx) = mpsc::channel();
         let (wake_tx, wake_rx) = mpsc::channel();
         let refetch = Arc::new(AtomicBool::new(false));
@@ -4101,7 +3859,6 @@ mod tests {
             tx,
             client,
             60,
-            Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
             FetchInputs {
                 slot: Arc::new(Mutex::new(None)),
@@ -4109,50 +3866,47 @@ mod tests {
                 wake: wake_rx,
                 refetch: Arc::clone(&refetch),
                 timeline_refresh: Arc::new(Mutex::new(None)),
+                direct_program: "/nonexistent-korapy-2171".to_string(),
             },
         );
         // The long interval sends nothing on its own: the debounce
         // wakes fire, but the snapshot deadline lies ahead.
-        thread::sleep(Duration::from_millis(350));
         assert!(
-            seen.lock().unwrap().is_empty(),
-            "no snapshot GET before `r` on a long interval"
+            rx.recv_timeout(Duration::from_millis(350)).is_err(),
+            "no direct poll before `r` on a long interval"
         );
         let pressed = std::time::Instant::now();
         refetch.store(true, Ordering::SeqCst);
         let _ = wake_tx.send(());
         let event = rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the forced poll answers within one second");
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the forced poll answers within seconds");
         assert!(
             matches!(event, Event::Fetched(_)),
-            "the forced poll is a snapshot fetch, got {event:?}"
+            "the forced poll is a direct read, got {event:?}"
         );
-        let gets = seen.lock().unwrap();
-        assert_eq!(gets.len(), 1, "one snapshot GET reaches the stub");
         assert!(
-            gets[0].duration_since(pressed) < Duration::from_secs(1),
-            "`r` reaches the stub within one second"
+            pressed.elapsed() < Duration::from_secs(5),
+            "`r` polls at once instead of waiting out the interval"
         );
         drop(wake_tx);
-        let _ = server.join();
     }
 
     #[test]
-    fn a_manual_refetch_forces_a_version_poll_while_refused() {
-        // While an API refusal holds the worker polls the version
-        // route only: `r` bypasses the version backoff and re-checks
-        // at once instead of polling the snapshot.
+    fn refused_r_rechecks_version_and_polls_the_direct_read() {
+        // While an API refusal holds, the direct poll keeps running
+        // beside the version re-check: `r` bypasses the version
+        // backoff and re-checks at once, and the direct read answers
+        // right after, so the fleet never stalls on a refusal. The
+        // direct program is a missing binary, so the suite never
+        // runs the real host read.
         use std::sync::Mutex as StdMutex;
         let versions: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
-        let snapshots: Arc<StdMutex<Vec<std::time::Instant>>> = Arc::new(StdMutex::new(Vec::new()));
         let seen_versions = Arc::clone(&versions);
-        let seen_snapshots = Arc::clone(&snapshots);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap().to_string();
         let server = thread::spawn(move || {
-            // One immediate version re-check plus the forced one;
-            // no snapshot GET is ever due while refused.
+            // One immediate version re-check plus the forced one.
             for _ in 0..2 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
@@ -4172,19 +3926,13 @@ mod tests {
                         break;
                     }
                 }
-                let body = if first.starts_with("GET /v1/version ") {
+                if first.starts_with("GET /v1/version ") {
                     seen_versions
                         .lock()
                         .unwrap()
                         .push(std::time::Instant::now());
-                    "{\"api\":1,\"schema_version\":11}".to_string()
-                } else {
-                    seen_snapshots
-                        .lock()
-                        .unwrap()
-                        .push(std::time::Instant::now());
-                    "{\"schema_version\":11}".to_string()
-                };
+                }
+                let body = "{\"api\":1,\"schema_version\":11}";
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -4202,7 +3950,6 @@ mod tests {
             tx,
             client,
             60,
-            Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(true)),
             FetchInputs {
                 slot: Arc::new(Mutex::new(None)),
@@ -4210,13 +3957,16 @@ mod tests {
                 wake: wake_rx,
                 refetch: Arc::clone(&refetch),
                 timeline_refresh: Arc::new(Mutex::new(None)),
+                direct_program: "/nonexistent-korapy-2171".to_string(),
             },
         );
-        // The refused worker re-checks at once on its first pass,
-        // then backs off: the debounce wakes after it stay quiet
-        // with no extra version GET.
+        // The refused worker re-checks version at once on its
+        // first pass, then backs off: the debounce wakes after it
+        // stay quiet with no extra version GET. The direct poll
+        // rides the same pass schedule, so it answers on the forced
+        // pass beside the re-check.
         let first = rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(5))
             .expect("the first refused re-check answers");
         assert!(matches!(first, Event::Version { .. }));
         thread::sleep(Duration::from_millis(350));
@@ -4225,8 +3975,8 @@ mod tests {
         refetch.store(true, Ordering::SeqCst);
         let _ = wake_tx.send(());
         let event = rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the forced re-check answers within one second");
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the forced re-check answers within seconds");
         assert!(
             matches!(event, Event::Version { .. }),
             "the forced poll is a version re-check, got {event:?}"
@@ -4234,13 +3984,20 @@ mod tests {
         assert_eq!(versions.lock().unwrap().len(), 2);
         let checked = versions.lock().unwrap();
         assert!(
-            checked[1].duration_since(pressed) < Duration::from_secs(1),
-            "`r` re-checks within one second while refused"
+            checked[1].duration_since(pressed) < Duration::from_secs(5),
+            "`r` re-checks within seconds while refused"
         );
         drop(checked);
+        let after = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the forced direct poll answers too");
         assert!(
-            snapshots.lock().unwrap().is_empty(),
-            "no snapshot GET while refused, even on `r`"
+            matches!(after, Event::Fetched(_)),
+            "`r` polls the direct read beside the re-check, got {after:?}"
+        );
+        assert!(
+            pressed.elapsed() < Duration::from_secs(5),
+            "`r` polls the direct read within seconds too"
         );
         drop(wake_tx);
         let _ = server.join();

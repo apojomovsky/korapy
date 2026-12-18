@@ -40,18 +40,16 @@ pub fn ceil_secs(elapsed: Duration) -> u64 {
     elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
 }
 
-/// What a snapshot fetch answered.
+/// What a snapshot fetch answered: always a fresh document with
+/// the whole-call read time in seconds for the slow-read line.
+/// The direct read builds every document fresh, so there are no
+/// conditional requests and no not-modified answer.
 #[derive(Debug, Clone)]
 pub enum SnapshotFetch {
-    /// A fresh document, its new ETag (when the server sent one),
-    /// and the whole-call read time in seconds for the slow-read line.
     Fresh {
         snapshot: Box<Snapshot>,
-        etag: Option<String>,
         read_s: u64,
     },
-    /// 304: the server says our copy is still current.
-    NotModified,
 }
 
 /// What the client reports instead of panicking.
@@ -72,15 +70,14 @@ pub enum ClientError {
     /// The server answered TCP but the reply never arrived in time:
     /// the footer says slow with the elapsed time, never unreachable.
     Slow { elapsed_s: u64, detail: String },
-    /// The server is up but has no build yet (503 warming): the
-    /// footer keeps waiting instead of reading down.
-    Warming,
     /// The server answered 401 (a non-loopback setup or a stray token).
     Unauthorized,
     /// The server answered 421 (non-loopback Host).
     Misdirected,
-    /// The server answered 304 with no prior copy; retry without ETag.
-    UnexpectedNotModified,
+    /// The local fleet read failed: the `korapy snapshot --json`
+    /// detail, folded through the same fetch path as the API
+    /// answers so one transition owns every fleet result.
+    Direct(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -94,10 +91,9 @@ impl std::fmt::Display for ClientError {
             ClientError::Slow { elapsed_s, detail } => {
                 write!(f, "slow server: {detail} (took {elapsed_s} s)")
             }
-            ClientError::Warming => write!(f, "server warming up"),
             ClientError::Unauthorized => write!(f, "Wrong token: this server answered 401."),
             ClientError::Misdirected => write!(f, "server refused a non-loopback host (421)"),
-            ClientError::UnexpectedNotModified => write!(f, "unexpected 304 with no ETag"),
+            ClientError::Direct(detail) => write!(f, "snapshot read failed: {detail}"),
         }
     }
 }
@@ -182,14 +178,13 @@ impl Client {
         self.read_timeout
     }
 
-    fn get(&self, path: &str, etag: Option<&str>) -> Result<RawResponse, ClientError> {
-        self.get_with_read_timeout(path, etag, self.read_timeout)
+    fn get(&self, path: &str) -> Result<RawResponse, ClientError> {
+        self.get_with_read_timeout(path, self.read_timeout)
     }
 
     fn get_with_read_timeout(
         &self,
         path: &str,
-        etag: Option<&str>,
         read_timeout: Duration,
     ) -> Result<RawResponse, ClientError> {
         // Slow versus down splits on the connect: a refused or
@@ -213,13 +208,9 @@ impl Client {
             .map_err(|e| ClientError::Down(e.to_string()))?;
         stream.set_read_timeout(Some(read_timeout)).map_err(slow)?;
         let host_header = self.addr.clone();
-        let mut request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
         );
-        if let Some(tag) = etag {
-            request.push_str(&format!("If-None-Match: {tag}\r\n"));
-        }
-        request.push_str("\r\n");
         stream.write_all(request.as_bytes()).map_err(slow)?;
         let mut reader = BufReader::new(stream);
         let mut status_line = String::new();
@@ -260,58 +251,16 @@ impl Client {
         Ok((status, headers, body))
     }
 
-    fn etag_of(headers: &[(String, String)]) -> Option<String> {
-        headers
-            .iter()
-            .find(|(k, _)| k == "etag")
-            .map(|(_, v)| v.clone())
-    }
-
     /// `GET /v1/version`: the pair the server reports. A 200 with
-    /// an undecodable body is answered but unreadable (like the
-    /// snapshot route), never down: the plain path still polls the
-    /// snapshot instead of printing the unreachable line.
+    /// an undecodable body is answered but unreadable, never down.
     pub fn version(&self) -> Result<VersionDoc, ClientError> {
-        let (status, _, body) = self.get("/v1/version", None)?;
+        let (status, _, body) = self.get("/v1/version")?;
         match status {
             200 => serde_json::from_slice::<VersionDoc>(&body)
                 .map_err(|e| ClientError::BadSnapshot(e.to_string())),
             401 => Err(ClientError::Unauthorized),
             421 => Err(ClientError::Misdirected),
             _ => Err(ClientError::Down(format!("version answered {status}"))),
-        }
-    }
-
-    /// `GET /v1/snapshot`, ETag aware: 304 keeps the current screen.
-    pub fn snapshot(&self, etag: Option<&str>) -> Result<SnapshotFetch, ClientError> {
-        let started = std::time::Instant::now();
-        let (status, headers, body) = self.get("/v1/snapshot", etag)?;
-        let read_s = ceil_secs(started.elapsed());
-        match status {
-            200 => {
-                let snapshot: Snapshot = serde_json::from_slice(&body)
-                    .map_err(|e| ClientError::BadSnapshot(e.to_string()))?;
-                Ok(SnapshotFetch::Fresh {
-                    snapshot: Box::new(snapshot),
-                    etag: Self::etag_of(&headers),
-                    read_s,
-                })
-            }
-            // A 304 with no prior ETag answers nothing: report it
-            // so the loop retries instead of keeping a blank screen.
-            304 => {
-                if etag.is_some() {
-                    Ok(SnapshotFetch::NotModified)
-                } else {
-                    Err(ClientError::UnexpectedNotModified)
-                }
-            }
-            // Warming means the server is up: keep waiting instead
-            // of reading down.
-            503 if is_warming(&body) => Err(ClientError::Warming),
-            401 => Err(ClientError::Unauthorized),
-            421 => Err(ClientError::Misdirected),
-            _ => Err(ClientError::Down(format!("snapshot answered {status}"))),
         }
     }
 
@@ -350,7 +299,7 @@ impl Client {
         if let Some(last) = last {
             path.push_str(&format!("&last={last}"));
         }
-        let (status, _, body) = self.get(&path, None)?;
+        let (status, _, body) = self.get(&path)?;
         match status {
             200 => {
                 let doc: PeekResponse =
@@ -374,7 +323,7 @@ impl Client {
             Self::encode_query(repo)
         );
         let read_timeout = self.read_timeout.max(TIMELINE_READ_TIMEOUT);
-        let (status, _, body) = self.get_with_read_timeout(&path, None, read_timeout)?;
+        let (status, _, body) = self.get_with_read_timeout(&path, read_timeout)?;
         match status {
             200 => {
                 let doc: TimelineDoc =
@@ -387,16 +336,6 @@ impl Client {
             _ => Err(ClientError::Down(format!("timeline answered {status}"))),
         }
     }
-}
-
-/// Whether a 503 body is the warming answer: the server is up but
-/// has no build yet. Anything else stays a plain failure.
-fn is_warming(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.get("error").cloned())
-        .and_then(|error| error.as_str().map(str::to_string))
-        .is_some_and(|error| error == "warming")
 }
 
 /// Strip control and escape bytes so peek text can never move the
@@ -537,94 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_keeps_its_screen_on_304() {
-        let (addr, handle) = fake_server(response("304 Not Modified", &[], ""));
-        let client = Client::loopback(&addr).unwrap();
-        let fetch = client.snapshot(Some("\"abc\"")).unwrap();
-        assert!(matches!(fetch, SnapshotFetch::NotModified));
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn snapshot_parses_a_ready_body() {
-        let body = r#"{"schema_version":10,"needs_you":{"items":[],"verdict":{"sentence":"Nothing needs you (0 running, 0 waiting, 0 held)."}}}"#;
-        let (addr, handle) = fake_server(response(
-            "200 OK",
-            &[("Content-Type", "application/json"), ("ETag", "\"abc\"")],
-            body,
-        ));
-        let client = Client::loopback(&addr).unwrap();
-        match client.snapshot(None).unwrap() {
-            SnapshotFetch::Fresh { snapshot, etag, .. } => {
-                assert_eq!(snapshot.schema_version, 10);
-                assert_eq!(etag.as_deref(), Some("\"abc\""));
-            }
-            SnapshotFetch::NotModified => panic!("expected a fresh body"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn a_snapshot_the_client_cannot_decode_reads_as_unreadable() {
-        // A 200 with a body that is not a snapshot is not an
-        // unreachable server: it reports the answered-but-unreadable
-        // sentence with the decode reason instead of down.
-        let (addr, handle) = fake_server(response(
-            "200 OK",
-            &[("Content-Type", "application/json")],
-            "not json",
-        ));
-        let client = Client::loopback(&addr).unwrap();
-        match client.snapshot(None).unwrap_err() {
-            ClientError::BadSnapshot(reason) => {
-                assert!(
-                    reason.contains("expected ident"),
-                    "the reason names the decode failure, got {reason:?}"
-                );
-            }
-            other => panic!("an undecodable snapshot is unreadable, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn a_snapshot_with_a_failed_quota_reader_still_reads_fresh() {
-        // The live shape when a quota reader fails: `windows` and
-        // `mark` are null on the failed provider. The whole snapshot
-        // still decodes, so the screen shows live data instead of
-        // the answered-but-unreadable sentence.
-        let body = r#"{"schema_version":14,"quota":{"now":1800000000.0,"providers":{
-            "provider-a":{"state":"ok","windows":null,"read_at":1799999000.0,
-            "stale":true,"stale_reason":"reader failed","mark":null,
-            "reader":"reader-a","error":"boom","source":"estimate",
-            "read_failed":true,"error_trimmed":"boom"}}}}"#;
-        let (addr, handle) = fake_server(response(
-            "200 OK",
-            &[("Content-Type", "application/json")],
-            body,
-        ));
-        let client = Client::loopback(&addr).unwrap();
-        match client.snapshot(None).unwrap() {
-            SnapshotFetch::Fresh { snapshot, .. } => {
-                let quota = match snapshot.quota.as_ref().expect("quota present") {
-                    crate::model::Section::Data(quota) => quota,
-                    crate::model::Section::Error { .. } => {
-                        panic!("quota must not error on a failed reader")
-                    }
-                };
-                let failed = quota
-                    .providers
-                    .get("provider-a")
-                    .expect("the failed provider stays listed");
-                assert!(failed.windows.is_empty(), "got {:?}", failed.windows);
-                assert_eq!(failed.stale, Some(true));
-            }
-            SnapshotFetch::NotModified => panic!("expected a fresh body"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
     fn a_bad_snapshot_never_reads_as_unreachable() {
         let err = ClientError::BadSnapshot("expected value".to_string());
         let text = err.to_string();
@@ -643,54 +494,11 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_body_over_the_cap_reads_as_unreadable_naming_the_cap() {
-        // A 200 whose body the client will not read is answered but
-        // unreadable, never unreachable: the reason names the cap.
-        let big = "x".repeat(BODY_CAP + 1);
-        let (addr, handle) = fake_server(response(
-            "200 OK",
-            &[("Content-Type", "application/json")],
-            &big,
-        ));
-        let client = Client::loopback(&addr).unwrap();
-        match client.snapshot(None).unwrap_err() {
-            ClientError::BadSnapshot(reason) => {
-                assert!(
-                    reason.contains(&BODY_CAP.to_string()),
-                    "the reason names the cap, got {reason:?}"
-                );
-                assert!(
-                    !reason.contains("cannot reach") && !reason.contains("unreachable"),
-                    "an over-cap body never reads as unreachable, got {reason:?}"
-                );
-            }
-            other => panic!("an over-cap body is unreadable, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
     fn a_401_reads_as_the_wrong_token_wording() {
         let (addr, handle) = fake_server(response("401 Unauthorized", &[], "{}"));
         let client = Client::loopback(&addr).unwrap();
         assert_eq!(client.version().unwrap_err(), ClientError::Unauthorized);
         handle.join().unwrap();
-    }
-
-    #[test]
-    fn a_refused_server_reads_as_down() {
-        // A refused connection never reached the server: it keeps
-        // the cannot-reach sentence, never the unreadable one.
-        let client = Client::loopback("127.0.0.1:1").unwrap();
-        match client.snapshot(None).unwrap_err() {
-            ClientError::Down(reason) => {
-                assert!(
-                    !reason.contains("could not read its answer"),
-                    "a refused server never reads as answered, got {reason:?}"
-                );
-            }
-            other => panic!("a refused server is down, got {other:?}"),
-        }
     }
 
     #[test]
@@ -832,83 +640,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_snapshot_reads_as_slow_with_the_elapsed_time() {
-        // The server accepts and then stays silent: the read timeout
-        // bounds the call and the footer says slow, never unreachable.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().unwrap().to_string();
-        let handle = thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                if line.trim_end().is_empty() {
-                    break;
-                }
-            }
-            thread::sleep(Duration::from_secs(30));
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
-        });
-        let client = Client::loopback(&addr)
-            .unwrap()
-            .with_timeouts(Duration::from_secs(3), Duration::from_millis(300));
-        match client.snapshot(None).unwrap_err() {
-            ClientError::Slow { elapsed_s, .. } => {
-                assert!(
-                    elapsed_s >= 1,
-                    "a sub-second stall still names 1 s, never 0 s"
-                );
-                assert!(elapsed_s < 10, "the slow read names its elapsed time");
-            }
-            other => panic!("a stalled read is slow, never unreachable, got {other:?}"),
-        }
-        handle.join().unwrap();
-    }
-
-    #[test]
     fn a_refused_server_stays_unreachable_not_slow() {
         let client = Client::loopback("127.0.0.1:1").unwrap();
         assert!(matches!(
             client.version().unwrap_err(),
             ClientError::Down(_)
         ));
-    }
-
-    #[test]
-    fn a_warming_server_reads_as_warming() {
-        let body = "{\"error\": \"warming\"}";
-        let (addr, handle) = fake_server(response(
-            "503 Service Unavailable",
-            &[("Content-Type", "application/json"), ("Retry-After", "1")],
-            body,
-        ));
-        let client = Client::loopback(&addr).unwrap();
-        assert_eq!(client.snapshot(None).unwrap_err(), ClientError::Warming);
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn a_ready_snapshot_carries_its_read_time() {
-        let body = r#"{"schema_version":10,"needs_you":{"items":[],"verdict":{"sentence":"Nothing needs you (0 running, 0 waiting, 0 held)."}}}"#;
-        let (addr, handle) = fake_server(response(
-            "200 OK",
-            &[("Content-Type", "application/json"), ("ETag", "\"abc\"")],
-            body,
-        ));
-        let client = Client::loopback(&addr).unwrap();
-        match client.snapshot(None).unwrap() {
-            SnapshotFetch::Fresh { read_s, .. } => {
-                assert!(read_s < 5, "a loopback read takes well under 5 s");
-            }
-            SnapshotFetch::NotModified => panic!("expected a fresh body"),
-        }
-        handle.join().unwrap();
     }
 
     #[test]
@@ -991,17 +728,6 @@ mod tests {
         }
         assert!(Client::loopback("192.0.2.1:8420").is_err());
         assert!(Client::loopback("example.com:8420").is_err());
-    }
-
-    #[test]
-    fn a_304_with_no_prior_etag_reports_and_retries() {
-        let (addr, handle) = fake_server(response("304 Not Modified", &[], ""));
-        let client = Client::loopback(&addr).unwrap();
-        assert_eq!(
-            client.snapshot(None).unwrap_err(),
-            ClientError::UnexpectedNotModified
-        );
-        handle.join().unwrap();
     }
 
     #[test]
