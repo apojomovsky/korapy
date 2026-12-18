@@ -1447,7 +1447,7 @@ class ChargeLiveUnits(unittest.TestCase):
 
 
 class HolderDisplayRole(unittest.TestCase):
-    """The holder-safe role string, distinct from the drive reviewer lookup."""
+    """The display-safe role string, distinct from the drive reviewer lookup."""
 
     ROLES = {
         "worker": {"cpu_m": 1000, "memory_mb": 2048, "pids": 100},

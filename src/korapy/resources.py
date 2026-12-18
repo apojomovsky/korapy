@@ -1602,7 +1602,7 @@ def entry_role(entry):
 
 
 def holder_display_role(entry):
-    """The holder-safe role string for a registry entry.
+    """The display-safe role string for a registry entry.
 
     ``entry_role`` read through a display-safe lens (named apart from
     the drive reviewer lookup ``drive.holder_role``): strings read
