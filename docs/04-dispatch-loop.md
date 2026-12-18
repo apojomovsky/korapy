@@ -521,6 +521,15 @@ action, never the pass verdict for a full fleet:
   holdback. Stop scanning new starts the same way, but keep scanning
   `resume`/`fix`/`review`, which may use the reserve. With the reserve
   at `0` this code never fires.
+- Share refusals at launch: the launch path applies the same
+  `admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+  slice inside each project's share: a fresh start waits past the
+  reserved slice while a resume, fix or review may use it, up to the
+  reserve past the share cap, so a freed slot goes to finishing work
+  before the next fresh start. The refusal names the tickets and roles
+  holding the share. Ceilings still cap a waiter, and an empty share
+  still admits a fitting fresh start, so the default stays usable on
+  a small host.
 - `PROJECT_CEILING` or `REPO_CAP`: skip the candidate, keep scanning
   other projects and repos.
 - Quota refusal (exit 75 from the launch path): skip the candidate and

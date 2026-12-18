@@ -220,15 +220,26 @@ means no startable candidate in the pass: a project with something to
 start never lends, so borrowing cannot take a slot under a floor. A
 ceiling still caps a project even when its share would allow more.
 
-Priorities: project weights plus role costs only. No per-ticket priority in
-version one: it would need a second ordering over tickets that projects own
-(the board's), and the count layer has no such concept to mirror.
+Priorities: project weights plus role costs, with a reserved slice for
+finishing work. `admission.reserve_for_resumes` (default `1`) holds that
+many same-sized units back from fresh starts inside each project's share
+as well as the host pool: a fresh start waits past the slice while a
+resume, fix or review may use it, up to the reserve past the share cap,
+so a freed slot goes to the reviewer or the resumed worker before the
+next fresh start. A launch race across headless processes cannot be
+ordered (drive and a coordinator retry never meet), so the share itself
+keeps the room instead of a queue. An empty share still admits a fitting
+fresh start, `0` admits like before, and ceilings cap even a waiter. No
+per-ticket priority beyond that: it would need a second ordering over
+tickets that projects own (the board's), and the count layer has no such
+concept to mirror.
 
 Queueing versus refusal: refusal with exit 75, no queue. A queue would need a
 waiter, a wakeup and an ordering across headless processes that never meet;
 exit 75 already means "no free slot, try later" and the drive pass retries.
 The verdict reason names the level that refused (host, project or role cost)
-with the numbers, the same way `admission.Verdict.reason` does.
+with the numbers, the same way `admission.Verdict.reason` does, and a share
+refusal names the tickets and roles holding the share (never unit names).
 
 Composition with the count cap and the quota gate: `launch.admit` evaluates
 in this order and the first refusal wins: disk pressure, agent count,
