@@ -1295,6 +1295,7 @@ def _run_answer_settlement(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    answered_max_age_s=None,
     out=None,
     err=None,
     events=None,
@@ -1310,7 +1311,10 @@ def _run_answer_settlement(
     holder, bounded by the worker resume budget and backoff like the
     no-checks repair. A close needs no holder (the worker may already
     be gone), while a resume still needs its managed holder, so an
-    unclaimed or foreign-held resume refuses instead of launching.
+    unclaimed or foreign-held resume refuses instead of launching. A
+    refused close older than `answered_max_age_s` (None settles without
+    ever relabeling) gets `needs-decision` back, so the next pass lists
+    it as a decision again; resume refusals keep retrying.
     Returns `{"closed", "resumed", "refused", "worker_resumes"}`.
     """
     live = set(live_units or ())
@@ -1434,7 +1438,85 @@ def _run_answer_settlement(
     closed.extend(outcome["closed"])
     resumed.extend(outcome["resumed"])
     refused.extend(outcome["refused"])
+    if answered_max_age_s is not None:
+        _relabel_stale_close_refusals(
+            due,
+            refused,
+            table,
+            comments_by_key,
+            tracker_factory=tracker_factory,
+            now=moment,
+            max_age_s=answered_max_age_s,
+            out=out,
+            events=events,
+        )
     return {"closed": closed, "resumed": resumed, "refused": refused, "worker_resumes": resumes}
+
+
+def _relabel_stale_close_refusals(
+    due, refused, table, comments_by_key, *, tracker_factory, now, max_age_s, out=None, events=None
+):
+    """Restore `needs-decision` on stale refused close answers. Thin seam.
+
+    `due` and `refused` are the settlement's own lists, `table` maps keys
+    to pass rows and `comments_by_key` the comments just read. A refused
+    `"close"` older than `max_age_s` can never converge by retrying, so
+    the loop hands the ticket back: the label goes on first, then the
+    journal entry, so the next pass lists it as a decision through the
+    offline label path. Resume refusals keep retrying instead (a holder
+    may reappear, and the resume budget escalates on its own path). A
+    ticket the tracker cannot label defers to a later pass. Returns the
+    relabeled keys in sorted order.
+    """
+    from korapy import answer as answer_mod
+
+    refused_keys = {(repo, number) for repo, number, _ in refused or ()}
+    close_keys = {(repo, number) for repo, number, action in due or () if action == "close"}
+    targets = sorted(close_keys & refused_keys)
+    rows = [table[key] for key in targets if key in (table or {})]
+    stale = answer_mod.stale_answered(
+        rows,
+        {key: (comments_by_key or {}).get(key) for key in targets},
+        now=now,
+        max_age_s=max_age_s,
+    )
+    relabeled = []
+    for repo, number in stale:
+        ref = f"{repo}#{number}"
+        tracker = None
+        if tracker_factory is not None:
+            try:
+                tracker = tracker_factory(repo)
+            except KeyError:
+                tracker = None
+        if tracker is None:
+            if out is not None:
+                print(f"{ref}: stale close refused, relabel deferred (no tracker)", file=out)
+            continue
+        add_label = getattr(tracker, "add_label", None)
+        if add_label is None:
+            if out is not None:
+                print(f"{ref}: stale close refused, relabel deferred (no label seam)", file=out)
+            continue
+        try:
+            add_label(repo, number, iface.NEEDS_DECISION)
+        except iface.TrackerRateLimited:
+            raise
+        except iface.TrackerError as problem:
+            if out is not None:
+                print(f"{ref}: stale close refused, relabel deferred ({problem})", file=out)
+            continue
+        relabeled.append((repo, number))
+        if out is not None:
+            print(
+                f"{ref}: close keeps failing, needs-decision restored so it lists again", file=out
+            )
+        if events is not None:
+            try:
+                events.append({"event": "answer-stale", "at": now, "ticket": ref})
+            except Exception:
+                pass
+    return sorted(relabeled)
 
 
 settings.register(
@@ -12268,6 +12350,7 @@ def _launching_pass(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    answered_max_age_s=None,
     push_notices=None,
     push_notice_state_path=None,
     resume_worktree_of=None,
@@ -12391,6 +12474,7 @@ def _launching_pass(
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
             worker_resume_state_path=worker_resume_state_path,
+            answered_max_age_s=answered_max_age_s,
             push_notices=push_notices,
             push_notice_state_path=push_notice_state_path,
             resume_worktree_of=resume_worktree_of,
@@ -12519,6 +12603,7 @@ def _launching_pass_body(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    answered_max_age_s=None,
     push_notices=None,
     push_notice_state_path=None,
     resume_worktree_of=None,
@@ -12649,7 +12734,9 @@ def _launching_pass_body(
     their trackers and resumes the rest on the same holder: closed
     keys leave the pass rows and resumed keys join the live set
     before gating, so the freed area opens and the resumed lane
-    holds within the same pass. `record_event` reports each answered
+    holds within the same pass. A close refused past the answered
+    window hands the ticket back with `needs-decision`, so the next
+    pass lists it as a decision again. `record_event` reports each answered
     finding as `(project, repo, number, findings)` for the dashboard
     attention; with none the finding still lands as a comment and a
     label, only the event is missing.
@@ -13165,6 +13252,7 @@ def _launching_pass_body(
                 worker_resume_max=worker_resume_max,
                 worker_resume_backoff_s=worker_resume_backoff_s,
                 worker_resume_state_path=worker_resume_state_path,
+                answered_max_age_s=answered_max_age_s,
                 out=out,
                 err=err,
                 events=journal,
@@ -13734,6 +13822,7 @@ def run_pass(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    answered_max_age_s=None,
     push_notices=None,
     push_notice_state_path=None,
     resume_worktree_of=None,
@@ -14139,6 +14228,7 @@ def run_pass(
                 worker_resume_max=worker_resume_max,
                 worker_resume_backoff_s=worker_resume_backoff_s,
                 worker_resume_state_path=worker_resume_state_path,
+                answered_max_age_s=answered_max_age_s,
                 push_notices=push_notices,
                 push_notice_state_path=push_notice_state_path,
                 resume_worktree_of=resume_worktree_of,

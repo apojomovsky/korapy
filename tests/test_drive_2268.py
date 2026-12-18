@@ -704,6 +704,162 @@ class RunAnswerSettlementTest(unittest.TestCase):
         self.assertEqual(len(result["refused"]), 1)
         self.assertIn("unclaimed", result["refused"][0][2])
 
+    def stale_close(self, updated=1000.0, **kwargs):
+        from korapy import tracker as iface
+
+        labeled = []
+        events = []
+
+        class RefusingCloser:
+            def close(self, repo, number):
+                raise iface.TrackerError("board-backed close refused for app#12")
+
+            def add_label(self, repo, number, label):
+                labeled.append((repo, number, label))
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        params = {
+            "tracker_factory": lambda repo: RefusingCloser(),
+            "launcher": no_launch,
+            "events": events,
+        }
+        params.update(kwargs)
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=updated)],
+            {("app", 12): [body]},
+            **params,
+        )
+        return result, logged, labeled, events
+
+    def test_stale_close_refusal_restores_needs_decision(self):
+        from korapy import tracker as iface
+
+        result, logged, labeled, events = self.stale_close(updated=1000.0, answered_max_age_s=60)
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(labeled, [("app", 12, iface.NEEDS_DECISION)])
+        self.assertIn("lists again", logged)
+        self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
+
+    def test_fresh_close_refusal_retries_without_relabeling(self):
+        result, logged, labeled, events = self.stale_close(updated=1990.0, answered_max_age_s=60)
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(labeled, [])
+        self.assertEqual(events, [])
+        self.assertIn("left open", logged)
+
+    def test_close_refusal_without_window_never_relabels(self):
+        result, logged, labeled, events = self.stale_close(updated=1000.0)
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(labeled, [])
+        self.assertEqual(events, [])
+
+    def test_stale_resume_refusal_keeps_retrying_without_relabeling(self):
+        # Any relabel attempt would call the tracker factory, which refuses here.
+
+        def no_tracker(repo):
+            raise AssertionError("no close for a resume answer")
+
+        def failing_launch(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=no_tracker,
+            launcher=failing_launch,
+            answered_max_age_s=60,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+
+    def test_stale_close_refusal_without_label_seam_defers(self):
+        from korapy import tracker as iface
+
+        class CloseOnlyTracker:
+            def close(self, repo, number):
+                raise iface.TrackerError("board-backed close refused for app#12")
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        events = []
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=lambda repo: CloseOnlyTracker(),
+            launcher=no_launch,
+            answered_max_age_s=60,
+            events=events,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("no label seam", logged)
+        self.assertEqual(events, [])
+
+    def test_stale_close_refusal_without_tracker_defers(self):
+        def no_tracker(repo):
+            raise KeyError(repo)
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=no_tracker,
+            launcher=no_launch,
+            answered_max_age_s=60,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("no tracker", logged)
+
+    def test_relabel_rate_limit_stops_the_pass(self):
+        from korapy import tracker as iface
+
+        class ThrottledLabels:
+            def close(self, repo, number):
+                raise iface.TrackerError("board-backed close refused for app#12")
+
+            def add_label(self, repo, number, label):
+                raise iface.TrackerRateLimited("limited", 30.0)
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        with self.assertRaises(iface.TrackerRateLimited):
+            self.settle(
+                [self.board_item(tracker_updated_at=1000.0)],
+                {("app", 12): [body]},
+                tracker_factory=lambda repo: ThrottledLabels(),
+                launcher=no_launch,
+                answered_max_age_s=60,
+            )
+
 
 class BoardCloseRefusalTest(unittest.TestCase):
     def test_board_tracker_close_always_refuses(self):

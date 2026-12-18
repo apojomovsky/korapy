@@ -1072,6 +1072,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             starve_renotify_s=host_settings["starvation.renotify"],
             worker_resume_max=host_settings["drive.worker_resume_max"],
             worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            answered_max_age_s=host_settings["drive.answered_max_age_s"],
             no_checks_grace_s=host_settings["drive.no_checks_grace_s"],
             worker_resume_state_path=drive.worker_resume_path(),
             refused_backoff_max_s=host_settings["drive.refused_backoff_max_s"],
