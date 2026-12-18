@@ -3608,17 +3608,20 @@ def research_comments_for(tracker_factory):
 
 
 def research_comments_map(keys, comments_for, *, errors=None):
-    """{(repo, number): comment bodies} for these research tickets.
+    """{(repo, number): comment bodies} for these tickets.
 
-    The pass's one comment source for the research finish: one read
-    per ticket, no budget cap, since only finished research rows ask.
-    An unreadable ticket maps to None, and readers fail those rows
-    closed (the claim stays held for a later pass); when `errors` is
-    given, the first error string per unreadable ticket is recorded
-    there, so the log line can name the cause. A rate-limited read
-    propagates: like any other tracker outage it stops the pass
-    instead of settling blind while the same pass keeps launching
-    into further rate limits.
+    The pass's one comment source for the research finish and the
+    answer settlement: one read per ticket through `comments_for`.
+    Each read spends through the tracker's own capped runner, so a
+    ticket past a spent slice maps to None with the spent cause and
+    settles nothing (its claim or followup waits for a later pass),
+    while the other tickets still read. An unreadable ticket maps to
+    None, and readers fail those rows closed (the claim stays held
+    for a later pass); when `errors` is given, the first error string
+    per unreadable ticket is recorded there, so the log line can name
+    the cause. A rate-limited read propagates: like any other tracker
+    outage it stops the pass instead of settling blind while the same
+    pass keeps launching into further rate limits.
     """
     found: dict = {}
     for key in dict.fromkeys(keys):
