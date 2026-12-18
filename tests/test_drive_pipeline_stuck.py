@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from korapy import board, drive, drivehub, pipeline
+from korapy import board, drive, drivehub, pipeline, registry
 from korapy import forge as forgeiface
 from korapy.eligibility import LinkedPull
 from tests.test_drive import project_named, stored
@@ -596,6 +596,82 @@ class StuckSupplementPassTest(unittest.TestCase):
         self.assertEqual(row["stage"], "stuck")
         self.assertEqual(row["stuck_head"], OLD)
         self.assertNotIn("unstuck", err)
+
+
+class SendbackLimitBoundaryPassTest(unittest.TestCase):
+    """The claim-based fix path never counts toward the pipeline limit.
+
+    Production fix rounds launch through the `fix` kind, which counts
+    nothing: the pipeline counter and its limit move belong to the
+    send-back step alone, applied through `apply_sendback`. This test
+    pins that boundary at pass level: a blocking review opens a real
+    fix round, yet the fix-round count is untouched and no stuck move
+    happens, so no second writer can corrupt the count the release
+    rule compares against (the fresh claim resets the stage to
+    `working` through the claim invariant, keeping the count). Wiring
+    the send-back execution into the pass flips this test: the count
+    must then increment, and at the limit the row must move to
+    `stuck` with the observed head recorded.
+    """
+
+    APP = "app"
+    NUM = 7
+    REVIEWER = "drive-a1b2c3d4-7"
+    REVIEWER_UNIT = "blue-agent-app-7-r1"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-boundary-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def reviewed_store(self):
+        store = stored(self.db, [(self.APP, self.NUM, "open")])
+        self.addCleanup(store.close)
+        store.claim(self.APP, self.NUM, self.REVIEWER, "host-1", now=NOW - 10.0)
+        store.pipeline_set(self.APP, self.NUM, "sent_back", now=110.0, fix_rounds=2)
+        return store
+
+    def run_fix(self, store):
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        record = {
+            "verdict": "approve-with-findings",
+            "reviewer": "reviewer-1",
+            "author": "author-1",
+            "findings": [{"severity": "normal", "text": "t"}],
+        }
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [(self.APP, self.NUM, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=FakeTracker([reading(repo=self.APP, number=self.NUM, updated_at=1900.0)]),
+            launcher=launcher,
+            agent_states={self.REVIEWER_UNIT: (registry.FINISHED, NOW - 5.0)},
+            agent_tickets={self.REVIEWER_UNIT: (self.APP, self.NUM)},
+            finished_for={(self.APP, self.NUM): (self.REVIEWER_UNIT, "reviewer")},
+            review_reader=lambda repo, number: record,
+            now=NOW,
+        )
+        return code, out.getvalue(), err.getvalue(), launcher
+
+    def test_a_launched_fix_round_counts_nothing_toward_the_limit(self):
+        store = self.reviewed_store()
+        code, _out, _err, launcher = self.run_fix(store)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        project, repo, number = launcher.calls[0][:3]
+        self.assertEqual((project, repo, number), ("blue", self.APP, self.NUM))
+        row = store.pipeline_get(self.APP, self.NUM)
+        assert row is not None
+        self.assertNotEqual(row["stage"], "stuck")
+        self.assertEqual(row["fix_rounds"], 2)
+        self.assertIsNone(row["stuck_head"])
 
 
 if __name__ == "__main__":

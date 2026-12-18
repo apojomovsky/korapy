@@ -112,8 +112,11 @@ inside the pass's pulls budget, past which the sweep stops and
 reports the cap), and a new head with green checks releases
 through the one step with one `unstick` journal entry; anything
 else keeps `stuck`. A move to `stuck` on the fix-round limit
-records the head the limit fired at, so the release has something
-to compare against. Derivation is scoped to the
+records the head the limit fired at (the `apply_sendback` writer),
+so the release has something to compare against. The send-back
+execution that orders that move is not wired into the pass yet:
+until it is, no running pass code moves rows to `stuck`, and the
+sweep releases rows recorded outside the pass. Derivation is scoped to the
 row's stage: the pass only derives events with a non-dash cell in
 that row (plus `merged / closed` and the hold check, which apply
 everywhere), so an impossible event reaching `advance` means a
