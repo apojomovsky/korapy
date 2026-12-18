@@ -150,6 +150,21 @@ class ManifestAgreementTest(unittest.TestCase):
             with self.subTest(verb=name):
                 self.assertIn(entry["access"], ("read", "write"), name)
 
+    def test_the_header_discloses_the_watermark_write_exception(self):
+        """`snapshot` and `coord brief` stamp watermarks while reading.
+
+        Both verbs stay labeled `read` while building the host
+        snapshot stamps the registry's tree-CPU watermarks, so the
+        header must name the exception: a generated adapter may
+        auto-run `read` verbs only.
+        """
+        header = verbs.__doc__ or ""
+        self.assertIn("watermark", header)
+        for name in ("snapshot", "coord brief"):
+            with self.subTest(verb=name):
+                self.assertEqual(self.manifest[name]["access"], "read", name)
+                self.assertIn(f"``{name}``", header)
+
 
 class ExitCodeAuditTest(unittest.TestCase):
     @classmethod
