@@ -420,6 +420,20 @@ class JsonAuditTest(unittest.TestCase):
         """`coord brief` prints schema 2: nullable fleet counts and human PRs."""
         self.assertEqual(self.manifest["coord brief"]["json_schema"], 2)
 
+    def test_the_header_names_every_nontrivial_schema_version(self):
+        """The header lists each verb whose shape version is not 1.
+
+        The header summarizes the ``json_schema`` landscape, so a
+        shape bump that moves a verb off 1 without updating the
+        header leaves a reader mistyping that verb's shape.
+        """
+        header = verbs.__doc__ or ""
+        for name, entry in self.manifest.items():
+            version = entry["json_schema"]
+            if entry["supports_json"] and version not in (None, 1):
+                with self.subTest(verb=name):
+                    self.assertIn(f"{name} {version}", header)
+
     def test_the_coordinator_reads_all_support_json(self):
         for name in COORDINATOR_JSON:
             with self.subTest(verb=name):
