@@ -1297,6 +1297,11 @@ mod tests {
             format!("last pass {} ago, started 2", compact_age(3)),
             "Loop paused".to_string(),
             "Loop frozen".to_string(),
+            "direct read failed".to_string(),
+            "bad answer".to_string(),
+            "down".to_string(),
+            "slow 6s".to_string(),
+            "wrong token".to_string(),
         ];
         for line in lines {
             for banned in BANNED {

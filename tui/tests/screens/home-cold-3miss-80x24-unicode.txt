@@ -21,4 +21,4 @@ Is the dashboard server running, or the SSH tunnel up?
 
 
 down | q quit Tab panes a j/k move y yank / search : command ? help
-waiting for the first snapshot... 0s | mouse off
+Cannot reach the server at 127.0.0.1:8420; retrying in 20 s. | mouse off

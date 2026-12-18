@@ -9126,7 +9126,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cold_agent_view_names_the_outage_once() {
+    fn the_cold_agent_view_names_the_outage_in_title_and_status() {
         use crate::app::Screen;
         let mut app = cold_app();
         app.screen = Screen::Agent;
@@ -9135,8 +9135,8 @@ mod tests {
         let out = rendered(&terminal);
         assert_eq!(
             out.matches("Cannot reach the server").count(),
-            1,
-            "the cold agent view names the outage once, got {out:?}"
+            2,
+            "the cold agent view names the outage in the title and the status line, got {out:?}"
         );
         assert!(
             out.contains("127.0.0.1:8420"),

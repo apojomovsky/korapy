@@ -218,8 +218,8 @@ and an underline, each formatting only what the snapshot sent:
   The default-branch state has no snapshot field yet (the
   `projects` section carries only each project's mode and name, so
   the bar cannot tell green from red), so it omits until a server
-  field ships it; that field needs a follow-up ticket, which the
-  maintainer files when the server side lands. The hint bar
+  field ships it; that field is tracked by the follow-up ticket
+  (#2307), filed while the server side lands. The hint bar
   generation from the key table is unchanged.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost

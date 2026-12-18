@@ -69,9 +69,15 @@ pub fn short_error(app: &App) -> Option<String> {
 
 /// The feed-state segment: the existing footer sentence, folded here
 /// instead of duplicated. Before the first snapshot the waiting line
-/// with its counting seconds reads instead.
+/// with its counting seconds reads, unless a cold failure already
+/// names the outage (down, slow, bad answer or failed direct read).
 fn feed_segment(app: &App) -> Option<Segment> {
-    if app.snapshot.is_none() {
+    if app.snapshot.is_none()
+        && matches!(
+            &app.footer,
+            None | Some(crate::app::Footer::Waiting { .. }) | Some(crate::app::Footer::Ok { .. })
+        )
+    {
         return Some(Segment {
             keep: 0,
             pinned: true,
@@ -265,14 +271,20 @@ fn disk_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
             .and_then(|v| v.as_str())
             .or_else(|| path.get("path").and_then(|v| v.as_str()))
             .unwrap_or("");
-        let total = path
+        let Some(total) = path
             .get("total")
             .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
-            .map(|n| n as f64)?;
-        let used = path
+            .map(|n| n as f64)
+        else {
+            continue;
+        };
+        let Some(used) = path
             .get("used")
             .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
-            .map(|n| n as f64)?;
+            .map(|n| n as f64)
+        else {
+            continue;
+        };
         if !total.is_finite() || !used.is_finite() || total <= 0.0 {
             continue;
         }
@@ -712,6 +724,48 @@ mod tests {
         assert!(
             segments.iter().all(|segment| segment.keep != 3),
             "healthy disks omit the segment"
+        );
+    }
+
+    #[test]
+    fn cold_down_names_the_outage_instead_of_waiting() {
+        let mut app = App::default();
+        app.snapshot = None;
+        app.wait_s = 7;
+        app.footer = Some(Footer::Down {
+            age_s: 40,
+            addr: Some("127.0.0.1:8420".to_string()),
+        });
+        app.retry_in_s = 5;
+        let (line, _) = status_line(&app, 120);
+        assert!(
+            !line.contains("waiting for the first snapshot"),
+            "a cold outage never reads as waiting, got {line:?}"
+        );
+        assert!(
+            line.contains("Cannot reach") || line.contains("down"),
+            "a cold down names the outage, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_disk_entry_does_not_hide_a_full_path() {
+        let mut app = live_app();
+        let doc = app.snapshot.as_mut().expect("snapshot reads");
+        doc.disk = Some(crate::model::Section::Data(serde_json::json!({
+            "paths": [
+                {"label": "state", "used": 95},
+                {"label": "cache", "total": 100, "used": 99, "free": 1},
+            ]
+        })));
+        let segments = status_segments(&app);
+        let disk = segments
+            .iter()
+            .find(|segment| segment.keep == 3)
+            .expect("a full path still reads past a malformed entry");
+        assert!(
+            disk.text.contains("cache") && disk.text.contains("99%"),
+            "the fullest valid path wins, got {disk:?}"
         );
     }
 }
