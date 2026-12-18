@@ -1541,8 +1541,9 @@ def area_refusal(
     clock or settings access inside. A live claim (managed or foreign)
     holds, as does an open linked pull while `hold_until_merged`;
     unreadable pulls (None) hold too, failing closed, unless
-    `fail_open` reads claim-held areas only. A closed holder never
-    holds (closing frees the slot at once), and a stale managed label
+    `fail_open` reads claim-held areas only. Whether a closed holder
+    holds is `eligibility.area_hold`'s call alone (it never holds:
+    closing frees the slot at once), and a stale managed label
     with no worker, no open pull and no claim never holds either (see
     `_stale_area_holder`). The candidate's own row never blocks
     itself. An empty prefix disables the lock. `area_cap` is the
@@ -1561,8 +1562,6 @@ def area_refusal(
     if area_cap == 1 and not area_caps:
         for holder in holders or ():
             if holder.repo == candidate.repo and holder.number == candidate.number:
-                continue
-            if getattr(holder, "state", "open") != "open":
                 continue
             if _stale_area_holder(holder, claims_by_key=claims_by_key, live_keys=live_keys):
                 continue
@@ -1602,8 +1601,6 @@ def area_refusal(
         overlapping = []
         for holder in holders or ():
             if holder.repo == candidate.repo and holder.number == candidate.number:
-                continue
-            if getattr(holder, "state", "open") != "open":
                 continue
             if _stale_area_holder(holder, claims_by_key=claims_by_key, live_keys=live_keys):
                 continue
@@ -5230,6 +5227,11 @@ def plan_rows(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return None, [], 0, False, 0, None, USAGE
+    try:
+        plan_claims = claim_starts(store, items)
+    except (board.StoreError, sqlite3.Error) as problem:
+        print(f"korapy drive: cannot read claims: {problem}", file=err)
+        return None, [], 0, False, 0, None, USAGE
     branch_calls = 0
     if branch_green is None and forge is not None:
         branch_green, branch_calls = branch_green_map(
@@ -5261,6 +5263,7 @@ def plan_rows(
         agent_tickets=agent_tickets,
         reviews=reviews,
         review_by_key=review_by_key,
+        claims_by_key=plan_claims,
         driven=driven,
         branch_green=branch_green,
         held_worktrees=held_worktrees,
@@ -12031,7 +12034,12 @@ def _launching_pass_body(
     counts the listing calls. `comments_for` (None settles no research
     row) reads one finished research ticket's comment bodies for the
     research finish, through the pass's one comment map; with none
-    those rows keep their claims. `record_event` reports each answered
+    those rows keep their claims. The same map feeds the answer
+    settlement, which closes the answered no-code tickets through
+    their trackers and resumes the rest on the same holder: closed
+    keys leave the pass rows and resumed keys join the live set
+    before gating, so the freed area opens and the resumed lane
+    holds within the same pass. `record_event` reports each answered
     finding as `(project, repo, number, findings)` for the dashboard
     attention; with none the finding still lands as a comment and a
     label, only the event is missing.
@@ -12554,8 +12562,23 @@ def _launching_pass_body(
         except iface.TrackerRateLimited as problem:
             print(f"korapy drive: answer comments rate limited ({problem}), pass stops", file=err)
             return finish(UNREACHABLE)
-        if isinstance(_answer_outcome, dict) and "worker_resumes" in _answer_outcome:
-            worker_resumes = _answer_outcome["worker_resumes"]
+        if isinstance(_answer_outcome, dict):
+            if "worker_resumes" in _answer_outcome:
+                worker_resumes = _answer_outcome["worker_resumes"]
+            # A close the tracker just took is not in the store yet, and a
+            # resume just launched is not in the unit listing yet: without
+            # the same-pass adjustment the gate below would still refuse
+            # the freed area, or start a second worker in the resumed lane.
+            closed_now = set(_answer_outcome.get("closed", ()))
+            resumed_now = set(_answer_outcome.get("resumed", ()))
+            if closed_now:
+                _items = [item for item in _items if (item.repo, item.number) not in closed_now]
+            if resumed_now:
+                live_units = set(live_units or ()) | resumed_now
+                for repo, number in resumed_now:
+                    project = driving_project(driven, repo)
+                    if project:
+                        live_set.add((project, repo, number))
     if review_reader is not None:
         union = _driven_union(driven)
         reviews = review_records_for(

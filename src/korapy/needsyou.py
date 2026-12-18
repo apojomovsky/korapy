@@ -798,14 +798,16 @@ def gather(
     no item, so its problems list nowhere. `failed_checks` reads
     empty: no host writer records check state yet, so the kind stays
     wired but quiet until one lands. `now` and `answered_max_age_s`
-    gate answered tickets: an open ticket whose maintainer answer is
-    on file and whose `needs-decision` label is gone lists only when
-    it is claimed (a resumed worker is on it, so it is acted on and
-    never a decision) or when it aged past the window (a refused
-    close or resume needs attention again); a fresh answered ticket
-    the drive still owes a close or resume to never lists, so the
-    answered no-code ticket stops reading as a decision the moment it
-    is answered. With neither, every decision lists as before.
+    gate answered tickets once `comments_for` is wired: an open ticket
+    whose maintainer answer is on file and whose `needs-decision`
+    label is gone never lists while claimed (a resumed worker is on
+    it, so it is acted on and never a decision), and otherwise lists
+    only once it aged past the window (a refused close or resume needs
+    attention again); a fresh answered ticket the drive still owes a
+    close or resume to never lists, so the answered no-code ticket
+    stops reading as a decision the moment it is answered. With
+    `comments_for` None no answer is ever on file, and with neither
+    setting every decision lists as before.
     Raises the store, settings or record error for the caller to file
     as the section error.
     """

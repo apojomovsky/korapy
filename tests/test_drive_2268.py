@@ -377,5 +377,280 @@ class StaleAnsweredAttentionTest(unittest.TestCase):
         )
 
 
+class GatherAnsweredFilterTest(unittest.TestCase):
+    OPTIONS_BODY = "Pick one:\n\nOptions:\n1. close as already landed\n2. ship it\n"
+
+    def board_item(self, repo="app", number=12, **fields):
+        from typing import Any
+
+        from korapy import board
+
+        values: dict[str, Any] = {
+            "repo": repo,
+            "number": number,
+            "kind": "issue",
+            "title": f"Title {number}",
+            "body": self.OPTIONS_BODY,
+            "state": "open",
+            "author": "operator",
+            "labels": [],
+            "priority": "high",
+            "assignees": [],
+            "url": f"https://example.com/{repo}/{number}",
+            "tracker_updated_at": 1000.0,
+            "extra": {},
+        }
+        values.update(fields)
+        return board.Item(**values)
+
+    def gather(self, item, comments, *, now, claims=(), max_age_s=86400):
+        from korapy import needsyou
+
+        class FakeStore:
+            def items(self, state=None):
+                return [item]
+
+            def claims_all(self):
+                return {key: object() for key in claims}
+
+        return needsyou.gather(
+            store=FakeStore(),
+            project_by_repo={"app": "proj"},
+            comments_for=lambda repo, number: list(comments),
+            now=now,
+            answered_max_age_s=max_age_s,
+        )
+
+    def answer_body(self, repo="app", number=12, chosen="close as already landed"):
+        return answer.comment_body(
+            marker=answer.marker_line(repo, number), chosen=chosen, option=1, total=2
+        )
+
+    def test_fresh_answer_lists_nothing(self):
+        item = self.board_item(tracker_updated_at=1000.0)
+        found = self.gather(item, [self.answer_body()], now=1000.0 + 100)
+        self.assertEqual(found["decisions"], [])
+
+    def test_claimed_answer_lists_nothing_even_when_stale(self):
+        item = self.board_item(tracker_updated_at=1000.0)
+        found = self.gather(item, [self.answer_body()], now=1000.0 + 90000, claims={("app", 12)})
+        self.assertEqual(found["decisions"], [])
+
+    def test_stale_unclaimed_answer_lists(self):
+        item = self.board_item(tracker_updated_at=1000.0)
+        found = self.gather(item, [self.answer_body()], now=1000.0 + 90000)
+        self.assertEqual([row["ref"] for row in found["decisions"]], ["app#12"])
+
+    def test_no_comment_reader_lists_as_before(self):
+        from korapy import needsyou
+
+        item = self.board_item(tracker_updated_at=1000.0)
+
+        class FakeStore:
+            def items(self, state=None):
+                return [item]
+
+            def claims_all(self):
+                return {}
+
+        found = needsyou.gather(
+            store=FakeStore(),
+            project_by_repo={"app": "proj"},
+            now=1000.0 + 90000,
+            answered_max_age_s=86400,
+        )
+        self.assertEqual([row["ref"] for row in found["decisions"]], ["app#12"])
+
+
+class RunAnswerSettlementTest(unittest.TestCase):
+    def board_item(self, repo="app", number=12, **fields):
+        from typing import Any
+
+        from korapy import board
+
+        values: dict[str, Any] = {
+            "repo": repo,
+            "number": number,
+            "kind": "issue",
+            "title": f"Title {number}",
+            "body": "Body",
+            "state": "open",
+            "author": "operator",
+            "labels": [],
+            "priority": "high",
+            "assignees": [],
+            "url": f"https://example.com/{repo}/{number}",
+            "tracker_updated_at": 1000.0,
+            "agent": "drive-abc",
+            "extra": {},
+        }
+        values.update(fields)
+        return board.Item(**values)
+
+    def settle(self, items, comments_by_key, **kwargs):
+        import io as _io
+
+        out = _io.StringIO()
+        err = _io.StringIO()
+        params = {
+            "driven": {"proj": ["app"]},
+            "live_units": set(),
+            "comments_for": lambda repo, number: list(comments_by_key[(repo, number)]),
+            "now": 2000.0,
+            "out": out,
+            "err": err,
+        }
+        params.update(kwargs)
+        result = drive._run_answer_settlement(items, **params)
+        return result, out.getvalue()
+
+    def test_close_goes_through_the_tracker(self):
+        closed = []
+
+        class FakeTracker:
+            def close(self, repo, number):
+                closed.append((repo, number))
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        result, _ = self.settle(
+            [self.board_item()],
+            {("app", 12): [body]},
+            tracker_factory=lambda repo: FakeTracker(),
+            launcher=no_launch,
+        )
+        self.assertEqual(result["closed"], [("app", 12)])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(closed, [("app", 12)])
+
+    def test_resume_goes_through_the_launcher(self):
+        launched = []
+
+        def fake_launch(*args, **kwargs):
+            launched.append((args, kwargs))
+            return "unit-1"
+
+        def no_tracker(repo):
+            raise AssertionError("no close for a resume answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        result, _ = self.settle(
+            [self.board_item()],
+            {("app", 12): [body]},
+            tracker_factory=no_tracker,
+            launcher=fake_launch,
+        )
+        self.assertEqual(result["resumed"], [("app", 12)])
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(launched), 1)
+
+    def test_live_unit_settles_nothing(self):
+        calls = []
+
+        def fail_tracker(repo):
+            calls.append(("tracker", repo))
+            raise AssertionError("no tracker read settles a live ticket")
+
+        def fail_launch(*args, **kwargs):
+            calls.append(("launch", args))
+            raise AssertionError("no resume for a live ticket")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        result, _ = self.settle(
+            [self.board_item()],
+            {("app", 12): [body]},
+            live_units={("app", 12)},
+            tracker_factory=fail_tracker,
+            launcher=fail_launch,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(calls, [])
+
+    def test_unreadable_comments_defer_the_followup(self):
+        calls = []
+
+        def fail_tracker(repo):
+            calls.append(repo)
+            raise AssertionError("no close without the answer")
+
+        def fail_launch(*args, **kwargs):
+            calls.append(args)
+            raise AssertionError("no resume without the answer")
+
+        def bad_comments(repo, number):
+            raise RuntimeError("tracker unreachable")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        assert body is not None
+        result, logged = self.settle(
+            [self.board_item()],
+            {},
+            comments_for=bad_comments,
+            tracker_factory=fail_tracker,
+            launcher=fail_launch,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(calls, [])
+        self.assertIn("unreadable", logged)
+
+    def test_refused_close_defers_for_the_next_pass(self):
+        from korapy import tracker as iface
+
+        class RefusingTracker:
+            def close(self, repo, number):
+                raise iface.TrackerError("board-backed close refused")
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        import io as _io
+
+        out = _io.StringIO()
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        result = drive.settle_answers(
+            [("app", 12, "close")],
+            tracker_factory=lambda repo: RefusingTracker(),
+            resume_one=no_launch,
+            events=[],
+            now=2000.0,
+            out=out,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("left open", out.getvalue())
+
+
+class BoardCloseRefusalTest(unittest.TestCase):
+    def test_board_tracker_close_always_refuses(self):
+        from korapy import tracker as iface
+        from korapy.github import board as boardmod
+
+        def no_gh(*args, **kwargs):
+            raise AssertionError("a refused close never reaches gh")
+
+        tracker = boardmod.BoardTracker(board=None, run=no_gh, max_pages=1)
+        with self.assertRaises(iface.TrackerError) as ctx:
+            tracker.close("app", 12)
+        self.assertIn("refus", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
