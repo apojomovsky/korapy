@@ -750,11 +750,14 @@ def is_human_pr(pr):
 #: Snapshot attention lists flattened into the brief, with the brief kind.
 #: The attention panel owns the rows; this only tags the kind the text
 #: renderer prints. Held and doctor rows stay in the snapshot panel:
-#: their shapes carry no brief question line.
+#: their shapes carry no brief question line. The refusal rows name the
+#: refusing gate row, so the brief reader sees the stale PR without
+#: opening the snapshot.
 _ATTENTION_KINDS = (
     ("needs_decision", "question"),
     ("ready_to_merge", "held-merge"),
     ("research", "research"),
+    ("merge_refusals", "merge-refused"),
 )
 
 
@@ -816,7 +819,11 @@ def attention_from_snapshot(snapshot):
     The one reader behind `brief`: the panel's ready lists flattened
     with their kinds. An unknown or error panel, a missing key, or a
     malformed list reads None, never a reassuring empty list; a
-    non-mapping snapshot fails closed like the fleet reader.
+    non-mapping snapshot fails closed like the fleet reader. The
+    refusal rows are the one exception: the panel degrades them to
+    `unknown` when the record is unreadable (and older snapshots carry
+    no such key), so a missing or non-list refusal value is skipped,
+    never a reason to blank the brief.
     """
     if not isinstance(snapshot, Mapping):
         raise SnapshotError(f"snapshot reader returned {type(snapshot).__name__}, not a mapping")
@@ -826,6 +833,8 @@ def attention_from_snapshot(snapshot):
     items = []
     for key, kind in _ATTENTION_KINDS:
         rows = panel.get(key)
+        if key == "merge_refusals" and not isinstance(rows, list):
+            continue
         if not isinstance(rows, list):
             return None
         for row in rows:

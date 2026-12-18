@@ -604,6 +604,13 @@ pub struct Attention {
     pub doctor_failing: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
     pub held_attention: Option<ListOrUnknown<serde_json::Value>>,
+    /// The stale merge refusals (schema 16): one row per PR refused
+    /// longer than the configured window, or the string `unknown`
+    /// while the record has no reading. Named here so the wire
+    /// shape stays declared in the one place that owns it; no pane
+    /// formats these rows yet.
+    #[serde(default)]
+    pub merge_refusals: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
     pub items: Option<ListOrUnknown<serde_json::Value>>,
 }
@@ -883,6 +890,10 @@ mod tests {
         assert_eq!(plan.state.as_deref(), Some("ready"));
         let attention = doc.attention.as_ref().expect("attention present");
         assert_eq!(attention.state.as_deref(), Some("ready"));
+        assert!(matches!(
+            attention.merge_refusals,
+            Some(ListOrUnknown::Items(ref rows)) if rows.is_empty()
+        ));
     }
 
     #[test]
@@ -1042,11 +1053,16 @@ mod tests {
             "coordinator_handled": 0,
             "doctor_failing": "unknown",
             "held_attention": "unknown",
+            "merge_refusals": "unknown",
             "items": "unknown",
         }))
         .expect("attention unknown parses");
         assert!(matches!(
             attention.needs_decision,
+            Some(ListOrUnknown::Unknown(_))
+        ));
+        assert!(matches!(
+            attention.merge_refusals,
             Some(ListOrUnknown::Unknown(_))
         ));
         let plan: Plan = serde_json::from_value(serde_json::json!({
