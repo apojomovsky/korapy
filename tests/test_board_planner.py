@@ -547,6 +547,7 @@ class ProtocolShapeTests(unittest.TestCase):
                 "comments",
                 "add_label",
                 "remove_label",
+                "close",
                 "ensure_labels",
                 "missing_labels",
                 "canonical_repo",

@@ -189,12 +189,14 @@ def area_hold(candidate: TicketRow, rows, *, prefix: str, hold_until_merged: boo
 
     A row holds its areas while it proves live work: a non-empty
     `agent` claim (managed or foreign), or an open linked pull when
-    `hold_until_merged` is true. Unreadable pulls (None) count as
-    PR-held when `hold_until_merged` is true, failing closed; the
-    gate's fail-open option sits above this helper. The candidate's
-    own row never blocks itself. Two areas overlap when their paths
-    are equal or one is a strict path prefix of the other, so a
-    parent-area ticket blocks every child area and a busy child
+    `hold_until_merged` is true. Only open rows hold: a closed ticket
+    releases its areas at once, so closing frees the slot without
+    waiting for the claim or the pull to clear. Unreadable pulls
+    (None) count as PR-held when `hold_until_merged` is true, failing
+    closed; the gate's fail-open option sits above this helper. The
+    candidate's own row never blocks itself. Two areas overlap when
+    their paths are equal or one is a strict path prefix of the other,
+    so a parent-area ticket blocks every child area and a busy child
     blocks the parent, never siblings. The returned string is the
     candidate's blocked area, joined with the fixed `":"` separator.
     """
@@ -205,6 +207,8 @@ def area_hold(candidate: TicketRow, rows, *, prefix: str, hold_until_merged: boo
         return None
     for holder in rows or ():
         if holder.repo == candidate.repo and holder.number == candidate.number:
+            continue
+        if getattr(holder, "state", "open") != "open":
             continue
         holds = bool(getattr(holder, "agent", "") or "")
         if not holds and hold_until_merged:

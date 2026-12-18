@@ -385,6 +385,20 @@ settings.register(
     check=_positive_calls,
 )
 
+#: Seconds an answered ticket may sit without a followup before it
+#: counts as needing attention again. The drive settles answers within
+#: one pass, so only a refused close or resume ages here, and the
+#: needs-you list names it once the window passes.
+DEFAULT_ANSWERED_MAX_AGE_S = 86400
+
+settings.register(
+    "drive.answered_max_age_s",
+    int,
+    DEFAULT_ANSWERED_MAX_AGE_S,
+    "seconds an answered ticket may sit without a close or resume before it counts as needing attention",
+    check=_positive_calls,
+)
+
 #: Merge states that prove a check-less pull request waits on its
 #: branch, not on CI: a conflict, a branch behind its base, or a merge
 #: state GitHub has not computed yet. Anything else never qualifies.
@@ -1060,6 +1074,163 @@ def run_no_checks_repair(
     }
 
 
+def _run_answer_settlement(
+    items,
+    *,
+    driven,
+    live_units,
+    comments_for,
+    tracker_factory,
+    launcher,
+    now,
+    finished=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
+    worker_resume_state_path=None,
+    out=None,
+    err=None,
+    events=None,
+):
+    """Settle maintainer answers within the pass: close or resume. Thin seam.
+
+    Only open tickets without `needs-decision` and with a managed
+    agent holder but no live unit are read: those are the answered
+    tickets no worker watches anymore. Their comments are read once
+    each through `comments_for` (unreadable ones settle nothing), the
+    due ones are detected through `answer_followups`, closes go
+    through their tracker, and resumes go through `launcher` as
+    `"resume"` rounds on the same holder, bounded by the worker
+    resume budget and backoff like the no-checks repair. Returns
+    `{"closed", "resumed", "refused", "worker_resumes"}`.
+    """
+    live = set(live_units or ())
+    candidates = []
+    for item in items or ():
+        if getattr(item, "state", "open") != "open":
+            continue
+        labels = tuple(getattr(item, "labels", None) or ())
+        if iface.NEEDS_DECISION in labels:
+            continue
+        holder = getattr(item, "agent", "") or ""
+        if not holder or not is_managed_agent(holder):
+            continue
+        if (item.repo, item.number) in live:
+            continue
+        candidates.append(item)
+    keys = {(item.repo, item.number) for item in candidates}
+    if not keys:
+        return {
+            "closed": [],
+            "resumed": [],
+            "refused": [],
+            "worker_resumes": dict(worker_resumes or {}),
+        }
+    comment_errors: dict = {}
+    try:
+        comments_by_key = research_comments_map(keys, comments_for, errors=comment_errors)
+    except iface.TrackerRateLimited:
+        raise
+    for key in sorted(comment_errors):
+        if out is not None:
+            print(
+                f"{key[0]}#{key[1]}: answer comments unreadable,"
+                f" followup deferred ({comment_errors[key]})",
+                file=out,
+            )
+    due = answer_followups(candidates, comments_by_key)
+    if not due:
+        return {
+            "closed": [],
+            "resumed": [],
+            "refused": [],
+            "worker_resumes": dict(worker_resumes or {}),
+        }
+    resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
+    resume_backoff = (
+        worker_resume_backoff_s
+        if worker_resume_backoff_s is not None
+        else DEFAULT_WORKER_RESUME_BACKOFF_S
+    )
+    if worker_resume_state_path is not None:
+        resumes = prune_worker_resumes(load_worker_resumes(worker_resume_state_path), finished)
+    else:
+        resumes = dict(worker_resumes or {})
+    try:
+        moment = float(now)
+    except (TypeError, ValueError):
+        moment = 0.0
+    table = {(item.repo, item.number): item for item in candidates}
+    owners = {}
+    for item in candidates:
+        try:
+            owners[(item.repo, item.number)] = driving_project(driven, item.repo)
+        except Exception:
+            continue
+    closed = []
+    resumed = []
+    refused = []
+
+    def resume_one(repo, number, message):
+        key = (repo, number)
+        row = table.get(key)
+        if row is None:
+            raise RuntimeError(f"{repo}#{number}: no pass row, resume refused")
+        holder = getattr(row, "agent", "") or ""
+        if not holder:
+            raise RuntimeError(f"{repo}#{number}: unclaimed, resume refused")
+        step = worker_resume_plan(
+            resumes,
+            repo,
+            number,
+            holder,
+            now=moment,
+            resume_max=resume_max,
+            backoff_s=resume_backoff,
+        )
+        if step[0] == "wait":
+            _, wait_s, attempt = step
+            raise RuntimeError(
+                f"resume backoff, next try in {needsyou.format_span(wait_s)} "
+                f"(resume {attempt} of {resume_max})"
+            )
+        if step[0] == "exhausted":
+            raise RuntimeError(f"resumes exhausted, held for the maintainer")
+        project = owners.get(key)
+        if project is None:
+            raise RuntimeError(f"{repo}#{number}: no driving project, resume refused")
+        title = getattr(row, "title", "") or f"{repo}#{number}"
+        unit = launcher(
+            project, repo, number, "resume", holder, title, now=moment, message=message, idle=()
+        )
+        recorded = record_worker_resume(resumes, repo, number, holder, now=moment)
+        if worker_resume_state_path is not None:
+            try:
+                save_worker_resumes(worker_resume_state_path, recorded)
+            except OSError as problem:
+                if err is not None:
+                    print(
+                        f"korapy drive: cannot save the worker resume state: {problem}",
+                        file=err,
+                    )
+        resumes.update(recorded)
+        return unit
+
+    outcome = settle_answers(
+        due,
+        tracker_factory=tracker_factory,
+        resume_one=resume_one,
+        events=events,
+        now=moment,
+        out=out,
+        err=err,
+    )
+    closed.extend(outcome["closed"])
+    resumed.extend(outcome["resumed"])
+    refused.extend(outcome["refused"])
+    return {"closed": closed, "resumed": resumed, "refused": refused, "worker_resumes": resumes}
+
+
 settings.register(
     "eligibility.milestone_first",
     bool,
@@ -1187,6 +1358,43 @@ def _skip(candidate, kind, code, reason) -> Gated:
     )
 
 
+def _stale_area_holder(holder, *, claims_by_key=None, live_keys=None) -> bool:
+    """Whether a managed agent label with no live backing never holds. Pure.
+
+    A ticket with no worker, no open pull request and no claim never
+    counts against an area limit: a stale `drive-*` label whose store
+    claim is gone and whose unit is gone holds nothing, so an answered
+    no-code ticket stops refusing the next ticket once nobody is on
+    it. Foreign labels still hold (their work lives outside the
+    registry), and unreadable pulls still hold (failing closed). Both
+    `claims_by_key` and `live_keys` must be given to judge staleness;
+    with neither, every label holds as before, so plans and tests
+    without live state keep the old wording.
+    """
+    agent = getattr(holder, "agent", "") or ""
+    if not agent or not is_managed_agent(agent):
+        return False
+    if claims_by_key is None or live_keys is None:
+        return False
+    pulls = getattr(holder, "pulls", ())
+    if pulls is None:
+        return False
+    try:
+        opened = any(getattr(pull, "state", "") == "open" for pull in pulls)
+    except TypeError:
+        return False
+    if opened:
+        return False
+    key = (holder.repo, holder.number)
+    if key in live_keys:
+        return False
+    try:
+        claimed = key in claims_by_key
+    except TypeError:
+        return False
+    return not claimed
+
+
 def area_refusal(
     candidate,
     holders,
@@ -1196,6 +1404,8 @@ def area_refusal(
     fail_open=False,
     area_cap=1,
     area_caps=None,
+    claims_by_key=None,
+    live_keys=None,
 ):
     """The area skip reason for a start candidate, else None. Pure.
 
@@ -1204,21 +1414,30 @@ def area_refusal(
     clock or settings access inside. A live claim (managed or foreign)
     holds, as does an open linked pull while `hold_until_merged`;
     unreadable pulls (None) hold too, failing closed, unless
-    `fail_open` reads claim-held areas only. The candidate's own row
-    never blocks itself. An empty prefix disables the lock. `area_cap`
-    is the workers allowed at once in one area and `area_caps` maps
-    full area labels to per-area overrides; the longest override that
-    equals or prefixes the candidate's area wins. The reason names the
-    ticket and the area: with a limit of one it names the holding
-    ticket exactly as the single lane did, and past one it names the
-    limit and its holders, so the `--plan` table and the journal read
-    the same words.
+    `fail_open` reads claim-held areas only. A closed holder never
+    holds (closing frees the slot at once), and a stale managed label
+    with no worker, no open pull and no claim never holds either (see
+    `_stale_area_holder`). The candidate's own row never blocks
+    itself. An empty prefix disables the lock. `area_cap` is the
+    workers allowed at once in one area and `area_caps` maps full area
+    labels to per-area overrides; the longest override that equals or
+    prefixes the candidate's area wins. The reason names the ticket
+    and the area: with a limit of one it names the holding ticket
+    exactly as the single lane did, and past one it names the limit
+    and its holders, so the `--plan` table and the journal read the
+    same words. `claims_by_key` and `live_keys` carry the pass's live
+    backing for the staleness check; with neither, every label holds
+    as before.
     """
     if not prefix:
         return None
     if area_cap == 1 and not area_caps:
         for holder in holders or ():
             if holder.repo == candidate.repo and holder.number == candidate.number:
+                continue
+            if getattr(holder, "state", "open") != "open":
+                continue
+            if _stale_area_holder(holder, claims_by_key=claims_by_key, live_keys=live_keys):
                 continue
             seen = holder
             if fail_open and getattr(holder, "pulls", ()) is None:
@@ -1256,6 +1475,10 @@ def area_refusal(
         overlapping = []
         for holder in holders or ():
             if holder.repo == candidate.repo and holder.number == candidate.number:
+                continue
+            if getattr(holder, "state", "open") != "open":
+                continue
+            if _stale_area_holder(holder, claims_by_key=claims_by_key, live_keys=live_keys):
                 continue
             seen = holder
             if fail_open and getattr(holder, "pulls", ()) is None:
@@ -1324,6 +1547,8 @@ def contended_areas(
     fail_open=False,
     area_cap=1,
     area_caps=None,
+    claims_by_key=None,
+    live_keys=None,
 ):
     """The candidate's areas already at their worker limit. Pure.
 
@@ -1348,6 +1573,8 @@ def contended_areas(
                 fail_open=fail_open,
                 area_cap=area_cap,
                 area_caps=area_caps,
+                claims_by_key=claims_by_key,
+                live_keys=live_keys,
             )
             is not None
         ):
@@ -1366,6 +1593,8 @@ def area_waiters(
     fail_open=False,
     area_cap=1,
     area_caps=None,
+    claims_by_key=None,
+    live_keys=None,
 ):
     """The priority-drain waiters for one project: `[(areas, priority, ref)]`. Pure.
 
@@ -1394,6 +1623,8 @@ def area_waiters(
             fail_open=fail_open,
             area_cap=area_cap,
             area_caps=area_caps,
+            claims_by_key=claims_by_key,
+            live_keys=live_keys,
         )
         if not areas:
             continue
@@ -1611,6 +1842,8 @@ def gate(
     area_fail_open=False,
     area_cap=1,
     area_caps=None,
+    claims_by_key=None,
+    live_keys=None,
     blocked_states=None,
     branch_green=None,
     held_worktrees=None,
@@ -1936,6 +2169,8 @@ def gate(
             fail_open=area_fail_open,
             area_cap=area_cap,
             area_caps=area_caps,
+            claims_by_key=claims_by_key,
+            live_keys=live_keys,
         )
         if refusal is not None:
             return _skip(candidate, kind, "area", refusal)
@@ -3586,6 +3821,112 @@ def settle_research(
     return released
 
 
+def answer_followups(items, comments_by_key):
+    """The answered tickets still owing a followup, in sorted order. Pure.
+
+    One `(repo, number, action)` triple per open ticket whose newest
+    maintainer answer (`answer.marker_line`) is on file and whose
+    `needs-decision` label is already gone: `"close"` when the picked
+    option names closing, else `"resume"`. Tickets still carrying
+    `needs-decision` wait on the maintainer, closed tickets are done,
+    and tickets with no answer comment owe nothing. Unreadable
+    comments (None, or a missing key) settle nothing: without the
+    answer there is no proof either way, so the followup waits for a
+    later pass. Answered tickets act within one pass through the
+    settlement below, so a no-code close stops holding its area at
+    once instead of refusing the next ticket indefinitely.
+    """
+    from korapy import answer as answer_mod
+
+    due = []
+    for item in items or ():
+        if getattr(item, "state", "open") != "open":
+            continue
+        labels = tuple(getattr(item, "labels", None) or ())
+        if iface.NEEDS_DECISION in labels:
+            continue
+        key = (item.repo, item.number)
+        if comments_by_key is None or key not in comments_by_key:
+            continue
+        comments = comments_by_key[key]
+        if comments is None:
+            continue
+        marker = answer_mod.marker_line(item.repo, item.number)
+        action = answer_mod.pending_followup(
+            state="open", labels=list(labels), comments=list(comments), marker=marker
+        )
+        if action is not None:
+            due.append((item.repo, item.number, action))
+    return sorted(due)
+
+
+def settle_answers(due, *, tracker_factory, resume_one, events=None, now=0.0, out=None, err=None):
+    """Act on answered tickets: close the no-code ones, resume the rest.
+
+    `due` is the `answer_followups` list. A `"close"` ticket closes
+    through its tracker (`tracker.close`, idempotent: an already-closed
+    ticket reads as done) and journals one `answer-close` event; a
+    `"resume"` ticket resumes through `resume_one(repo, number,
+    message)`, which refuses (by raising) when the launch path rejects
+    it, and journals one `answer-resume` event. A refused close or
+    resume is never recorded and journals nothing, so the next pass
+    retries it instead of losing the answer. Returns `{"closed": [...],
+    "resumed": [...], "refused": [...]}`.
+    """
+    import io as _io
+
+    stream = out if out is not None else _io.StringIO()
+    trouble = err if err is not None else _io.StringIO()
+    closed = []
+    resumed = []
+    refused = []
+    for repo, number, action in due or ():
+        ref = f"{repo}#{number}"
+        if action == "close":
+            tracker = None
+            if tracker_factory is not None:
+                try:
+                    tracker = tracker_factory(repo)
+                except KeyError:
+                    print(f"{ref}: no tracker for this repo, answer close deferred", file=stream)
+                    refused.append((repo, number, "no tracker"))
+                    continue
+            if tracker is None:
+                print(f"{ref}: no tracker for this repo, answer close deferred", file=stream)
+                refused.append((repo, number, "no tracker"))
+                continue
+            try:
+                tracker.close(repo, number)
+            except iface.TrackerRateLimited:
+                raise
+            except Exception as problem:
+                print(f"{ref}: answer close refused ({problem}), left open", file=stream)
+                refused.append((repo, number, f"{problem}"))
+                continue
+            closed.append((repo, number))
+            print(f"{ref}: maintainer answer closes the ticket, no code change", file=stream)
+            if events is not None:
+                try:
+                    events.append({"event": "answer-close", "at": now, "ticket": ref})
+                except Exception:
+                    pass
+        else:
+            try:
+                resume_one(repo, number, f"{ref}: maintainer answered, resume and finish")
+            except Exception as problem:
+                print(f"{ref}: answer resume refused ({problem}), left held", file=trouble)
+                refused.append((repo, number, f"{problem}"))
+                continue
+            resumed.append((repo, number))
+            print(f"{ref}: maintainer answered, worker resumed", file=stream)
+            if events is not None:
+                try:
+                    events.append({"event": "answer-resume", "at": now, "ticket": ref})
+                except Exception:
+                    pass
+    return {"closed": closed, "resumed": resumed, "refused": refused}
+
+
 #: The proceeding kinds the summary counts after starts, in order.
 SUMMARY_KINDS = ("resume", "fix", "review")
 
@@ -4512,6 +4853,8 @@ def _gate_all(
             area_fail_open=area_fail_open,
             area_cap=area_cap,
             area_caps=area_caps,
+            claims_by_key=claims_by_key,
+            live_keys={(repo, number) for _, repo, number in live_set or ()},
             blocked_states=blocked_states,
             branch_green=branch_green,
             held_worktrees=held_worktrees,
@@ -4561,6 +4904,8 @@ def _gate_all(
             area_rows_by_project,
             area_configs,
             milestone_projects,
+            claims_by_key=claims_by_key,
+            live_keys={(repo, number) for _, repo, number in live_set or ()},
         )
     return (
         gated_rows,
@@ -4574,7 +4919,13 @@ def _gate_all(
 
 
 def _apply_priority_drain(
-    gated_rows, by_key, area_rows_by_project, area_configs, milestone_projects
+    gated_rows,
+    by_key,
+    area_rows_by_project,
+    area_configs,
+    milestone_projects,
+    claims_by_key=None,
+    live_keys=None,
 ) -> None:
     """Drain lower-priority starts behind higher-priority area waiters. Pure edits.
 
@@ -4614,6 +4965,8 @@ def _apply_priority_drain(
             fail_open=fail_open,
             area_cap=cap,
             area_caps=caps,
+            claims_by_key=claims_by_key,
+            live_keys=live_keys,
         )
         if found:
             waiters[project] = found
@@ -8440,6 +8793,14 @@ def _claim_and_launch(
                 for synthetic_project, synthetic in claimed_areas
                 if synthetic_project == gated.project
             )
+            claim_keys = {
+                (repo, number)
+                for (holder_project, repo, number), holder_row in (area_rows or {}).items()
+                if holder_project == gated.project
+                and getattr(holder_row, "claimed_at", None) is not None
+            }
+            claim_keys.update((row.repo, row.number) for _, row in claimed_areas)
+            live_holder_keys = set(live_units or ())
             refusal = area_refusal(
                 candidate_row,
                 holders,
@@ -8448,6 +8809,8 @@ def _claim_and_launch(
                 fail_open=fail_open,
                 area_cap=area_cap,
                 area_caps=area_caps,
+                claims_by_key=claim_keys,
+                live_keys=live_holder_keys,
             )
             if gated.project not in drain_waiters:
                 project_rows = {
@@ -8469,6 +8832,8 @@ def _claim_and_launch(
                     fail_open=fail_open,
                     area_cap=area_cap,
                     area_caps=area_caps,
+                    claims_by_key=claim_keys,
+                    live_keys=live_holder_keys,
                 )
             drained = drain_refusal(candidate_row, drain_waiters[gated.project], prefix=prefix)
             if drained is not None:
@@ -11851,6 +12216,30 @@ def _launching_pass_body(
             except sqlite3.Error as problem:
                 print(f"korapy drive: cannot read the store: {problem}", file=err)
                 return finish(USAGE)
+    if comments_for is not None and tracker_factory is not None:
+        try:
+            _answer_outcome = _run_answer_settlement(
+                _items,
+                driven=driven,
+                live_units=live_units,
+                comments_for=comments_for,
+                tracker_factory=tracker_factory,
+                launcher=launcher,
+                now=now,
+                finished=finished,
+                worker_resumes=worker_resumes,
+                worker_resume_max=worker_resume_max,
+                worker_resume_backoff_s=worker_resume_backoff_s,
+                worker_resume_state_path=worker_resume_state_path,
+                out=out,
+                err=err,
+                events=journal,
+            )
+        except iface.TrackerRateLimited as problem:
+            print(f"korapy drive: answer comments rate limited ({problem}), pass stops", file=err)
+            return finish(UNREACHABLE)
+        if isinstance(_answer_outcome, dict) and "worker_resumes" in _answer_outcome:
+            worker_resumes = _answer_outcome["worker_resumes"]
     if review_reader is not None:
         union = _driven_union(driven)
         reviews = review_records_for(

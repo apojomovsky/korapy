@@ -764,7 +764,9 @@ def build_section(
     return {"items": items, "verdict": _verdict(items, running, waiting, _held_count(holds))}
 
 
-def gather(*, store=None, project_by_repo=None, comments_for=None):
+def gather(
+    *, store=None, project_by_repo=None, comments_for=None, now=None, answered_max_age_s=None
+):
     """The decision inputs from the host's board store.
 
     `store` is a board store (None opens the host's and closes it
@@ -795,9 +797,19 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
     only emitted items: a malformed-only block with no label emits
     no item, so its problems list nowhere. `failed_checks` reads
     empty: no host writer records check state yet, so the kind stays
-    wired but quiet until one lands. Raises the store, settings or
-    record error for the caller to file as the section error.
+    wired but quiet until one lands. `now` and `answered_max_age_s`
+    gate answered tickets: an open ticket whose maintainer answer is
+    on file and whose `needs-decision` label is gone lists only when
+    it is claimed (a resumed worker is on it, so it is acted on and
+    never a decision) or when it aged past the window (a refused
+    close or resume needs attention again); a fresh answered ticket
+    the drive still owes a close or resume to never lists, so the
+    answered no-code ticket stops reading as a decision the moment it
+    is answered. With neither, every decision lists as before.
+    Raises the store, settings or record error for the caller to file
+    as the section error.
     """
+    from korapy import answer as answer_mod
     from korapy import board, projects, repomaps
 
     if store is None:
@@ -806,7 +818,13 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
         if not os.path.exists(board.db_path()):
             return {"decisions": [], "claims": set(), "failed_checks": {}, "urls": {}}
         with board.open_store() as owned:
-            return gather(store=owned, project_by_repo=project_by_repo, comments_for=comments_for)
+            return gather(
+                store=owned,
+                project_by_repo=project_by_repo,
+                comments_for=comments_for,
+                now=now,
+                answered_max_age_s=answered_max_age_s,
+            )
     if project_by_repo is None:
         registered = projects.load_all()
         project_by_repo = {}
@@ -846,6 +864,19 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
             source = "label"
         if source is None:
             continue
+        if now is not None and answered_max_age_s is not None and _NEEDS_DECISION not in labels:
+            marker = answer_mod.marker_line(issue.repo, issue.number)
+            if answer_mod.find_answer(bodies[1:], marker) is not None:
+                if (issue.repo, issue.number) in claims:
+                    continue
+                stale = answer_mod.stale_answered(
+                    [issue],
+                    {(issue.repo, issue.number): bodies[1:]},
+                    now=now,
+                    max_age_s=answered_max_age_s,
+                )
+                if not stale:
+                    continue
         decisions.append(
             {
                 "repo": issue.repo,
