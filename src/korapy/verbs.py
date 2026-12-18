@@ -31,7 +31,7 @@ stamp. An adapter that must never write treats those two as
 ``write``.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 15, coord brief 2, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 16, coord brief 2, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
