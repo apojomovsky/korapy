@@ -24,7 +24,7 @@ korapy = "korapy.cli:main"
 
 [build-system]
 # The ceiling tracks the newest uv CI exercises: CI floats to the
-# latest uv (setup-uv@v6), so uv 0.14 refused this backend under the
+# latest uv, so uv 0.14 refused this backend under the
 # old <0.14.0 cap and #2263 widened it to <0.15.0. Widen the cap, in
 # its own PR, when a newer uv needs it.
 requires = ["uv_build>=0.13.5,<0.15.0"]
