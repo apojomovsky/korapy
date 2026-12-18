@@ -473,10 +473,12 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     the merge verb and its errors, so the drive never imports the
     forge. A landing becomes a merged outcome (clearing the PR's
     refusal record), a refused evaluation becomes its blocking rows
-    (recording the refusal per PR and reason), and a refused or
-    unreachable forge (or a usage error) becomes the error: the pass
-    logs each and never fails on any of them. A forge timeout is
-    unreachable, never a refusal, so it records nothing.
+    (recording the refusal per PR and reason), and a lost lock race, a
+    refused or unreachable forge, or a usage error becomes the error:
+    the pass logs each and never fails on any of them. A forge timeout
+    is unreachable, never a refusal, so it records nothing, and a lost
+    race records nothing either (the contention belongs to the lock
+    holder, not the PR).
     """
     try:
         result = merge.run_merge(
@@ -492,6 +494,12 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     if result.merged:
         _forget_refusal(candidate.forge_repo, candidate.pr_number)
         return drive.MergeOutcome(merged=True, merge_sha=result.merge_sha)
+    if result.exit_code == merge.RACE:
+        # Lost the merge-lock race: the attempt never evaluated, so it
+        # records nothing. A "lock" refusal would page the PR for a
+        # contention that belongs to the lock holder, not the PR; the
+        # next pass retries, like the pipeline merge step.
+        return drive.MergeOutcome(merged=False, merge_sha=None, error="merge lock held; try later")
     blocked = tuple(
         f"{check.name}: {check.detail}" for check in result.checks if check.status != "ok"
     )

@@ -9,6 +9,7 @@ in-memory forge, review records on disk under a temporary sessions
 root. No `gh`, no network, no real state dir.
 """
 
+import errno
 import io
 import json
 import os
@@ -485,6 +486,16 @@ class CandidateRunTest(unittest.TestCase):
         fake = self.fake()
         fake.fail.add("merge")
         outcome = drivehub.merge_candidate_run(self.candidate(), fake)
+        self.assertFalse(outcome.merged)
+        self.assertTrue(outcome.error)
+        self.assertEqual(mergerefusals.load(), {})
+
+    def test_lock_race_records_nothing(self):
+        def busy(fd, op):
+            raise OSError(errno.EWOULDBLOCK, "another merger holds the lock")
+
+        with mock.patch.object(merge, "_flock", busy):
+            outcome = drivehub.merge_candidate_run(self.candidate(), self.fake())
         self.assertFalse(outcome.merged)
         self.assertTrue(outcome.error)
         self.assertEqual(mergerefusals.load(), {})
