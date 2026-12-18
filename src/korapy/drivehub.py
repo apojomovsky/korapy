@@ -445,13 +445,15 @@ def _forget_refusal(repo, pr, err=None) -> None:
             )
 
 
-def _note_refusal(repo, pr, checks, now, err=None) -> None:
+def _note_refusal(repo, pr, checks, now, err=None, max_age_s=None) -> None:
     """Record one refused evaluation per PR and reason; never fails the pass.
 
     A closed or merged PR clears the record instead of recording, and
     a refusal with no failing row (a pure wait) records nothing. A
     broken record warns on `err` where the caller has one, and is
     silent otherwise: recording never changes the merge verdict.
+    `max_age_s` is the configured refusal window when the caller owns
+    it, else the record prunes at the default.
     """
     if merge.closed_pr_state(checks) is not None:
         _forget_refusal(repo, pr, err)
@@ -460,7 +462,7 @@ def _note_refusal(repo, pr, checks, now, err=None) -> None:
     if not reason:
         return
     try:
-        mergerefusals.record(repo, pr, reason, now=now)
+        mergerefusals.record(repo, pr, reason, now=now, max_age_s=max_age_s)
     except (OSError, ValueError) as problem:
         if err is not None:
             print(f"korapy drive: cannot record the merge refusal: {problem}", file=err)

@@ -259,14 +259,15 @@ def save(records, path=None):
     return target
 
 
-def record(repo, pr, reason, now=None):
+def record(repo, pr, reason, now=None, max_age_s=None):
     """Record one refusal for a PR, creating or updating its record.
 
     Loads, prunes dead records no evaluation refreshes anymore,
     updates through `update` and saves. Returns the entry. Pruning
-    reads the default window (the write path carries no settings);
-    the snapshot list applies the configured one, so a custom window
-    only ever narrows what pages. Raises OSError when the state dir
+    reads the window it is given (`max_age_s`, the default when the
+    caller carries no settings); callers that own the configured
+    window pass it, so a wider window never drops rows the snapshot
+    still pages. Raises OSError when the state dir
     cannot take the record and ValueError when the existing record
     is torn; callers with an error stream report that, callers
     without one pass over it, but neither ever changes the merge
@@ -276,7 +277,7 @@ def record(repo, pr, reason, now=None):
     """
     moment = time.time() if now is None else float(now)
     records = load()
-    records = prune(records, moment)
+    records = prune(records, moment, max_age_s)
     records = update(records, repo, pr, reason, moment)
     save(records)
     return records[key(repo, pr)]

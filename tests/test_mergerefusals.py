@@ -264,6 +264,20 @@ class RecordIOTest(unittest.TestCase):
         records = mergerefusals.load()
         self.assertEqual(sorted(records), sorted([REF, f"{REPO}#{PR + 1}"]))
 
+    def test_record_with_wider_window_keeps_rows_default_pruning_drops(self):
+        mergerefusals.record(REPO, PR, "tests", now=NOW)
+        mergerefusals.record(REPO, PR + 1, "tests", now=NOW + 30 * 3600.0, max_age_s=7200)
+        records = mergerefusals.load()
+        self.assertEqual(sorted(records), sorted([REF, f"{REPO}#{PR + 1}"]))
+        rows = mergerefusals.stale(records, NOW + 30 * 3600.0, 7200)
+        self.assertEqual([row["ref"] for row in rows], [REF])
+
+    def test_note_refusal_forwards_the_configured_window(self):
+        checks = [merge.Check("tests", merge.FAIL, "the tests are failing")]
+        with mock.patch.object(mergerefusals, "record") as record:
+            drivehub._note_refusal(REPO, PR, checks, NOW, max_age_s=7200)
+        record.assert_called_once_with(REPO, PR, "tests", now=NOW, max_age_s=7200)
+
 
 class DriveStepTest(unittest.TestCase):
     def setUp(self):
