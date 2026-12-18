@@ -1785,7 +1785,7 @@ class ChargedMatchesGate(unittest.TestCase):
         from korapy import launch
 
         with mock.patch("korapy.registry.visible", return_value=list(rows)):
-            return launch._charged_usage(
+            charged, _holders = launch._charged_usage(
                 "proj-a",
                 self.PREFIX_A,
                 self.registered(),
@@ -1794,6 +1794,7 @@ class ChargedMatchesGate(unittest.TestCase):
                 None,
                 T0,
             )
+            return charged
 
     def test_a_crashed_agent_is_charged_by_neither(self):
         rows = self.rows()
@@ -1870,7 +1871,7 @@ class ChargedMatchesGate(unittest.TestCase):
             return list(table.get(prefix, []))
 
         with mock.patch("korapy.registry.visible", return_value=list(rows)):
-            charged = launch._charged_usage(
+            charged, _holders = launch._charged_usage(
                 "proj-a",
                 self.PREFIX_A,
                 self.registered(),
@@ -1922,7 +1923,7 @@ class ChargedMatchesGate(unittest.TestCase):
             return [(unit, "active", "running")]
 
         with mock.patch("korapy.registry.visible", return_value=list(rows)):
-            charged = launch._charged_usage(
+            charged, _holders = launch._charged_usage(
                 "korapy-agent-",
                 "korapy-agent-",
                 [],

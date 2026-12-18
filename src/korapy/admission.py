@@ -37,8 +37,10 @@ settings.register(
     "admission.reserve_for_resumes",
     int,
     DEFAULT_RESERVE_FOR_RESUMES,
-    "agent slots (plus their matching resource share) never given to fresh "
-    "starts: resumes and reviews may use them (0 admits like before)",
+    "agent slots (plus their matching resource share, and the same slice "
+    "inside each project's share) never given to fresh starts: resumes, "
+    "fixes and reviews may use them, up to the reserve past the share cap "
+    "(0 admits like before; an empty share still admits a fitting fresh start)",
 )
 settings.register(
     "admission.max_load_factor",

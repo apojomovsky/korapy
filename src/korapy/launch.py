@@ -418,13 +418,18 @@ def project_live_counts(registered, list_fn, cfg):
 
 
 def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
-    """Charged usage: the summed role costs of live agents, total and per project.
+    """Charged usage and share holders: the summed role costs of live agents.
 
     Live means listed by the manager under a registered prefix: an entry
     whose unit is gone holds no share, so a crash frees the pool at
     once. The listing comes from `resources.live_units_by_owner` and
     the sum itself is `resources.charge_live_units`, the same helpers
-    the snapshot reads, so the gate and the report agree.
+    the snapshot reads, so the gate and the report agree. Returns
+    `(charged, holders)`: the charged usage plus, per owning project,
+    the live `(repo, number, role)` occupants holding its share, so a
+    share refusal can name what filled the share. A listed unit with no
+    registry entry reads as the default role with no ticket; unit names
+    never leave this helper.
     """
     live_by_owner = resources.live_units_by_owner(
         [(project.name, project.unit_prefix) for project in registered],
@@ -433,10 +438,21 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
         list_fn,
     )
     names = {project.name for project in registered}
-    charged, _per_unit = resources.charge_live_units(
-        registry.visible(now, cfg), live_by_owner, names, roles
-    )
-    return charged
+    view = registry.visible(now, cfg)
+    charged, per_unit = resources.charge_live_units(view, live_by_owner, names, roles)
+    entries = {}
+    for entry, _state in view:
+        entries.setdefault(entry.get("id"), entry)
+    holders: dict = {}
+    for unit, (owner, _cost) in per_unit.items():
+        record = entries.get(unit) or {}
+        role = record.get("role") or prompts.DEFAULT_ROLE
+        ticket = record.get("ticket")
+        ticket = ticket if isinstance(ticket, dict) else {}
+        repo = ticket.get("repo") or ""
+        number = ticket.get("number") or 0
+        holders.setdefault(owner, []).append(resources.Holder(repo=repo, number=number, role=role))
+    return charged, holders
 
 
 def _slice_props(decided, roles, role, controllers_read):
@@ -602,7 +618,7 @@ def admit(
         raise CapFull(verdict.reason + note)
     if limits is None or now is None:
         return Budget(host=None, share=None, project=key)
-    charged = _charged_usage(key, own_prefix, registered, list_fn, limits.roles, cfg, now)
+    charged, holders = _charged_usage(key, own_prefix, registered, list_fn, limits.roles, cfg, now)
     role_name = prompts.DEFAULT_ROLE if role is None else role
     budget = resources.admit(
         resources.Request(project=key, role=role_name),
@@ -613,6 +629,7 @@ def admit(
         idle=idle,
         reserve=reserve,
         fresh=kind in admission.FRESH_KINDS,
+        holders=holders,
     )
     if not budget.allowed:
         raise CapFull(budget.reason)
