@@ -1296,6 +1296,7 @@ def _run_answer_settlement(
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
     answered_max_age_s=None,
+    labels_tracker_factory=None,
     out=None,
     err=None,
     events=None,
@@ -1314,7 +1315,11 @@ def _run_answer_settlement(
     unclaimed or foreign-held resume refuses instead of launching. A
     refused close older than `answered_max_age_s` (None settles without
     ever relabeling) gets `needs-decision` back, so the next pass lists
-    it as a decision again; resume refusals keep retrying.
+    it as a decision again; resume refusals keep retrying. Board repos
+    read comments and restore the label through `labels_tracker_factory`
+    (None leaves board tickets unreadable, exactly as before), while
+    the close itself still goes through their own tracker and keeps
+    refusing.
     Returns `{"closed", "resumed", "refused", "worker_resumes"}`.
     """
     live = set(live_units or ())
@@ -1337,8 +1342,11 @@ def _run_answer_settlement(
             "worker_resumes": dict(worker_resumes or {}),
         }
     comment_errors: dict = {}
+    answer_comments_for = comments_for
+    if labels_tracker_factory is not None:
+        answer_comments_for = _comments_with_labels_fallback(comments_for, labels_tracker_factory)
     try:
-        comments_by_key = research_comments_map(keys, comments_for, errors=comment_errors)
+        comments_by_key = research_comments_map(keys, answer_comments_for, errors=comment_errors)
     except iface.TrackerRateLimited:
         raise
     for key in sorted(comment_errors):
@@ -1445,6 +1453,7 @@ def _run_answer_settlement(
             table,
             comments_by_key,
             tracker_factory=tracker_factory,
+            labels_tracker_factory=labels_tracker_factory,
             now=moment,
             max_age_s=answered_max_age_s,
             out=out,
@@ -1454,7 +1463,17 @@ def _run_answer_settlement(
 
 
 def _relabel_stale_close_refusals(
-    due, refused, table, comments_by_key, *, tracker_factory, now, max_age_s, out=None, events=None
+    due,
+    refused,
+    table,
+    comments_by_key,
+    *,
+    tracker_factory,
+    labels_tracker_factory=None,
+    now,
+    max_age_s,
+    out=None,
+    events=None,
 ):
     """Restore `needs-decision` on stale refused close answers. Thin seam.
 
@@ -1494,6 +1513,12 @@ def _relabel_stale_close_refusals(
                 print(f"{ref}: stale close refused, relabel deferred (no tracker)", file=out)
             continue
         add_label = getattr(tracker, "add_label", None)
+        if add_label is None and labels_tracker_factory is not None:
+            try:
+                labels_tracker = labels_tracker_factory(repo)
+            except KeyError:
+                labels_tracker = None
+            add_label = getattr(labels_tracker, "add_label", None)
         if add_label is None:
             if out is not None:
                 print(f"{ref}: stale close refused, relabel deferred (no label seam)", file=out)
@@ -3767,6 +3792,25 @@ def research_comments_for(tracker_factory):
         return tracker.comments(repo, number)
 
     return comments_for
+
+
+def _comments_with_labels_fallback(comments_for, labels_tracker_factory):
+    """`comments_for` that also reads board repos through a labels tracker.
+
+    The pass's trackers read comments for their own variant only, and
+    the board variant has no comment seam, so an answered board ticket
+    would never settle. The fallback keeps the primary reader first:
+    only a missing seam (`AttributeError`) reads through the labels
+    tracker, and every tracker failure still propagates like before.
+    """
+
+    def comments_with_fallback(repo, number):
+        try:
+            return comments_for(repo, number)
+        except AttributeError:
+            return labels_tracker_factory(repo).comments(repo, number)
+
+    return comments_with_fallback
 
 
 def research_comments_map(keys, comments_for, *, errors=None):
@@ -12351,6 +12395,7 @@ def _launching_pass(
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
     answered_max_age_s=None,
+    labels_tracker_factory=None,
     push_notices=None,
     push_notice_state_path=None,
     resume_worktree_of=None,
@@ -12475,6 +12520,7 @@ def _launching_pass(
             worker_resume_backoff_s=worker_resume_backoff_s,
             worker_resume_state_path=worker_resume_state_path,
             answered_max_age_s=answered_max_age_s,
+            labels_tracker_factory=labels_tracker_factory,
             push_notices=push_notices,
             push_notice_state_path=push_notice_state_path,
             resume_worktree_of=resume_worktree_of,
@@ -12604,6 +12650,7 @@ def _launching_pass_body(
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
     answered_max_age_s=None,
+    labels_tracker_factory=None,
     push_notices=None,
     push_notice_state_path=None,
     resume_worktree_of=None,
@@ -13253,6 +13300,7 @@ def _launching_pass_body(
                 worker_resume_backoff_s=worker_resume_backoff_s,
                 worker_resume_state_path=worker_resume_state_path,
                 answered_max_age_s=answered_max_age_s,
+                labels_tracker_factory=labels_tracker_factory,
                 out=out,
                 err=err,
                 events=journal,
@@ -13823,6 +13871,7 @@ def run_pass(
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
     answered_max_age_s=None,
+    labels_tracker_factory=None,
     push_notices=None,
     push_notice_state_path=None,
     resume_worktree_of=None,
@@ -14229,6 +14278,7 @@ def run_pass(
                 worker_resume_backoff_s=worker_resume_backoff_s,
                 worker_resume_state_path=worker_resume_state_path,
                 answered_max_age_s=answered_max_age_s,
+                labels_tracker_factory=labels_tracker_factory,
                 push_notices=push_notices,
                 push_notice_state_path=push_notice_state_path,
                 resume_worktree_of=resume_worktree_of,

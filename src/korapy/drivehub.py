@@ -979,6 +979,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 now=moment,
             )
 
+        # One labels tracker for the whole pass: board repos read answer
+        # comments and restore `needs-decision` through the issues API,
+        # which works whatever variant the repo's own tracker uses.
+        board_labels_tracker = trackers.build_tracker(variant="labels", board=None, max_pages=1)
         code = drive.run_pass(
             plan=False,
             store=store,
@@ -1031,6 +1035,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
+            labels_tracker_factory=lambda repo: board_labels_tracker,
             record_event=record_research_event,
             project_order=project_order,
             project_budgets=project_budgets,

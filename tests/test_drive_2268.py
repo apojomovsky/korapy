@@ -860,6 +860,104 @@ class RunAnswerSettlementTest(unittest.TestCase):
                 answered_max_age_s=60,
             )
 
+    def test_board_backed_stale_close_refusal_lists_again(self):
+        from korapy import needsyou
+        from korapy import tracker as iface
+
+        class BoardLikeTracker:
+            def close(self, repo, number):
+                raise iface.TrackerError("board-backed close refused for app#12")
+
+        class LabelsLikeTracker:
+            def __init__(self, bodies):
+                self.bodies = bodies
+                self.labels = []
+
+            def comments(self, repo, number):
+                return list(self.bodies.get((repo, number), ()))
+
+            def add_label(self, repo, number, label):
+                self.labels.append((repo, number, label))
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        board_tracker = BoardLikeTracker()
+        labels_tracker = LabelsLikeTracker({})
+
+        def board_comments(repo, number):
+            return getattr(board_tracker, "comments")(repo, number)
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        labels_tracker.bodies = {("app", 12): [body]}
+        events = []
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {},
+            tracker_factory=lambda repo: board_tracker,
+            comments_for=board_comments,
+            labels_tracker_factory=lambda repo: labels_tracker,
+            launcher=no_launch,
+            answered_max_age_s=60,
+            events=events,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(labels_tracker.labels, [("app", 12, iface.NEEDS_DECISION)])
+        self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
+
+        class FakeStore:
+            def __init__(self, item):
+                self.item = item
+
+            def items(self, state=None):
+                return [self.item]
+
+            def claims_all(self):
+                return {}
+
+        store = FakeStore(self.board_item(labels=["needs-decision"]))
+        found = needsyou.gather(
+            store=store,
+            project_by_repo={"app": "proj"},
+            now=2000.0 + 90000,
+            answered_max_age_s=60,
+        )
+        self.assertEqual([row["ref"] for row in found["decisions"]], ["app#12"])
+
+    def test_board_ticket_without_labels_fallback_stays_unreadable(self):
+        from korapy import tracker as iface
+
+        class BoardLikeTracker:
+            def close(self, repo, number):
+                raise iface.TrackerError("board-backed close refused for app#12")
+
+        def board_comments(repo, number):
+            return getattr(BoardLikeTracker(), "comments")(repo, number)
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=lambda repo: BoardLikeTracker(),
+            comments_for=board_comments,
+            launcher=no_launch,
+            answered_max_age_s=60,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(result["refused"], [])
+        self.assertIn("unreadable", logged)
+
 
 class BoardCloseRefusalTest(unittest.TestCase):
     def test_board_tracker_close_always_refuses(self):
