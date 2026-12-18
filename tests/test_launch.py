@@ -1027,6 +1027,49 @@ class BudgetWiringTest(OpsCase):
         )
         self.admit(kind="resume")
 
+    def test_a_review_and_a_resume_win_a_full_share_over_a_fresh_start(self):
+        # Ticket 2214: four fresh workers fill web's whole share while the
+        # pool still has room. The reviewer and the send-back resume are
+        # admitted into the reserved slice; a fresh start is refused past
+        # it, naming the tickets and roles holding the share.
+        self.host_config(
+            "[admission]\ntotal_cap = 10\n"
+            "[resources.host]\ncpu_m = 8000\nmemory_mb = 64000\npids = 4096\n"
+            + WORKER_PRICE
+            + REVIEWER_PRICE
+        )
+        self.register_web()
+        self.register_project("other", "korapy-other-", os.path.join(self.tmp, "other-ops"))
+        for number in (6, 7, 8, 9):
+            registry.register(
+                f"korapy-agent-lib-{number}",
+                "omp",
+                ticket=registry.make_ticket("lib", number, "web"),
+                role="worker",
+            )
+            self.system.units[f"korapy-agent-lib-{number}"] = "active"
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit(11)
+        self.assertEqual(caught.exception.exit_code, 75)
+        self.assertIn("over its 4000 cpu_m share", str(caught.exception))
+        self.assertIn("lib#6 (worker)", str(caught.exception))
+        self.assertIn("lib#9 (worker)", str(caught.exception))
+        self.assertNotIn("korapy-agent", str(caught.exception))
+        self.assertEqual(self.system.started, [])
+        decided = self.admit(11, kind="review", role="reviewer")
+        assert decided.share is not None
+        resumed = self.admit(12, kind="resume")
+        assert resumed.share is not None
+        # One worker finishes: the freed slot stays waiter-only, so a
+        # fresh start is still refused while the review goes through.
+        self.system.finish("korapy-agent-lib-9")
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit(11)
+        self.assertIn("reserve", str(caught.exception))
+        self.assertIn("admission.reserve_for_resumes", str(caught.exception))
+        freed = self.admit(11, kind="review", role="reviewer")
+        assert freed.share is not None
+
     def test_a_full_budget_refuses_with_75_before_anything_is_made(self):
         self.host_config(
             "[resources.host]\ncpu_m = 1000\nmemory_mb = 16000\npids = 4096\n"

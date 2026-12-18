@@ -307,6 +307,199 @@ class Reserve(unittest.TestCase):
             R.admit(req(), charged(), limits(), NOW, fresh="yes", reserve=1)
 
 
+class ShareReserve(unittest.TestCase):
+    """Ticket 2214: reviews and resumes outrank fresh starts in a full share.
+
+    Five fresh workers fill a project's whole share while the host pool
+    still has room. Today the reviewer and the send-back resume are
+    refused with `project-share` exactly like a fresh start, and the
+    fresh start that follows a freed slot wins the share again. The
+    `reserve_for_resumes` slice must hold inside the share too: a fresh
+    start waits past it, while a resume, fix or review may use it, up
+    to the reserve. With the reserve at `0` the gate reads as before.
+    """
+
+    def host(self):
+        return limits(
+            host=(8000, 64000, 4096),
+            projects={"web": {"weight": 1}, "other": {"weight": 1}},
+        )
+
+    def full(self):
+        # web's 4000 cpu_m share held by four fresh workers; the pool
+        # still has room, so only the share binds.
+        return charged(
+            total=(5000, 10240, 500),
+            by_project={"web": (4000, 8192, 400), "other": (1000, 2048, 100)},
+        )
+
+    def freed(self):
+        # One web worker finished: 3000 of the 4000 share used.
+        return charged(
+            total=(4000, 8192, 400),
+            by_project={"web": (3000, 6144, 300), "other": (1000, 2048, 100)},
+        )
+
+    def test_a_reviewer_is_admitted_when_the_share_is_full_of_fresh_workers(self):
+        verdict = R.admit(
+            req("web", "reviewer"), self.full(), self.host(), NOW, fresh=False, reserve=1
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+
+    def test_a_resume_is_admitted_when_the_share_is_full_of_fresh_workers(self):
+        verdict = R.admit(
+            req("web", "worker"), self.full(), self.host(), NOW, fresh=False, reserve=1
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+
+    def test_a_second_waiter_past_the_reserve_is_refused(self):
+        used = charged(
+            total=(5500, 11264, 550),
+            by_project={"web": (4500, 9216, 450), "other": (1000, 2048, 100)},
+        )
+        verdict = R.admit(req("web", "reviewer"), used, self.host(), NOW, fresh=False, reserve=1)
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+
+    def test_a_fresh_start_is_refused_past_the_reserved_share(self):
+        verdict = R.admit(
+            req("web", "worker"), self.freed(), self.host(), NOW, fresh=True, reserve=1
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("reserve", verdict.reason)
+        self.assertIn("admission.reserve_for_resumes", verdict.reason)
+
+    def test_a_fresh_over_cap_refusal_omits_the_reserve_band(self):
+        verdict = R.admit(
+            req("web", "worker"), self.full(), self.host(), NOW, fresh=True, reserve=1
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertNotIn("reserve", verdict.reason)
+
+    def test_a_fresh_start_below_the_reserved_share_is_admitted(self):
+        roomy = charged(
+            total=(3000, 6144, 300),
+            by_project={"web": (2000, 4096, 200), "other": (1000, 2048, 100)},
+        )
+        verdict = R.admit(req("web", "worker"), roomy, self.host(), NOW, fresh=True, reserve=1)
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+
+    def test_a_fresh_start_fits_an_empty_small_share(self):
+        tiny = limits(
+            host=(3000, 8000, 4096),
+            projects={"web": {"weight": 1}, "other": {"weight": 1}},
+        )
+        # Web's share is 1500 cpu_m: one worker fits, two do not, so the
+        # holdback must not wedge the first fresh start.
+        first = R.admit(req("web", "worker"), charged(), tiny, NOW, fresh=True, reserve=1)
+        self.assertEqual((first.allowed, first.code), (True, "ok"))
+        running = charged(total=(1000, 2048, 100), by_project={"web": (1000, 2048, 100)})
+        second = R.admit(req("web", "worker"), running, tiny, NOW, fresh=True, reserve=1)
+        self.assertEqual((second.allowed, second.code), (False, "project-share"))
+
+    def test_zero_reserve_reads_as_before(self):
+        refused = R.admit(
+            req("web", "reviewer"), self.full(), self.host(), NOW, fresh=False, reserve=0
+        )
+        self.assertEqual((refused.allowed, refused.code), (False, "project-share"))
+        self.assertNotIn("reserve", refused.reason)
+        admitted = R.admit(
+            req("web", "worker"), self.freed(), self.host(), NOW, fresh=True, reserve=0
+        )
+        self.assertEqual((admitted.allowed, admitted.code), (True, "ok"))
+
+    def test_a_ceiling_still_caps_a_waiter(self):
+        capped = limits(
+            host=(8000, 64000, 4096),
+            projects={"web": {"weight": 1, "cpu_ceiling_m": 4000}, "other": {"weight": 1}},
+        )
+        verdict = R.admit(req("web", "reviewer"), self.full(), capped, NOW, fresh=False, reserve=1)
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-ceiling"))
+
+    def test_the_share_refusal_names_the_holders(self):
+        holders = {
+            "web": [
+                ("my-repo", 13, "worker"),
+                ("my-repo", 12, "worker"),
+                ("my-repo", 14, "reviewer"),
+                ("", 0, "worker"),
+            ]
+        }
+        overrun = charged(
+            total=(5500, 11264, 550),
+            by_project={"web": (4500, 9216, 450), "other": (1000, 2048, 100)},
+        )
+        verdict = R.admit(
+            req("web", "reviewer"),
+            overrun,
+            self.host(),
+            NOW,
+            fresh=False,
+            reserve=1,
+            holders=holders,
+        )
+        # Overrun past the reserve: one reviewer too many.
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("my-repo#12 (worker)", verdict.reason)
+        self.assertIn("my-repo#13 (worker)", verdict.reason)
+        self.assertIn("my-repo#14 (reviewer)", verdict.reason)
+        self.assertIn("no ticket (worker)", verdict.reason)
+        self.assertLess(
+            verdict.reason.index("my-repo#12 (worker)"),
+            verdict.reason.index("my-repo#13 (worker)"),
+        )
+        self.assertNotIn("korapy-agent", verdict.reason)
+
+    def test_mapping_holders_name_the_same_holders(self):
+        holders = {
+            "web": [
+                {"repo": "my-repo", "number": 13, "role": "worker"},
+                {"repo": "my-repo", "number": 12, "role": "worker"},
+                {"repo": "my-repo", "number": 14, "role": "reviewer"},
+                {"repo": "", "number": 0, "role": "worker"},
+            ]
+        }
+        overrun = charged(
+            total=(5500, 11264, 550),
+            by_project={"web": (4500, 9216, 450), "other": (1000, 2048, 100)},
+        )
+        verdict = R.admit(
+            req("web", "reviewer"),
+            overrun,
+            self.host(),
+            NOW,
+            fresh=False,
+            reserve=1,
+            holders=holders,
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertIn("my-repo#12 (worker)", verdict.reason)
+        self.assertIn("my-repo#13 (worker)", verdict.reason)
+        self.assertIn("my-repo#14 (reviewer)", verdict.reason)
+        self.assertIn("no ticket (worker)", verdict.reason)
+
+    def test_no_holders_names_no_holders(self):
+        verdict = R.admit(
+            req("web", "reviewer"), self.full(), self.host(), NOW, fresh=False, reserve=0
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (False, "project-share"))
+        self.assertNotIn("holders", verdict.reason)
+
+    def test_a_bad_holders_shape_is_a_configuration_error(self):
+        for bad in ("web", {"web": "my-repo#12"}, {"web": [("my-repo", "12", "worker")]}):
+            with self.subTest(holders=bad):
+                with self.assertRaises(R.LimitsError) as caught:
+                    R.admit(
+                        req("web", "reviewer"),
+                        self.full(),
+                        self.host(),
+                        NOW,
+                        fresh=False,
+                        reserve=1,
+                        holders=bad,
+                    )
+                self.assertIn("holder", str(caught.exception).lower())
+
+
 class FloorBypassDimensions(unittest.TestCase):
     def host(self):
         return limits(

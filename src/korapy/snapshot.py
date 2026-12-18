@@ -388,6 +388,7 @@ def _agent_row(
     ticket_by_key=None,
     reviewer_keys=(),
     failed_keys=(),
+    unpushed=None,
 ):
     """One agent row from a registry entry and its status (pure).
 
@@ -410,7 +411,11 @@ def _agent_row(
     reviewer tickets, `failed_keys` the recorded check failures):
     together they feed the sentence, so a busy row with no fresh note
     still says where the ticket stands; without them the row reads
-    heartbeat-only, as before. `activity` is the screen-safe
+    heartbeat-only, as before. `unpushed` is the worktree's unpushed
+    commit count for the row's ticket (None reads heartbeat-only, as
+    before): a positive count on a live or finished row reads `N local
+    commits unpushed` on the Doing line and in `activity`.
+    `activity` is the screen-safe
     phrase (`dashboard.activity` over `doing`): the tool or verb plus
     a basename, for screens that must never print a raw command line.
     `typical_s`/`long` is the long-runner verdict
@@ -457,6 +462,7 @@ def _agent_row(
             ticket=context,
             reviewer_live=key is not None and key in set(reviewer_keys or ()),
             ci="red" if key is not None and key in set(failed_keys or ()) else None,
+            unpushed=unpushed,
         )
     except Exception:  # noqa: BLE001 - a broken note never breaks the row
         panel = {
@@ -551,6 +557,43 @@ def default_repo_maps(registered):
     return repomaps.production_repo_maps(registered)
 
 
+def default_unpushed_by_key(registry_view, repo_maps):
+    """`{(tracker repo, number): ahead}` from the loop's push notices.
+
+    The thin seam `collect_kwargs` reads through (tests inject fakes at
+    this name): the loop records the observed unpushed count with every
+    resume that sees ahead work, so the Doing line shows it with no
+    per-snapshot git read. Only live and finished rows join; a missing
+    or unreadable file reads {}, so every row reads heartbeat-only,
+    exactly as before.
+    """
+    from korapy import drivestate, registry
+
+    if isinstance(registry_view, Exception):
+        return {}
+    try:
+        saved = drivestate.load_push_notices(drivestate.push_notice_path())
+    except Exception:  # noqa: BLE001 - without notices every row reads heartbeat-only
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    live_finished = {registry.LIVE, registry.FINISHED}
+    found = {}
+    for item in registry_view if isinstance(registry_view, (list, tuple)) else ():
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        entry, state = item
+        if state not in live_finished:
+            continue
+        key = _tracker_key(entry, repo_maps)
+        if key is None:
+            continue
+        ahead = (saved.get(key) or {}).get("ahead")
+        if isinstance(ahead, int) and not isinstance(ahead, bool) and ahead > 0:
+            found[key] = ahead
+    return found
+
+
 def default_unit_trees(entries, prefixes, host):
     """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
 
@@ -621,6 +664,7 @@ def _agents_and_header(
     unit_tickets=None,
     ticket_by_key=None,
     failed_keys=(),
+    unpushed_by_key=None,
 ):
     """`(fleet_header, agents)`: both error when the registry cannot be read.
 
@@ -637,6 +681,7 @@ def _agents_and_header(
     """
     histories = _ended_runs(registry_view)
     reviewer_keys = _reviewer_keys(registry_view, repo_maps)
+    counts = unpushed_by_key if isinstance(unpushed_by_key, dict) else {}
     rows = [
         _agent_row(
             entry,
@@ -651,6 +696,7 @@ def _agents_and_header(
             ticket_by_key=ticket_by_key,
             reviewer_keys=reviewer_keys,
             failed_keys=failed_keys,
+            unpushed=counts.get(_tracker_key(entry, repo_maps)),
         )
         for entry, state in registry_view
     ]
@@ -991,6 +1037,7 @@ def build(
     unit_trees=None,
     ops_root=None,
     unit_tickets=None,
+    unpushed_by_key=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -1047,7 +1094,13 @@ def build(
     their ticket dicts (the `default_live_unit_tickets` join over the
     manager listing): every live unit without a registry entry of its
     own lists as a quiet row, so the rows never undercount the fleet;
-    None reads the registry alone, exactly as before. `unit_trees` maps unit names to
+    None reads the registry alone, exactly as before. `unpushed_by_key`
+    maps `(tracker repo, number)` to the worktree's unpushed commit
+    count (the `default_unpushed_by_key` join over the loop's
+    push-notice file): a positive count on a live or finished row
+    reads `N local commits unpushed` on the Doing line and in
+    `activity`; None reads every row heartbeat-only, exactly as
+    before. `unit_trees` maps unit names to
     their `units.tree_table` readings for the rows' command facts; None
     reads every row heartbeat-only, exactly as before.
     `ops_root` is the ops root the server serves from, stamped on the
@@ -1096,6 +1149,7 @@ def build(
                 unit_tickets=unit_tickets,
                 ticket_by_key=ticket_by_key,
                 failed_keys=failed_keys,
+                unpushed_by_key=unpushed_by_key,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
@@ -1817,6 +1871,10 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         holds_view = exc
     try:
+        unpushed_by_key = default_unpushed_by_key(registry_view, repo_maps)
+    except Exception:  # noqa: BLE001 - without counts every row reads heartbeat-only
+        unpushed_by_key = None
+    try:
         tickets_view = tickets.build_section(
             now=now,
             **tickets.gather(now=now, drive_view=drive_view),
@@ -1862,6 +1920,7 @@ def collect_kwargs() -> dict:
         "unit_trees": unit_trees,
         "ops_root": ops_root,
         "unit_tickets": unit_tickets,
+        "unpushed_by_key": unpushed_by_key,
     }
 
 

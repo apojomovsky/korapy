@@ -28,6 +28,81 @@ def fake_snapshot():
     }
 
 
+def snapshot_kwargs():
+    """Canned production inputs for `snapshot.build`, with live fleet state."""
+    from tests.test_snapshot import HOST, config, default_rows, quota_view, usage
+
+    return {
+        "now": 1_800_000_000.0,
+        "host": HOST,
+        "registry_view": default_rows(),
+        "quota_view": quota_view(),
+        "settings": config(),
+        "usage_fn": usage,
+        "tickets_view": [
+            {
+                "repo": "app",
+                "number": 7,
+                "title": "queued work",
+                "project": "proj-a",
+                "stage": "queued",
+                "round": 0,
+                "blocked_by": [],
+                "pull": None,
+                "since": None,
+                "wait": None,
+                "board_status": None,
+                "board_matches": True,
+            },
+            {
+                "repo": "app",
+                "number": 8,
+                "title": "under review",
+                "project": "proj-a",
+                "stage": "in review",
+                "round": 1,
+                "blocked_by": [],
+                "pull": 101,
+                "since": None,
+                "wait": None,
+                "board_status": None,
+                "board_matches": True,
+            },
+            {
+                "repo": "app",
+                "number": 9,
+                "title": "done",
+                "project": "proj-a",
+                "stage": "merged",
+                "round": 1,
+                "blocked_by": [],
+                "pull": 99,
+                "since": None,
+                "wait": None,
+                "board_status": None,
+                "board_matches": True,
+            },
+        ],
+        "events_view": [
+            {"id": "e1", "kind": "question", "ref": "app#7", "question": "ship it?"},
+            {"id": "e2", "kind": "held-merge", "ref": "app#8", "reason": "checks green"},
+            {"id": "e3", "kind": "research", "ref": "app#9", "findings": "found it"},
+        ],
+    }
+
+
+def real_snapshot_doc():
+    """A real snapshot document from the production builder over canned views.
+
+    No hand-made `fleet` key: the brief must derive its counts from the
+    tickets rows and the fleet header, so this document reads zero counts
+    on the old pass-through code.
+    """
+    from korapy import snapshot
+
+    return snapshot.build(**snapshot_kwargs())
+
+
 def fake_prs():
     return [
         {
@@ -143,7 +218,9 @@ class JournalApiTest(unittest.TestCase):
             "handoff", "in flight: X", holder="h", generation=1, root=self.root, now=T0
         )
         coord.followup_add("open thing", holder="h", generation=1, root=self.root, now=T0)
-        data = coord.brief(root=self.root, now=T0, snapshot_fn=fake_snapshot, prs_fn=fake_prs)
+        doc = real_snapshot_doc()
+        self.assertNotIn("fleet", doc)
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
         self.assertEqual(
             set(data),
             {
@@ -160,8 +237,8 @@ class JournalApiTest(unittest.TestCase):
         )
         self.assertEqual(data["handoff"]["text"], "in flight: X")
         self.assertEqual(len(data["followups"]), 1)
-        self.assertEqual(data["attention"], fake_snapshot()["attention"])
-        self.assertEqual(data["fleet"], fake_snapshot()["fleet"])
+        self.assertEqual(data["fleet"], {"board_open": 2, "prs_open": 1, "units_active": 1})
+        self.assertEqual({item["ref"] for item in data["attention"]}, {"app#7", "app#8", "app#9"})
         self.assertEqual([p["number"] for p in data["human_prs"]], [7, 8])
         self.assertEqual(data["rules_path"], coord.RULES_PATH)
         text = coord.render_brief_text(data)
@@ -268,6 +345,256 @@ class JournalCliTest(unittest.TestCase):
         code, out, _ = self._run(["coord", "log", "note", "x", "--coord-generation", "1"])
         self.assertEqual(code, 0)
         self.assertIn("logged note", out)
+
+
+class BriefFromRealSnapshotTest(unittest.TestCase):
+    """The brief derives fleet counts from the real snapshot document."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def test_fleet_counts_come_from_the_snapshot_document(self):
+        doc = real_snapshot_doc()
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        self.assertEqual(data["fleet"], {"board_open": 2, "prs_open": 1, "units_active": 1})
+
+    def test_attention_items_come_from_the_snapshot_panel(self):
+        doc = real_snapshot_doc()
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        by_ref = {item["ref"]: item for item in data["attention"]}
+        self.assertEqual(by_ref["app#7"]["kind"], "question")
+        self.assertIn("ship it?", by_ref["app#7"]["question"])
+        self.assertEqual(by_ref["app#8"]["kind"], "held-merge")
+        self.assertEqual(by_ref["app#9"]["kind"], "research")
+        self.assertIn("found it", by_ref["app#9"]["findings"])
+
+    def test_text_renders_real_counts(self):
+        doc = real_snapshot_doc()
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        self.assertIn(
+            "fleet: board_open=2 prs_open=1 units_active=1",
+            coord.render_brief_text(data),
+        )
+
+    def test_missing_keys_read_unknown_never_zero(self):
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: {}, prs_fn=None)
+        self.assertEqual(
+            data["fleet"],
+            {"board_open": None, "prs_open": None, "units_active": None},
+        )
+        self.assertIsNone(data["attention"])
+        self.assertIsNone(data["human_prs"])
+        text = coord.render_brief_text(data)
+        self.assertIn("board_open=unknown", text)
+        self.assertIn("prs_open=unknown", text)
+        self.assertIn("units_active=unknown", text)
+        self.assertIn("attention: unknown", text)
+        self.assertIn("maintainer PRs: unknown", text)
+
+    def test_wrong_shaped_snapshot_fails_closed(self):
+        with self.assertRaises(coord.SnapshotError):
+            coord.brief(root=self.root, now=T0, snapshot_fn=lambda: [], prs_fn=fake_prs)
+
+    def test_wrong_shaped_prs_fail_closed(self):
+        with self.assertRaises(coord.SnapshotError):
+            coord.brief(
+                root=self.root,
+                now=T0,
+                snapshot_fn=real_snapshot_doc,
+                prs_fn=lambda: {},
+            )
+
+    def test_terminal_stages_agree_with_tickets(self):
+        from korapy import tickets as tickets_mod
+
+        self.assertTrue(set(tickets_mod.TERMINAL_STAGES) <= set(tickets_mod.STAGES))
+        self.assertIn("merged", tickets_mod.TERMINAL_STAGES)
+        doc = real_snapshot_doc()
+        merged_rows = [row for row in doc["tickets"] if row["stage"] == "merged"]
+        self.assertTrue(merged_rows)
+        fleet = coord.fleet_from_snapshot(doc)
+        open_rows = [row for row in doc["tickets"] if row["stage"] != "merged"]
+        self.assertEqual(fleet["board_open"], len(open_rows))
+
+    def test_bad_ticket_row_reads_unknown(self):
+        base = real_snapshot_doc()
+        cases = []
+        bad_stage = dict(base["tickets"][0])
+        bad_stage["stage"] = 7
+        cases.append(bad_stage)
+        unknown_stage = dict(base["tickets"][0])
+        unknown_stage["stage"] = "dropped"
+        cases.append(unknown_stage)
+        bad_pull = dict(base["tickets"][1])
+        bad_pull["pull"] = "101"
+        cases.append(bad_pull)
+        bool_pull = dict(base["tickets"][1])
+        bool_pull["pull"] = True
+        cases.append(bool_pull)
+        for bad_row in cases:
+            with self.subTest(stage=bad_row.get("stage"), pull=bad_row.get("pull")):
+                doc = dict(base)
+                doc["tickets"] = [bad_row] + base["tickets"][1:]
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertEqual(
+                    data["fleet"],
+                    {"board_open": None, "prs_open": None, "units_active": 1},
+                )
+                self.assertIn("board_open=unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_fleet_header_reads_units_unknown(self):
+        base = real_snapshot_doc()
+        for header in ("bogus", ["live"], 7):
+            with self.subTest(header=header):
+                doc = dict(base)
+                doc["fleet_header"] = header
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertEqual(
+                    data["fleet"],
+                    {"board_open": 2, "prs_open": 1, "units_active": None},
+                )
+                self.assertIn("units_active=unknown", coord.render_brief_text(data))
+
+    def test_non_int_agents_live_reads_units_unknown(self):
+        base = real_snapshot_doc()
+        for live in (True, "1", 1.5, None):
+            with self.subTest(agents_live=live):
+                doc = dict(base)
+                doc["fleet_header"] = dict(base["fleet_header"], agents_live=live)
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertEqual(
+                    data["fleet"],
+                    {"board_open": 2, "prs_open": 1, "units_active": None},
+                )
+                self.assertIn("units_active=unknown", coord.render_brief_text(data))
+
+    def test_negative_agents_live_reads_as_is(self):
+        """`_is_int` accepts negatives, so -1 prints as a confident count."""
+        base = real_snapshot_doc()
+        doc = dict(base)
+        doc["fleet_header"] = dict(base["fleet_header"], agents_live=-1)
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        self.assertEqual(data["fleet"]["units_active"], -1)
+        self.assertIn("units_active=-1", coord.render_brief_text(data))
+
+    def test_non_mapping_ticket_row_reads_fleet_unknown(self):
+        base = real_snapshot_doc()
+        doc = dict(base)
+        doc["tickets"] = ["bogus"] + base["tickets"][1:]
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        self.assertEqual(
+            data["fleet"],
+            {"board_open": None, "prs_open": None, "units_active": 1},
+        )
+        self.assertIn("board_open=unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_attention_panel_reads_unknown(self):
+        base = real_snapshot_doc()
+        for panel in ("bogus", ["app#7"]):
+            with self.subTest(panel=panel):
+                doc = dict(base)
+                doc["attention"] = panel
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertIsNone(data["attention"])
+                self.assertIn("attention: unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_snapshot_readers_fail_closed(self):
+        for reader in (coord.fleet_from_snapshot, coord.attention_from_snapshot):
+            with self.subTest(reader=reader.__name__):
+                with self.assertRaises(coord.SnapshotError):
+                    reader([])
+
+    def test_unready_attention_panel_reads_unknown(self):
+        base = real_snapshot_doc()
+        panels = [
+            {
+                "state": "error",
+                "error": "boom",
+                "needs_decision": [],
+                "ready_to_merge": [],
+                "research": [],
+            },
+            {
+                "state": "unknown",
+                "needs_decision": "unknown",
+                "ready_to_merge": "unknown",
+                "research": "unknown",
+            },
+            {"state": "ready", "needs_decision": {}, "ready_to_merge": [], "research": []},
+            {"state": "ready", "needs_decision": ["app#7"], "ready_to_merge": [], "research": []},
+        ]
+        for panel in panels:
+            with self.subTest(state=panel.get("state")):
+                doc = dict(base)
+                doc["attention"] = panel
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertIsNone(data["attention"])
+                self.assertIn("attention: unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_pr_row_fails_closed(self):
+        with self.assertRaises(coord.SnapshotError):
+            coord.brief(
+                root=self.root,
+                now=T0,
+                snapshot_fn=real_snapshot_doc,
+                prs_fn=lambda: [{"repo": "lib", "labels": []}, "bad"],
+            )
+
+    def test_cli_snapshot_error_exits_usage(self):
+        env = mock.patch.dict(os.environ, {"KORAPY_STATE": self.root, "KORAPY_PROJECT": "demo"})
+        env.start()
+        self.addCleanup(env.stop)
+        with mock.patch.object(coordcli, "_coord_snapshot", lambda: []):
+            with mock.patch.object(coordcli, "_coord_human_prs", fake_prs):
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = cli.main(["coord", "brief"])
+        self.assertEqual(code, 4)
+        self.assertIn("not a mapping", err.getvalue())
+
+    def test_cli_brief_shows_real_counts(self):
+        env = mock.patch.dict(os.environ, {"KORAPY_STATE": self.root, "KORAPY_PROJECT": "demo"})
+        env.start()
+        self.addCleanup(env.stop)
+        doc = real_snapshot_doc()
+        for name, fake in (("_coord_snapshot", lambda: doc), ("_coord_human_prs", fake_prs)):
+            patcher = mock.patch.object(coordcli, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["coord", "brief"])
+        self.assertEqual(code, 0)
+        self.assertIn("fleet: board_open=2 prs_open=1 units_active=1", out.getvalue())
+
+    def test_coord_snapshot_reads_the_host_snapshot(self):
+        from korapy import snapshot as snapshot_mod
+
+        with mock.patch.object(snapshot_mod, "collect_kwargs", return_value=snapshot_kwargs()):
+            doc = coordcli._coord_snapshot()
+        self.assertNotIn("fleet", doc)
+        self.assertIn("pipeline", doc)
+        self.assertIn("fleet_header", doc)
+
+    def test_coord_snapshot_failure_reads_unknown(self):
+        from korapy import snapshot as snapshot_mod
+
+        with mock.patch.object(snapshot_mod, "collect_kwargs", side_effect=OSError("gone")):
+            doc = coordcli._coord_snapshot()
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=None)
+        self.assertIn("board_open=unknown", coord.render_brief_text(data))
 
 
 if __name__ == "__main__":

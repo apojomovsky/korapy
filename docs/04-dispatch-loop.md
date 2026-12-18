@@ -367,7 +367,10 @@ Per-candidate gate order, cheapest first:
      pass holds the row for the maintainer. The resume journals the ticket
      worktree's uncommitted state (file and line counts) first, never
      resets or cleans the tree, and tells the worker to commit what
-     is there before any new work.
+     is there before any new work. When the worktree holds local
+     commits ahead of the remote branch, the first resume carries the
+     push notice instead of the failure note and spends no retry; the
+     next resume counts (section 5).
    - Claimed row plus `resume`, `fix` or restart: proceed only when
      the holder is a managed agent, meaning an id this loop minted
      (recognized by its `drive-` prefix; every other reader still
@@ -521,6 +524,15 @@ action, never the pass verdict for a full fleet:
   holdback. Stop scanning new starts the same way, but keep scanning
   `resume`/`fix`/`review`, which may use the reserve. With the reserve
   at `0` this code never fires.
+- Share refusals at launch: the launch path applies the same
+  `admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+  slice inside each project's share: a fresh start waits past the
+  reserved slice while a resume, fix or review may use it, up to the
+  reserve past the share cap, so a freed slot goes to finishing work
+  before the next fresh start. The refusal names the tickets and roles
+  holding the share. Ceilings still cap a waiter, and an empty share
+  still admits a fitting fresh start, so the default stays usable on
+  a small host.
 - `PROJECT_CEILING` or `REPO_CAP`: skip the candidate, keep scanning
   other projects and repos.
 - Quota refusal (exit 75 from the launch path): skip the candidate and
@@ -659,7 +671,20 @@ States and who moves them:
   at or above the `drive.fix_round_threshold` setting (default in [`configuration.md`](configuration.md)), or a `block` verdict, schedules a fix round as `resume`
   when the worker's unit or registry entry is still usable, else a
   fresh `fix` start on the same ticket and branch. Fix rounds count
-  against the restart budget below.
+  against the restart budget below. Before any fix round or
+  failed-worker resume is counted, the pass checks the ticket's
+  worktree for local commits ahead of the remote branch, with a clean
+  or dirty tree: a fix committed locally but never pushed is a
+  distinct fact from worker inaction. The first resume with commits
+  ahead carries the push notice (`N local commits are not pushed:
+  push them, wait for CI in the foreground`, plus a dirty-tree line
+  when uncommitted work is present) and spends no round: no
+  worker-resume count and no restart-budget stamp. The next resume
+  with the same state counts normally. The marker lives in
+  `drive-push-notices.json` in the state dir, ticket-scoped and
+  refreshed on every resume that still sees ahead work, cleared when
+  the tree reads clean, and pruned when the claim releases. An
+  unreadable tree resumes as today.
 - Pull request with no checks: GitHub runs no workflows on a pull it
   cannot merge cleanly, so the pull shows no check runs at all and the
   loop would otherwise wait on pending CI forever. When the open pull
@@ -994,6 +1019,7 @@ is tested through the seam its production code already injects:
 | Hold and unreadable labels skip; `needs-decision` skips | fake `read_labels` |
 | Ordering: resume before start, priority, wait time, determinism | pure ordering function over constructed rows |
 | Restart budget counts stop-plus-launch restarts in a sliding 24h window, foreign holders never restart, give-up comments and releases | fake units stop seam, fake registry, temp state dir with budget timestamps |
+| Push notice before a counted round: ahead commits resume once with the push line and spend nothing, a repeat resume counts, a dirty tree is reported beside the push line, an unreadable tree behaves as today | pure decision over plain data, fake git runner, temporary repositories for the reader, temp state dir for the marker |
 | Decision comment and `needs-decision` label through the new seam; a failed write keeps the claim | fake `Tracker` recording `comment`/`add_label` calls, scripted `TrackerError` |
 | Reviewer start carries the pre-takeover worker id as `--author` | temp `Store`, fake registry with a `done` entry, author==reviewer refusal case |
 | Finished reviewer (outcome `ok`) with no record on an unheld row: no start, no fix round, `review-missing` skip and one `reviewer finished without a review record` line per pass for the unheld row; a held row skips as `claim` and logs nothing | temp `Store`, finished reviewer triple with outcome `ok`, review reader returning no record, recording launcher |

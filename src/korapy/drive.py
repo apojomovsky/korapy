@@ -557,7 +557,10 @@ class Sendback:
     `head` is the observed head the caller stores as the new stored
     head; `rounds` the new `fix_rounds`; `limit_fired` whether the new
     count runs past the max. `stamps` are the ticket's restart-budget
-    stamps after the step.
+    stamps after the step. `notice` marks a resume that carried the
+    push notice instead of findings: the round is not counted, and the
+    caller records `UNPUSHED_NOTICE` as the last resume reason so the
+    next resume with the same state counts.
     """
 
     repo: str
@@ -571,6 +574,7 @@ class Sendback:
     stamps: tuple
     message: str
     reason: str
+    notice: bool = False
 
 
 def sendback_fix_round(
@@ -591,6 +595,9 @@ def sendback_fix_round(
     launch_fn,
     stamps=(),
     now=0.0,
+    local_ahead=None,
+    local_dirty=False,
+    last_reason="",
 ) -> Sendback:
     """Order one send-back fix round through the resume seam. Pure dispatch.
 
@@ -615,8 +622,15 @@ def sendback_fix_round(
     `max_fix_rounds`) or an unknown or impossible stage/event pair
     refuses the row with the counter message as the reason instead of raising,
     so one bad row never aborts the pass; the refusal keeps the
-    stored head and count, moving nothing. A send-back resume reuses
-    the live session and
+    stored head and count, moving nothing. `local_ahead` is the
+    worktree's unpushed count (None unreadable, so the resume behaves
+    as today), `local_dirty` whether the tree also holds uncommitted
+    work, and `last_reason` the previous resume's reason: when commits
+    are ahead and the last resume was not already the push notice, the
+    resume carries the notice instead of findings and the round is
+    not counted (`notice` True, `rounds` the reset base), so the
+    worker gets one resume to push before rounds accrue. A send-back
+    resume reuses the live session and
     never consumes the restart budget (`restart_allowed`: only
     stop-plus-launch restarts and fresh launches count); a fix round
     that cannot resume launches fresh through `launch_fn` and records
@@ -679,6 +693,119 @@ def sendback_fix_round(
             stamps=tuple(stamps or ()),
             message="",
             reason="",
+        )
+    notice = None
+    if action == "request_fix_round" and needs_push_notice(local_ahead, last_reason):
+        notice = push_notice_message(repo, number, local_ahead, bool(local_dirty))
+    if notice is not None:
+        # The free push notice: the round is not counted, so the
+        # reset base (no increment) rides the uncounted resume, and
+        # the limit reads off that base. Refusals keep today's shape.
+        base = 0 if observed_head != stored_head else stored_rounds
+        try:
+            resume_fn(repo, number, notice)
+        except launch.HeldError as err:
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=new_stage,
+                action=action,
+                head=observed_head,
+                rounds=new_rounds,
+                limit_fired=limit_fired,
+                outcome="refused",
+                stamps=tuple(stamps or ()),
+                message=notice,
+                reason=_refusal_reason(err),
+            )
+        except launch.CapFull as err:
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=new_stage,
+                action=action,
+                head=observed_head,
+                rounds=new_rounds,
+                limit_fired=limit_fired,
+                outcome="refused",
+                stamps=tuple(stamps or ()),
+                message=notice,
+                reason=_refusal_reason(err),
+            )
+        except launch.LaunchError:
+            pass
+        except Exception as err:
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=new_stage,
+                action=action,
+                head=observed_head,
+                rounds=new_rounds,
+                limit_fired=limit_fired,
+                outcome="refused",
+                stamps=tuple(stamps or ()),
+                message=notice,
+                reason=_refusal_reason(err),
+            )
+        else:
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=new_stage,
+                action=action,
+                head=observed_head,
+                rounds=base,
+                limit_fired=base > max_fix_rounds,
+                outcome="resumed",
+                stamps=tuple(stamps or ()),
+                message=notice,
+                reason="",
+                notice=True,
+            )
+        if not restart_allowed(list(stamps or ()), now=now):
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=new_stage,
+                action=action,
+                head=observed_head,
+                rounds=new_rounds,
+                limit_fired=limit_fired,
+                outcome="refused",
+                stamps=tuple(stamps or ()),
+                message=notice,
+                reason=f"restart budget spent ({RESTART_BUDGET} in 24h)",
+            )
+        try:
+            launch_fn(repo, number, notice)
+        except Exception as err:
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=new_stage,
+                action=action,
+                head=observed_head,
+                rounds=new_rounds,
+                limit_fired=limit_fired,
+                outcome="refused",
+                stamps=tuple(stamps or ()),
+                message=notice,
+                reason=_refusal_reason(err),
+            )
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=base,
+            limit_fired=base > max_fix_rounds,
+            outcome="launched",
+            stamps=tuple(record_restart(list(stamps or ()), now=now)),
+            message=notice,
+            reason="",
+            notice=True,
         )
     facts = record if isinstance(record, dict) else {}
     try:
@@ -6534,6 +6661,37 @@ def prune_worker_resumes(saved, finished):
     return kept
 
 
+def record_push_notice(saved, repo, number, *, now, ahead):
+    """The notice map after a resume that observed ahead commits. Pure.
+
+    The marker is ticket-scoped, never holder-scoped: a fix round that
+    relaunches under a fresh id still had its notice, so the next
+    resume with the same state counts instead of notifying forever.
+    The observed count rides along for the Doing line; the notice
+    itself fires only when no marker is recorded.
+    """
+    kept = dict(saved or {})
+    kept[(repo, number)] = {"at": float(now), "ahead": ahead}
+    return kept
+
+
+def drop_push_notice(saved, repo, number):
+    """The notice map after a resume proved the tree clean. Pure."""
+    kept = dict(saved or {})
+    kept.pop((repo, number), None)
+    return kept
+
+
+def prune_push_notices(saved, live_keys):
+    """The notice map keeping only tickets in `live_keys`. Pure.
+
+    A released claim ends the episode: the next round on that ticket
+    notifies anew instead of reading a stale marker.
+    """
+    live = set(live_keys or ())
+    return {key: entry for key, entry in (saved or {}).items() if key in live}
+
+
 def failed_worker_outcome(holder, repo, number, finished) -> str | None:
     """The failure outcome when `holder` is a failed finished worker, else None. Pure.
 
@@ -6638,6 +6796,72 @@ def worktree_status_counts(workdir, *, run=None) -> tuple:
         except ValueError:
             continue
     return (files, lines)
+
+
+#: The last-resume reason marking a resume that carried the push
+#: notice instead of findings: the next resume with the same worktree
+#: state counts normally.
+UNPUSHED_NOTICE = "unpushed-notice"
+
+
+def needs_push_notice(ahead, last_reason) -> bool:
+    """Whether this resume is the free push notice. Pure.
+
+    Fires when the worktree holds local commits ahead of the remote
+    branch (`ahead` a positive integer) and the last resume was not
+    already the notice (`last_reason != UNPUSHED_NOTICE`). Anything
+    unreadable or unusable reads as no notice, so the resume behaves
+    as today instead of stalling on a tree the loop cannot see.
+    """
+    if isinstance(ahead, bool) or not isinstance(ahead, int) or ahead < 1:
+        return False
+    return last_reason != UNPUSHED_NOTICE
+
+
+def push_notice_message(repo, number, ahead, dirty) -> str:
+    """The resume message when local commits sit unpushed. Pure.
+
+    Names the count plainly and tells the worker to push, then wait
+    for CI in the foreground; a dirty tree is reported on its own
+    line, so uncommitted work is never silently folded into the push.
+    """
+    if ahead == 1:
+        first = (
+            f"{repo}#{number}: 1 local commit is not pushed: "
+            "push it, wait for CI in the foreground."
+        )
+    else:
+        first = (
+            f"{repo}#{number}: {ahead} local commits are not pushed: "
+            "push them, wait for CI in the foreground."
+        )
+    lines = [first]
+    if dirty:
+        lines.append("The worktree is dirty: commit the uncommitted changes, then push.")
+    return "\n".join(lines)
+
+
+def unpushed_ahead(workdir, *, run=None):
+    """Local commits ahead of the remote branch, None when unreadable.
+
+    Counts `HEAD` commits no remote ref reaches, so a branch the
+    worker never pushed and a pushed branch with new local commits
+    both read honestly with one command and no branch knowledge. An
+    unreadable tree reads None: a tree the loop cannot see never
+    blocks the resume. `run` is the injected git runner (None reads
+    the host default).
+    """
+    runner = run if run is not None else push.default_run
+    try:
+        proc = runner(["git", "-C", workdir, "rev-list", "--count", "HEAD", "--not", "--remotes"])
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return int((proc.stdout or "").strip())
+    except ValueError:
+        return None
 
 
 def classify_stuck(*, known, age, unit_live, stale_s, gone_s):
@@ -7957,6 +8181,8 @@ def _claim_and_launch(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    push_notices=None,
+    push_notice_state_path=None,
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
@@ -8113,6 +8339,20 @@ def _claim_and_launch(
         resumes = prune_worker_resumes(load_worker_resumes(worker_resume_state_path), finished)
     else:
         resumes = dict(worker_resumes or {})
+    if push_notice_state_path is not None:
+        notices = drivestate.load_push_notices(push_notice_state_path)
+    else:
+        notices = dict(push_notices or {})
+    if notices:
+        # A released claim ends the episode: prune markers no claim
+        # holds, so the next round on that ticket notifies anew. An
+        # unreadable store keeps every marker, so a read failure never
+        # spends a notice the worker already had.
+        try:
+            live = [key for key in notices if store.claim_of(*key) is not None]
+        except (board.ExternalItem, board.StoreError, sqlite3.Error):
+            live = list(notices)
+        notices = prune_push_notices(notices, live)
     stream = out if out is not None else io.StringIO()
     trouble = err if err is not None else io.StringIO()
     for gated in gated_rows:
@@ -8440,6 +8680,8 @@ def _claim_and_launch(
             stamps = budgets.get(key, [])
             unrecord = None
             pending_resume = None
+            notice_message = None
+            notice_ahead = None
             if mode == "resume":
                 try:
                     store.refresh_claim(gated.repo, gated.number, holder, claim.epoch, now=now)
@@ -8475,35 +8717,51 @@ def _claim_and_launch(
                     current = None
                 title = current.title if current is not None and current.title else ref
                 agent = holder
+                workdir = None
+                if resume_worktree_of is not None:
+                    try:
+                        workdir = resume_worktree_of(gated.repo, gated.number, title)
+                    except Exception:
+                        workdir = None
+                files, lines = (None, None)
+                if workdir is not None:
+                    files, lines = worktree_status_counts(workdir, run=resume_git_run)
+                if workdir is not None:
+                    last = UNPUSHED_NOTICE if (gated.repo, gated.number) in notices else ""
+                    ahead = unpushed_ahead(workdir, run=resume_git_run)
+                    notice_ahead = ahead
+                    if needs_push_notice(ahead, last):
+                        notice_message = push_notice_message(
+                            gated.repo, gated.number, ahead, bool(files or 0)
+                        )
+                if notice_message is not None:
+                    message = notice_message
                 if failure is not None:
-                    workdir = None
-                    if resume_worktree_of is not None:
-                        try:
-                            workdir = resume_worktree_of(gated.repo, gated.number, title)
-                        except Exception:
-                            workdir = None
-                    files, lines = (None, None)
-                    if workdir is not None:
-                        files, lines = worktree_status_counts(workdir, run=resume_git_run)
                     # Stashed, never persisted here: the record and the
                     # journal event land only after `_start_unit`
                     # returns a unit below, so a refused launch (quota,
                     # a race, a launch error) spends no retry and
                     # journals no phantom resume.
-                    pending_resume = {
-                        "recorded": record_worker_resume(
-                            resumes, gated.repo, gated.number, holder, now=now
-                        ),
-                        "event": {
-                            "event": "worker-resume",
-                            "at": now,
-                            "ticket": ref,
-                            "agent": holder,
-                            "outcome": failure,
-                            "files": files,
-                            "lines": lines,
-                        },
-                    }
+                    if notice_message is not None:
+                        # The free push notice spends no retry: the
+                        # marker lands only after `_start_unit`
+                        # returns a unit below.
+                        pending_resume = None
+                    else:
+                        pending_resume = {
+                            "recorded": record_worker_resume(
+                                resumes, gated.repo, gated.number, holder, now=now
+                            ),
+                            "event": {
+                                "event": "worker-resume",
+                                "at": now,
+                                "ticket": ref,
+                                "agent": holder,
+                                "outcome": failure,
+                                "files": files,
+                                "lines": lines,
+                            },
+                        }
             else:
                 if not restart_allowed(stamps, now=now):
                     tracker = None
@@ -8572,49 +8830,72 @@ def _claim_and_launch(
                 if skipped is not None:
                     rows.append(skipped)
                     continue
-                had = key in budgets
-                stamped = record_restart(stamps, now=now)
-                budgets[key] = stamped
-                if restarts_path is not None:
+                if resume_worktree_of is not None:
                     try:
-                        save_restarts(restarts_path, budgets)
-                    except OSError as problem:
+                        fix_workdir = resume_worktree_of(gated.repo, gated.number, title)
+                    except Exception:
+                        fix_workdir = None
+                    if fix_workdir is not None:
+                        last = UNPUSHED_NOTICE if (gated.repo, gated.number) in notices else ""
+                        ahead = unpushed_ahead(fix_workdir, run=resume_git_run)
+                        notice_ahead = ahead
+                        if needs_push_notice(ahead, last):
+                            fix_files, _ = worktree_status_counts(fix_workdir, run=resume_git_run)
+                            notice_message = push_notice_message(
+                                gated.repo, gated.number, ahead, bool(fix_files or 0)
+                            )
+                if notice_message is not None:
+                    message = notice_message
+                if notice_message is not None:
+                    # The free push notice spends no budget: skip the
+                    # stamp and its save, so `unrecord` below restores
+                    # nothing.
+                    def unrecord():
+                        return
+                else:
+                    had = key in budgets
+                    stamped = record_restart(stamps, now=now)
+                    budgets[key] = stamped
+                    if restarts_path is not None:
+                        try:
+                            save_restarts(restarts_path, budgets)
+                        except OSError as problem:
+                            if had:
+                                budgets[key] = stamps
+                            else:
+                                budgets.pop(key, None)
+                            print(
+                                f"korapy drive: cannot save the restart budget: {problem}",
+                                file=trouble,
+                            )
+                            rows.append(
+                                Gated(
+                                    project=gated.project,
+                                    repo=gated.repo,
+                                    number=gated.number,
+                                    kind=effective,
+                                    verdict="skip",
+                                    reason=f"{ref}: restart budget save failed ({problem}), claim kept",
+                                    code="claim",
+                                )
+                            )
+                            continue
+
+                    def unrecord():
                         if had:
                             budgets[key] = stamps
                         else:
                             budgets.pop(key, None)
-                        print(
-                            f"korapy drive: cannot save the restart budget: {problem}",
-                            file=trouble,
-                        )
-                        rows.append(
-                            Gated(
-                                project=gated.project,
-                                repo=gated.repo,
-                                number=gated.number,
-                                kind=effective,
-                                verdict="skip",
-                                reason=f"{ref}: restart budget save failed ({problem}), claim kept",
-                                code="claim",
+                        if restarts_path is None:
+                            return
+                        try:
+                            save_restarts(restarts_path, budgets)
+                        except OSError as problem:
+                            print(
+                                f"korapy drive: cannot save the restart budget: {problem}",
+                                file=trouble,
                             )
-                        )
-                        continue
-
-                def unrecord():
-                    if had:
-                        budgets[key] = stamps
-                    else:
-                        budgets.pop(key, None)
-                    if restarts_path is None:
-                        return
-                    try:
-                        save_restarts(restarts_path, budgets)
-                    except OSError as problem:
-                        print(
-                            f"korapy drive: cannot save the restart budget: {problem}",
-                            file=trouble,
-                        )
-                        budgets[key] = stamped
+                            budgets[key] = stamped
 
                 try:
                     store.release(gated.repo, gated.number, holder, claim.epoch, now=now)
@@ -8719,6 +9000,35 @@ def _claim_and_launch(
                 resumes = recorded
                 if events is not None:
                     events.append(pending_resume["event"])
+            updated = notices
+            if notice_message is not None:
+                # The worker had its free notice: record the marker so
+                # the next resume with the same state counts.
+                updated = record_push_notice(
+                    notices, gated.repo, gated.number, now=now, ahead=notice_ahead
+                )
+            elif isinstance(notice_ahead, int) and not isinstance(notice_ahead, bool):
+                if notice_ahead > 0:
+                    # A counted resume that still sees ahead work
+                    # refreshes the marker instead of spending it, so
+                    # later resumes keep counting until the tree is clean.
+                    updated = record_push_notice(
+                        notices, gated.repo, gated.number, now=now, ahead=notice_ahead
+                    )
+                else:
+                    # A clean tree clears the marker, so a later
+                    # unpushed episode notifies anew.
+                    updated = drop_push_notice(notices, gated.repo, gated.number)
+            if updated != notices:
+                notices = updated
+                if push_notice_state_path is not None:
+                    try:
+                        drivestate.save_push_notices(push_notice_state_path, notices)
+                    except OSError as problem:
+                        print(
+                            f"korapy drive: cannot save the push notices: {problem}",
+                            file=trouble,
+                        )
             launched.add((gated.project, gated.repo, gated.number))
             rows.append(
                 Gated(
@@ -11354,6 +11664,8 @@ def _launching_pass(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    push_notices=None,
+    push_notice_state_path=None,
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
@@ -11472,6 +11784,8 @@ def _launching_pass(
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
             worker_resume_state_path=worker_resume_state_path,
+            push_notices=push_notices,
+            push_notice_state_path=push_notice_state_path,
             resume_worktree_of=resume_worktree_of,
             resume_git_run=resume_git_run,
             review_tip_of=review_tip_of,
@@ -11595,6 +11909,8 @@ def _launching_pass_body(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    push_notices=None,
+    push_notice_state_path=None,
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
@@ -12407,6 +12723,8 @@ def _launching_pass_body(
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
             worker_resume_state_path=worker_resume_state_path,
+            push_notices=push_notices,
+            push_notice_state_path=push_notice_state_path,
             resume_worktree_of=resume_worktree_of,
             resume_git_run=resume_git_run,
             review_tip_of=review_tip_of,
@@ -12777,6 +13095,8 @@ def run_pass(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     worker_resume_state_path=None,
+    push_notices=None,
+    push_notice_state_path=None,
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
@@ -12828,7 +13148,12 @@ def run_pass(
     failed-worker resumes the gate diverts from the reviewer
     takeover; `worker_resume_max` and `worker_resume_backoff_s`
     (None reads the host settings) bound the attempts and the wait
-    between them. A failed-worker resume journals the ticket
+    between them. `push_notices` (the `load_push_notices` map, or the
+    `push_notice_state_path` file when no map is threaded) remembers
+    which tickets already had their free push-notice resume: a
+    resume with local commits ahead of the remote branch carries the
+    push notice and spends no round the first time, then counts
+    normally. A failed-worker resume journals the ticket
     worktree's uncommitted state through `resume_worktree_of`
     ((repo, number, title) to the workdir, None skipping the journal
     detail) and `resume_git_run` (the git runner, None reading the
@@ -13172,6 +13497,8 @@ def run_pass(
                 worker_resume_max=worker_resume_max,
                 worker_resume_backoff_s=worker_resume_backoff_s,
                 worker_resume_state_path=worker_resume_state_path,
+                push_notices=push_notices,
+                push_notice_state_path=push_notice_state_path,
                 resume_worktree_of=resume_worktree_of,
                 resume_git_run=resume_git_run,
                 review_tip_of=review_tip_of,

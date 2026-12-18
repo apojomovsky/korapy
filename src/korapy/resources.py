@@ -155,6 +155,21 @@ class Request:
 
 
 @dataclass(frozen=True)
+class Holder:
+    """One live occupant of a project share: its ticket and role.
+
+    ``repo`` and ``number`` name the ticket; both empty reads as an
+    unticketed unit (a live unit with no registry entry still holds
+    its owner's share). Only ticket and role travel here: unit names
+    carry host identity and never reach a verdict reason.
+    """
+
+    repo: str = ""
+    number: int = 0
+    role: str = ""
+
+
+@dataclass(frozen=True)
 class PressureCaps:
     """The saturation line: refuse new launches past it, even with shares free.
 
@@ -363,6 +378,63 @@ def _request(value):
             raise LimitsError(f"request must name a project and a role, not {value!r}")
         return Request(project=project, role=role)
     raise LimitsError(f"request must name a project and a role, not {value!r}")
+
+
+def _holder(value, what):
+    """A Holder from a Holder, a triple, or a plain mapping."""
+    if isinstance(value, Holder):
+        repo, number, role = value.repo, value.number, value.role
+    elif isinstance(value, Mapping):
+        for key in value:
+            if key not in ("repo", "number", "role"):
+                raise LimitsError(f"{what} has no key {key!r}")
+        repo = value.get("repo", "")
+        number = value.get("number", 0)
+        role = value.get("role", "")
+    elif isinstance(value, (tuple, list)) and len(value) == 3:
+        repo, number, role = value
+    else:
+        raise LimitsError(f"{what} must be a (repo, number, role) holder, not {value!r}")
+    if not isinstance(repo, str):
+        raise LimitsError(f"{what} repo must be a string, not {repo!r}")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 0:
+        raise LimitsError(f"{what} number must be a whole number of zero or more, not {number!r}")
+    if not isinstance(role, str) or not role:
+        raise LimitsError(f"{what} role must be a non-empty string, not {role!r}")
+    if bool(repo) != bool(number):
+        raise LimitsError(
+            f"{what} needs both a repo and a number, or neither, not {(repo, number)!r}"
+        )
+    return Holder(repo=repo, number=number, role=role)
+
+
+def _holders(value):
+    """The holder map: project names to holder sequences, else LimitsError."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise LimitsError(f"holders must map project names to holders, not {value!r}")
+    holders = {}
+    for name, entries in value.items():
+        if not isinstance(name, str):
+            raise LimitsError(f"holders must map project names to holders, not {value!r}")
+        if isinstance(entries, (str, bytes)) or not isinstance(entries, (list, tuple)):
+            raise LimitsError(f"holders for {name!r} must be a list of holders, not {entries!r}")
+        holders[name] = tuple(_holder(entry, f"holder {entry!r}") for entry in entries)
+    return holders
+
+
+def _holders_note(entries) -> str:
+    """The verdict tail naming the share's holders, sorted and ticket-first."""
+    if not entries:
+        return ""
+    parts = []
+    for holder in sorted(entries, key=lambda item: (item.repo, item.number, item.role)):
+        if holder.repo:
+            parts.append(f"{holder.repo}#{holder.number} ({holder.role})")
+        else:
+            parts.append(f"no ticket ({holder.role})")
+    return "; holders: " + ", ".join(parts)
 
 
 def _threshold(value, what, *, low, high=None, above_zero=False):
@@ -717,7 +789,18 @@ def _borrow_note(borrowed, lenders):
     return f"; borrowed {lent} from idle {', '.join(lenders)}"
 
 
-def admit(request, charged, limits, now, pressure=None, *, idle=None, reserve=0, fresh=False):
+def admit(
+    request,
+    charged,
+    limits,
+    now,
+    pressure=None,
+    *,
+    idle=None,
+    reserve=0,
+    fresh=False,
+    holders=None,
+):
     """Whether ``request`` may start now against ``charged`` under ``limits``.
 
     Pure: the caller passes the charged usage, the clock reading and the
@@ -729,16 +812,30 @@ def admit(request, charged, limits, now, pressure=None, *, idle=None, reserve=0,
     roles, so the count and every resource dimension): a fresh request
     is refused while the pool cannot still fit its cost plus the
     holdback, even for a project below its floor, while a resume at the
-    same point is still admitted. Zero reads as no holdback, and a
-    non-fresh request never holds anything back. A missing host
+    same point is still admitted. The same slice holds inside the
+    requester's own share: a fresh request is refused while its occupied
+    share cannot still fit its cost plus the holdback, while a resume,
+    fix or review may use the reserved slice, up to the reserve past
+    the share cap. An empty share always admits a fitting fresh start,
+    so the default stays usable on a small host: the holdback keeps
+    room for finishing work, and with nothing running there is nothing
+    to finish. A cross-process race cannot be ordered purely (drive and
+    the coordinator launches race for a freed slot), so the share
+    itself keeps the room instead. Zero reads as no holdback, and a
+    non-fresh request never holds anything back. ``holders`` maps
+    project names to the live ``(repo, number, role)`` occupants of
+    their share; the share refusal names them so the operator sees what
+    filled the share without reading state files. A missing host
     budget passes everything. A saturated pressure reading refuses even
     when shares are free; an unknown reading (None, the default) never
-    blocks. Ceilings hold always; a project below its floor in every full
+    blocks. Ceilings hold always, even for a waiter past the share;
+    a project below its floor in every full
     dimension starts past a full pool; a charge bigger than the pool is a
     role-cost refusal even on an empty host. A role with no price runs
     at its built-in default, named in the reason.
     """
     request = _request(request)
+    occupants = _holders(holders).get(request.project, ())
     if not isinstance(charged, Charged):
         if isinstance(charged, Mapping):
             charged = Charged(
@@ -855,19 +952,35 @@ def admit(request, charged, limits, now, pressure=None, *, idle=None, reserve=0,
             used,
             cost,
         )
-    over_share = next((dim for dim in DIMS if _at(used, dim) + _at(cost, dim) > caps[dim]), None)
+    if fresh:
+        room = {
+            dim: caps[dim] - (reserve * _at(cost, dim) if _at(used, dim) > 0 else 0) for dim in DIMS
+        }
+    else:
+        room = {dim: caps[dim] + reserve * _at(cost, dim) for dim in DIMS}
+    over_share = next((dim for dim in DIMS if _at(used, dim) + _at(cost, dim) > room[dim]), None)
     if over_share is not None:
         lent = ""
         if lenders and borrowed[over_share] > 0:
             lent = (
                 f"; borrowed {_n(borrowed[over_share])} {over_share} from idle {', '.join(lenders)}"
             )
+        band = ""
+        if fresh and reserve and _at(used, over_share) + _at(cost, over_share) <= caps[over_share]:
+            band = (
+                f"; reserve {reserve} slot(s) of this share held "
+                "for resumes and reviews (admission.reserve_for_resumes)"
+            )
         return Verdict(
             False,
             PROJECT_SHARE,
             f"{described} refused: {request.project} over its {_n(caps[over_share])} "
             f"{over_share} share (floor {_n(_floor(share, over_share))}, "
-            f"weight {_n(share.weight)} of {_n(weights)})" + lent + extra,
+            f"weight {_n(share.weight)} of {_n(weights)})"
+            + band
+            + lent
+            + extra
+            + _holders_note(occupants),
             total,
             used,
             cost,
@@ -1474,6 +1587,38 @@ def live_units_by_owner(entries, key, own_prefix, list_fn):
     }
 
 
+def entry_role(entry):
+    """The role a registry entry reads as before pricing.
+
+    The one normalization the charged sum and the share holders both
+    read, so a hand-corrupted entry can never charge one role and
+    report another: a missing or falsy role reads as the default role,
+    anything else reads as-is (a non-string or unknown role then raises
+    in ``role_charge``, which the caller catches into a zero charge).
+    """
+
+    role = entry.get("role") if isinstance(entry, Mapping) else None
+    return role or prompts.DEFAULT_ROLE
+
+
+def holder_role(entry):
+    """The holder-safe role string for a registry entry.
+
+    ``entry_role`` read through a Holder-safe lens: strings read
+    as-is, so a priced role still names its cost and an unknown string
+    role still zero-charges; a truthy non-string role (a hand-corrupted
+    ``"role": 5``) reads as ``"unknown role 5"``, which no launchable
+    role names, so its implied charge stays zero like the charged sum.
+    Holder roles stay non-empty strings, so the verdict note sorts and
+    the holders map validates instead of turning the gate into exit 4.
+    """
+
+    raw = entry_role(entry)
+    if isinstance(raw, str) and raw:
+        return raw
+    return f"unknown role {raw!r}"
+
+
 def charge_live_units(view, live_by_owner, names, roles):
     """`(Charged, charge_by_unit)`: the charged usage of the live units.
 
@@ -1518,7 +1663,7 @@ def charge_live_units(view, live_by_owner, names, roles):
             )
         for unit in unit_names:
             entry = entries.get(unit) or {}
-            role = entry.get("role") or prompts.DEFAULT_ROLE
+            role = entry_role(entry)
             ticket = entry.get("ticket") or {}
             named = ticket.get("project") if isinstance(ticket, dict) else None
             charged_for = named if isinstance(named, str) and named in names else owner

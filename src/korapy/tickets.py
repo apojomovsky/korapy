@@ -23,6 +23,12 @@ from korapy import reviewrecord
 #: across projects.
 STAGES = ("queued", "blocked", "working", "in review", "fixing", "shipping", "merged")
 
+#: The terminal stages: rows there left the pipeline for the log and
+#: read as closed everywhere. The one owner of the closed set; the
+#: coordinator brief reads through it, so a new terminal stage never
+#: splits the board count from the dashboard.
+TERMINAL_STAGES = frozenset({"merged"})
+
 #: Seconds in stage before a ticket reads as stuck, per stage. The one
 #: owner of the stuck thresholds; the needs-you section reads through
 #: this, and the UI shows the threshold as "usual under ...". Merged
