@@ -637,6 +637,73 @@ class RunAnswerSettlementTest(unittest.TestCase):
         self.assertEqual(len(result["refused"]), 1)
         self.assertIn("left open", out.getvalue())
 
+    def test_unclaimed_close_answer_closes_without_a_holder(self):
+        closed = []
+
+        class FakeTracker:
+            def close(self, repo, number):
+                closed.append((repo, number))
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        result, _ = self.settle(
+            [self.board_item(agent="")],
+            {("app", 12): [body]},
+            tracker_factory=lambda repo: FakeTracker(),
+            launcher=no_launch,
+        )
+        self.assertEqual(result["closed"], [("app", 12)])
+        self.assertEqual(result["refused"], [])
+        self.assertEqual(closed, [("app", 12)])
+
+    def test_foreign_holder_close_answer_closes_without_resuming(self):
+        closed = []
+
+        class FakeTracker:
+            def close(self, repo, number):
+                closed.append((repo, number))
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume for a close answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(
+            marker=marker, chosen="close as already landed", option=1, total=2
+        )
+        result, _ = self.settle(
+            [self.board_item(agent="other-fleet-1")],
+            {("app", 12): [body]},
+            tracker_factory=lambda repo: FakeTracker(),
+            launcher=no_launch,
+        )
+        self.assertEqual(result["closed"], [("app", 12)])
+        self.assertEqual(closed, [("app", 12)])
+
+    def test_unclaimed_resume_answer_refuses_without_launching(self):
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume without a managed holder")
+
+        def no_tracker(repo):
+            raise AssertionError("no close for a resume answer")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        result, _ = self.settle(
+            [self.board_item(agent="")],
+            {("app", 12): [body]},
+            tracker_factory=no_tracker,
+            launcher=no_launch,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("unclaimed", result["refused"][0][2])
+
 
 class BoardCloseRefusalTest(unittest.TestCase):
     def test_board_tracker_close_always_refuses(self):

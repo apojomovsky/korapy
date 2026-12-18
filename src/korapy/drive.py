@@ -1221,15 +1221,17 @@ def _run_answer_settlement(
 ):
     """Settle maintainer answers within the pass: close or resume. Thin seam.
 
-    Only open tickets without `needs-decision` and with a managed
-    agent holder but no live unit are read: those are the answered
-    tickets no worker watches anymore. Their comments are read once
-    each through `comments_for` (unreadable ones settle nothing), the
-    due ones are detected through `answer_followups`, closes go
-    through their tracker, and resumes go through `launcher` as
-    `"resume"` rounds on the same holder, bounded by the worker
-    resume budget and backoff like the no-checks repair. Returns
-    `{"closed", "resumed", "refused", "worker_resumes"}`.
+    Only open tickets without `needs-decision` and with no live unit
+    are read: those are the answered tickets no worker watches
+    anymore. Their comments are read once each through `comments_for`
+    (unreadable ones settle nothing), the due ones are detected
+    through `answer_followups`, closes go through their tracker, and
+    resumes go through `launcher` as `"resume"` rounds on the same
+    holder, bounded by the worker resume budget and backoff like the
+    no-checks repair. A close needs no holder (the worker may already
+    be gone), while a resume still needs its managed holder, so an
+    unclaimed or foreign-held resume refuses instead of launching.
+    Returns `{"closed", "resumed", "refused", "worker_resumes"}`.
     """
     live = set(live_units or ())
     candidates = []
@@ -1238,9 +1240,6 @@ def _run_answer_settlement(
             continue
         labels = tuple(getattr(item, "labels", None) or ())
         if iface.NEEDS_DECISION in labels:
-            continue
-        holder = getattr(item, "agent", "") or ""
-        if not holder or not is_managed_agent(holder):
             continue
         if (item.repo, item.number) in live:
             continue
@@ -1304,7 +1303,7 @@ def _run_answer_settlement(
         if row is None:
             raise RuntimeError(f"{repo}#{number}: no pass row, resume refused")
         holder = getattr(row, "agent", "") or ""
-        if not holder:
+        if not holder or not is_managed_agent(holder):
             raise RuntimeError(f"{repo}#{number}: unclaimed, resume refused")
         step = worker_resume_plan(
             resumes,

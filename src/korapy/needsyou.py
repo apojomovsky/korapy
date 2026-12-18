@@ -804,10 +804,13 @@ def gather(
     it, so it is acted on and never a decision), and otherwise lists
     only once it aged past the window (a refused close or resume needs
     attention again); a fresh answered ticket the drive still owes a
-    close or resume to never lists, so the answered no-code ticket
-    stops reading as a decision the moment it is answered. With
-    `comments_for` None no answer is ever on file, and with neither
-    setting every decision lists as before.
+    close or resume to never lists, so once `comments_for` is wired
+    the answered no-code ticket stops reading as a decision the
+    moment it is answered. With `comments_for` None no answer is ever
+    on file: every decision lists as before, and no answered ticket
+    ages into attention on that path (the snapshot stays offline and
+    never reads comments). With neither setting every decision lists
+    as before.
     Raises the store, settings or record error for the caller to file
     as the section error.
     """
