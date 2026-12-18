@@ -328,6 +328,7 @@ def agent_state(
     reviewer_live=False,
     ci=None,
     note_fresh_s=NOTE_FRESH_S,
+    unpushed=None,
 ):
     """One agent's derived panel fact: `{derived, idle_s, doing, doing_source}` (pure).
 
@@ -350,8 +351,12 @@ def agent_state(
     command reads as running CI beside an open pull unless `ci` says
     otherwise. Only live rows read the ticket or the command; stale
     and finished rows keep the note or `"unknown"`, as before.
+    `unpushed` is the worktree's unpushed commit count: a live or
+    finished row with a positive count reads `N local commits
+    unpushed` instead of every tier above, so the count the loop
+    noticed stays visible on the Doing line.
     `doing_source` names the tier the `doing` line leads with
-    (`note`, `ticket`, `command`, `unknown`). `idle_s` is seconds
+    (`note`, `ticket`, `command`, `unpushed`, `unknown`). `idle_s` is seconds
     since `last_seen`, or `"unknown"` when unreadable.
     """
     note = entry.get("note") if isinstance(entry, dict) else None
@@ -387,7 +392,16 @@ def agent_state(
     first = text.strip().splitlines()[0].strip() if text.strip() else ""
     doing = "unknown"
     source = "unknown"
-    if state == "live":
+    ahead = (
+        unpushed
+        if isinstance(unpushed, int) and not isinstance(unpushed, bool) and unpushed > 0
+        else 0
+    )
+    if ahead and state in ("live", "finished"):
+        noun = "commit" if ahead == 1 else "commits"
+        doing = f"{ahead} local {noun} unpushed"
+        source = "unpushed"
+    elif state == "live":
         bound = note_fresh_s if _usable_number(note_fresh_s) and note_fresh_s > 0 else NOTE_FRESH_S
         if isinstance(command, dict):
             name = command.get("name")

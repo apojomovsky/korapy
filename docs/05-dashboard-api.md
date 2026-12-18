@@ -51,7 +51,7 @@ time and command), the starter `started_by` (`loop`, `coordinator` or
 `hand`, recorded at launch and absent when the entry predates it, so
 absent always means unknown), the panel facts `derived`,
 `idle_s`, `doing`, `doing_source` (the tier the `doing` line leads
-with: `note`, `ticket`, `command` or `unknown`) and the screen-safe
+with: `note`, `ticket`, `command`, `unpushed` or `unknown`) and the screen-safe
 phrase `activity`
 (`dashboard.activity` over `doing`: the tool or verb plus a basename,
 at most 40 characters, never an absolute path or a credential), the
@@ -66,7 +66,14 @@ busy means a child younger than the heartbeat, or tree CPU time
 advanced since a recent previous sample within `registry.stale_s`
 (lifetime CPU alone never counts, and neither does a sample older
 than the stale window);
-a live row reads its heartbeat note as `doing` while fresh (a
+a live or finished row whose worktree holds local commits ahead of
+the remote branch reads `N local commits unpushed` instead of every
+tier below (from the loop's push-notice file, with no per-snapshot
+git read, so the agent table shows the count the loop noticed: the
+last observed count, refreshed or cleared on the ticket's next
+resume, so a worker who pushes between passes keeps the line until
+then);
+otherwise a live row reads its heartbeat note as `doing` while fresh (a
 note within `dashboard.NOTE_FRESH_S`, 20 minutes), else the ticket
 sentence (`PR N open`, `CI red on PR N`, `CI running`, `reviewer
 running`, `waiting for a free slot`, each with round and with stage
@@ -75,7 +82,8 @@ the snapshot's own ticket rows), else the humanized busy command
 (`container build or test`, `waiting for CI checks`, `running make
 <target>`, `running a command`, each with the command's age, never
 raw argv), else `unknown`; a stale note reads with its age beside
-the sentence or command, never silently dropped. A silent, idle row
+the sentence or command, never silently dropped. Stale rows never
+show the count. A silent, idle row
 past `registry.stale_s` reads `stalled`, so a long suite's standing
 shows, never a stall word. `doing` stays in the
 row payload (raw, for API consumers) but no shipped dashboard renders
