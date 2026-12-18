@@ -1315,8 +1315,11 @@ def _run_answer_settlement(
     unclaimed or foreign-held resume refuses instead of launching. A
     refused close older than `answered_max_age_s` (None settles without
     ever relabeling) gets `needs-decision` back, so the next pass lists
-    it as a decision again; resume refusals keep retrying. Board repos
-    read comments and restore the label through `labels_tracker_factory`
+    it as a decision again, as does a stale resume refusal that can never
+    converge by retrying (an unclaimed holder, an exhausted budget, or
+    no driving project); backoff waits and other launcher errors keep
+    retrying. Board repos read comments and restore the label through
+    `labels_tracker_factory`
     (None leaves board tickets unreadable, exactly as before), while
     the close itself still goes through their own tracker and keeps
     refusing.
@@ -1415,7 +1418,7 @@ def _run_answer_settlement(
         if step[0] == "exhausted":
             raise RuntimeError(f"resumes exhausted, held for the maintainer")
         project = owners.get(key)
-        if project is None:
+        if not project:
             raise RuntimeError(f"{repo}#{number}: no driving project, resume refused")
         title = getattr(row, "title", "") or f"{repo}#{number}"
         unit = launcher(
@@ -1447,7 +1450,7 @@ def _run_answer_settlement(
     resumed.extend(outcome["resumed"])
     refused.extend(outcome["refused"])
     if answered_max_age_s is not None:
-        _relabel_stale_close_refusals(
+        _relabel_stale_answer_refusals(
             due,
             refused,
             table,
@@ -1462,7 +1465,20 @@ def _run_answer_settlement(
     return {"closed": closed, "resumed": resumed, "refused": refused, "worker_resumes": resumes}
 
 
-def _relabel_stale_close_refusals(
+def _permanent_resume_refusal(reason) -> bool:
+    """Whether a refused resume can never converge by retrying. Pure.
+
+    An unclaimed holder, an exhausted resume budget, and a missing
+    driving project never resolve on a later pass, so a stale refusal
+    for one hands the ticket back like a refused close. Backoff waits
+    and other launcher errors may still converge, so they keep
+    retrying.
+    """
+    text = str(reason or "").lower()
+    return "unclaimed" in text or "resumes exhausted" in text or "no driving project" in text
+
+
+def _relabel_stale_answer_refusals(
     due,
     refused,
     table,
@@ -1475,23 +1491,33 @@ def _relabel_stale_close_refusals(
     out=None,
     events=None,
 ):
-    """Restore `needs-decision` on stale refused close answers. Thin seam.
+    """Restore `needs-decision` on stale refused answers. Thin seam.
 
     `due` and `refused` are the settlement's own lists, `table` maps keys
     to pass rows and `comments_by_key` the comments just read. A refused
-    `"close"` older than `max_age_s` can never converge by retrying, so
-    the loop hands the ticket back: the label goes on first, then the
-    journal entry, so the next pass lists it as a decision through the
-    offline label path. Resume refusals keep retrying instead (a holder
-    may reappear, and the resume budget escalates on its own path). A
-    ticket the tracker cannot label defers to a later pass. Returns the
-    relabeled keys in sorted order.
+    `"close"` older than `max_age_s` can never converge by retrying, and
+    neither can a refused `"resume"` whose reason is permanently
+    unresumable (an unclaimed holder, an exhausted budget, or no driving
+    project), so the loop hands those tickets back: the label goes on
+    first, then the journal entry, so the next pass lists them as
+    decisions through the offline label path. Backoff waits and other
+    launcher errors keep retrying instead (a holder may reappear, and
+    the resume budget escalates on its own path). A ticket the tracker
+    cannot label defers to a later pass. Returns the relabeled keys in
+    sorted order.
     """
     from korapy import answer as answer_mod
 
     refused_keys = {(repo, number) for repo, number, _ in refused or ()}
-    close_keys = {(repo, number) for repo, number, action in due or () if action == "close"}
-    targets = sorted(close_keys & refused_keys)
+    action_by_key = {(repo, number): action for repo, number, action in due or ()}
+    reason_by_key = {(repo, number): reason for repo, number, reason in refused or ()}
+    close_keys = {key for key, action in action_by_key.items() if action == "close"}
+    resume_keys = {
+        key
+        for key, action in action_by_key.items()
+        if action == "resume" and _permanent_resume_refusal(reason_by_key.get(key))
+    }
+    targets = sorted((close_keys | resume_keys) & refused_keys)
     rows = [table[key] for key in targets if key in (table or {})]
     stale = answer_mod.stale_answered(
         rows,
@@ -1502,6 +1528,7 @@ def _relabel_stale_close_refusals(
     relabeled = []
     for repo, number in stale:
         ref = f"{repo}#{number}"
+        action = action_by_key.get((repo, number), "close")
         tracker = None
         if tracker_factory is not None:
             try:
@@ -1510,7 +1537,7 @@ def _relabel_stale_close_refusals(
                 tracker = None
         if tracker is None:
             if out is not None:
-                print(f"{ref}: stale close refused, relabel deferred (no tracker)", file=out)
+                print(f"{ref}: stale {action} refused, relabel deferred (no tracker)", file=out)
             continue
         add_label = getattr(tracker, "add_label", None)
         if add_label is None and labels_tracker_factory is not None:
@@ -1521,7 +1548,7 @@ def _relabel_stale_close_refusals(
             add_label = getattr(labels_tracker, "add_label", None)
         if add_label is None:
             if out is not None:
-                print(f"{ref}: stale close refused, relabel deferred (no label seam)", file=out)
+                print(f"{ref}: stale {action} refused, relabel deferred (no label seam)", file=out)
             continue
         try:
             add_label(repo, number, iface.NEEDS_DECISION)
@@ -1529,12 +1556,13 @@ def _relabel_stale_close_refusals(
             raise
         except iface.TrackerError as problem:
             if out is not None:
-                print(f"{ref}: stale close refused, relabel deferred ({problem})", file=out)
+                print(f"{ref}: stale {action} refused, relabel deferred ({problem})", file=out)
             continue
         relabeled.append((repo, number))
         if out is not None:
             print(
-                f"{ref}: close keeps failing, needs-decision restored so it lists again", file=out
+                f"{ref}: {action} keeps failing, needs-decision restored so it lists again",
+                file=out,
             )
         if events is not None:
             try:
