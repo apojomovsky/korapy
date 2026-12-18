@@ -15,8 +15,10 @@ import io
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 
-from korapy import board, drivehub, pipeline
+from korapy import board, drive, drivehub, pipeline
+from korapy.eligibility import LinkedPull
 from tests.test_drive import stored
 
 REPO = "acme/app"
@@ -230,6 +232,252 @@ class StuckStepTest(unittest.TestCase):
         store.pipeline_set(REPO, NUMBER, "sent_back", now=110.0, fix_rounds=1)
         with self.assertRaises(ValueError):
             self.step(store)
+
+
+class StuckRowsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-rows-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def test_no_stuck_row_lists_empty(self):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        self.assertEqual(store.pipeline_stuck_rows(), [])
+
+    def test_stuck_rows_list_in_order(self):
+        store = stored(self.db, [(REPO, NUMBER, "open"), (REPO, NUMBER + 1, "open")])
+        self.addCleanup(store.close)
+        for number in (NUMBER + 1, NUMBER):
+            store.claim(REPO, number, "agent-1", "host-1", now=100.0)
+            store.pipeline_set(REPO, number, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        self.assertEqual(store.pipeline_stuck_rows(), [(REPO, NUMBER), (REPO, NUMBER + 1)])
+
+    def test_a_corrupt_stuck_head_raises(self):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        store._conn.execute(
+            "UPDATE pipeline SET stuck_head=x'05' WHERE repo=? AND number=?", (REPO, NUMBER)
+        )
+        with self.assertRaises(board.StoreError):
+            store.pipeline_stuck_rows()
+
+
+def _pulls(number=9, state="open"):
+    return (LinkedPull(number=number, state=state),)
+
+
+def _pr(head=NEW, state="passing"):
+    return SimpleNamespace(head_sha=head, checks_state=state)
+
+
+class SweepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-sweep-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def seed_stuck(self, head=OLD, rounds=4):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=rounds, stuck_head=head)
+        return store
+
+    def sweep(self, store, pulls, pr_for, max_calls=10):
+        out, err = io.StringIO(), io.StringIO()
+        events = []
+        outcome = drive.stuck_pipeline_sweep(
+            store,
+            pulls,
+            pr_for=pr_for,
+            max_calls=max_calls,
+            now=NOW,
+            out=out,
+            err=err,
+            events=events,
+        )
+        return outcome, out.getvalue(), err.getvalue(), events
+
+    def test_a_new_green_head_releases_through_the_sweep(self):
+        store = self.seed_stuck()
+        outcome, out, err, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr()
+        )
+        self.assertEqual(outcome["released"], [(REPO, NUMBER)])
+        self.assertEqual(outcome["calls"], 1)
+        self.assertFalse(outcome["limited"])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 0)
+        self.assertIsNone(row["stuck_head"])
+        releases = [event for event in events if event.get("event") == "unstick"]
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0].get("head"), NEW)
+        self.assertIn(NEW, out)
+        self.assertIn(NEW, err)
+
+    def test_a_second_sweep_releases_nothing(self):
+        store = self.seed_stuck()
+        first, _, _, _ = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr()
+        )
+        self.assertEqual(first["released"], [(REPO, NUMBER)])
+        second, _, _, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr()
+        )
+        self.assertEqual(second["released"], [])
+        self.assertEqual(second["calls"], 0)
+        self.assertEqual(events, [])
+
+    def test_a_new_red_head_stays_stuck(self):
+        store = self.seed_stuck()
+        outcome, _, _, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr(state="failing")
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 1)
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], OLD)
+        self.assertEqual(events, [])
+
+    def test_the_same_green_head_stays_stuck(self):
+        store = self.seed_stuck()
+        outcome, _, _, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr(head=OLD)
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(events, [])
+
+    def test_a_pending_read_stays_stuck(self):
+        store = self.seed_stuck()
+        outcome, _, _, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr(state="pending")
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(events, [])
+
+    def test_a_missing_pull_listing_stays_stuck_quietly(self):
+        store = self.seed_stuck()
+        outcome, _, err, _ = self.sweep(store, {}, lambda repo, pr_number: _pr())
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 0)
+        self.assertEqual(err, "")
+
+    def test_several_open_pulls_stay_stuck(self):
+        store = self.seed_stuck()
+        pulls = (LinkedPull(number=9, state="open"), LinkedPull(number=10, state="open"))
+
+        def fail(repo, pr_number):
+            raise AssertionError("no PR read past one open pull")
+
+        outcome, _, _, _ = self.sweep(store, {(REPO, NUMBER): pulls}, fail)
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 0)
+
+    def test_a_merged_pull_stays_stuck_for_its_owner(self):
+        store = self.seed_stuck()
+
+        def fail(repo, pr_number):
+            raise AssertionError("no PR read for a merged pull")
+
+        outcome, _, _, events = self.sweep(store, {(REPO, NUMBER): _pulls(state="merged")}, fail)
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(events, [])
+
+    def test_an_unreadable_pull_stays_stuck(self):
+        store = self.seed_stuck()
+
+        def boom(repo, pr_number):
+            raise RuntimeError("forge down")
+
+        outcome, _, err, _ = self.sweep(store, {(REPO, NUMBER): _pulls()}, boom)
+        self.assertEqual(outcome["released"], [])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertIn("pull read failed", err)
+
+    def test_an_unreadable_checks_state_stays_stuck(self):
+        store = self.seed_stuck()
+        outcome, _, err, _ = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr(state="unknown")
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 1)
+        self.assertIn("checks unreadable", err)
+
+    def test_a_spent_budget_limits_the_sweep(self):
+        store = self.seed_stuck()
+        outcome, _, err, _ = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr(), max_calls=0
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 0)
+        self.assertTrue(outcome["limited"])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+
+
+class ApplySendbackTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-apply-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def seed(self):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        return store
+
+    def outcome(self, stage="stuck", action="flag_stuck", head=NEW, rounds=5):
+        return drive.Sendback(
+            repo=REPO,
+            number=NUMBER,
+            stage=stage,
+            action=action,
+            head=head,
+            rounds=rounds,
+            limit_fired=True,
+            outcome="noop",
+            stamps=(),
+            message="",
+            reason="",
+        )
+
+    def test_the_limit_move_records_the_head(self):
+        store = self.seed()
+        stage = drive.apply_sendback(store, self.outcome(), now=NOW)
+        self.assertEqual(stage, "stuck")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["fix_rounds"], 5)
+        self.assertEqual(row["stuck_head"], NEW)
+
+    def test_leaving_stuck_clears_the_head(self):
+        store = self.seed()
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        stage = drive.apply_sendback(
+            store, self.outcome(stage="sent_back", action="none", head=NEW, rounds=0), now=NOW
+        )
+        self.assertEqual(stage, "sent_back")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertIsNone(row["stuck_head"])
+
+    def test_a_bad_stage_raises(self):
+        store = self.seed()
+        with self.assertRaises(board.StoreError):
+            drive.apply_sendback(store, self.outcome(stage="nope"), now=NOW)
 
 
 if __name__ == "__main__":

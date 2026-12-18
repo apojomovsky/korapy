@@ -101,7 +101,15 @@ carry no head, so the first green head releases them once. This
 one-time amnesty covers review-findings rows too: without a
 recorded head the pass cannot tell a findings stick from a checks
 stick, so the first green head releases either kind once, and the
-recorded-head rule applies after that. Derivation is scoped to the
+recorded-head rule applies after that. Each pass runs the stuck
+sweep after the no-checks repair: every stuck row with exactly one
+open linked pull reads that pull fresh (one single-PR read per row
+inside the pass's pulls budget, past which the sweep stops and
+reports the cap), and a new head with green checks releases
+through the one step with one `unstick` journal entry; anything
+else keeps `stuck`. A move to `stuck` on the fix-round limit
+records the head the limit fired at, so the release has something
+to compare against. Derivation is scoped to the
 row's stage: the pass only derives events with a non-dash cell in
 that row (plus `merged / closed` and the hold check, which apply
 everywhere), so an impossible event reaching `advance` means a

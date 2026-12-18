@@ -939,6 +939,116 @@ def sendback_fix_round(
     )
 
 
+def apply_sendback(store, result, *, now):
+    """Write a `sendback_fix_round` outcome to the pipeline row. Pure writer.
+
+    One upsert through `pipeline_set`: the stage and fix-round count
+    come from the outcome, and a move to `stuck` records the head the
+    limit fired at (`stuck_head`), so a later head change can release
+    it again; leaving `stuck` clears the recorded head by passing
+    nothing. One upsert either way: the outcome's ticket normally
+    already carries a row (claiming sets `working`), and a bad stage
+    or count raises `StoreError` from the one writer, like every
+    other stage move.
+    """
+    store.pipeline_set(
+        result.repo,
+        result.number,
+        result.stage,
+        now=now,
+        fix_rounds=result.rounds,
+        stuck_head=result.head if result.stage == "stuck" else None,
+    )
+    return result.stage
+
+
+def stuck_pipeline_sweep(
+    store,
+    pulls_by_key,
+    *,
+    pr_for,
+    max_calls,
+    now,
+    out=None,
+    err=None,
+    events=None,
+):
+    """Release stuck pipeline rows whose head changed and CI is green.
+
+    The pass's stuck half of the head-green rule, over reads the pass
+    already makes: `pulls_by_key` is the pass's linked-pull map (a key
+    missing there, or mapping to None, keeps the row stuck quietly:
+    the listing already reported that outage), and `pr_for(repo,
+    pr_number)` is the pass's single-PR read (the forge's, capped by
+    `max_calls`, like the no-checks repair). A row with exactly one
+    open linked pull reads that pull fresh: its head is the observed
+    head and its checks state the CI read, and the release itself
+    runs through the one step (a lazy import: the step lives with the
+    other pipeline steps, which import this module). Any other shape
+    keeps `stuck`: no pull, several open pulls, a merged or closed
+    pull (left for its merge owner), an unreadable pull or checks
+    state, or a red or pending read at any head. A `StoreError` on a
+    corrupt row is reported and skipped, so one bad row never aborts
+    the pass. Returns `{"released", "calls", "limited"}`: the
+    released ticket keys, the PR reads spent, and whether the cap cut
+    the sweep short.
+    """
+    from korapy import drivehub
+
+    released = []
+    calls = 0
+    limited = False
+    try:
+        stuck = store.pipeline_stuck_rows()
+    except board.StoreError as problem:
+        if err is not None:
+            print(f"korapy drive: stuck release skipped ({problem})", file=err)
+        return {"released": released, "calls": calls, "limited": limited}
+    for repo, number in stuck:
+        ref = f"{repo}#{number}"
+        pulls = (pulls_by_key or {}).get((repo, number))
+        if not pulls:
+            continue
+        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        if len(opened) != 1:
+            continue
+        if max_calls is not None and calls >= max_calls:
+            limited = True
+            break
+        try:
+            pr = pr_for(repo, getattr(opened[0], "number", 0))
+            calls += 1
+        except Exception as problem:
+            if err is not None:
+                print(f"korapy drive: stuck {ref}: pull read failed ({problem})", file=err)
+            continue
+        head = getattr(pr, "head_sha", None)
+        state = getattr(pr, "checks_state", None)
+        if state not in ("passing", "pending", "failing"):
+            if err is not None:
+                print(f"korapy drive: stuck {ref}: checks unreadable, stage kept", file=err)
+            continue
+        try:
+            stage = drivehub.pipeline_stuck_step(
+                store,
+                repo,
+                number,
+                now=now,
+                observed_head=head,
+                checks_state=state,
+                out=out,
+                err=err,
+                events=events,
+            )
+        except board.StoreError as problem:
+            if err is not None:
+                print(f"korapy drive: stuck {ref}: row unreadable ({problem})", file=err)
+            continue
+        if stage != "stuck":
+            released.append((repo, number))
+    return {"released": released, "calls": calls, "limited": limited}
+
+
 def run_no_checks_repair(
     *,
     rows_by_key,
@@ -12556,6 +12666,31 @@ def _launching_pass_body(
             print(
                 f"korapy drive: no-checks repair limited at "
                 f"{no_checks_budget} call(s), some tickets left unchecked",
+                file=err,
+            )
+    if forge is not None and pulls_by_key is not None:
+        # The stuck release shares the pass's pulls budget: what the
+        # listing and the repair already spent leaves this many
+        # single-PR reads, resolved through the `_pulls_budget`
+        # helper, so the sweep never spends outside the rendered
+        # pulls accounting.
+        stuck_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
+        stuck_outcome = stuck_pipeline_sweep(
+            store,
+            pulls_by_key,
+            pr_for=lambda repo, pr_number, _forge=forge: _forge.pull_request(repo, pr_number),
+            max_calls=stuck_budget,
+            now=now,
+            out=out,
+            err=err,
+            events=journal,
+        )
+        pulls_calls += stuck_outcome["calls"]
+        if stuck_outcome["limited"]:
+            pulls_limited = True
+            print(
+                f"korapy drive: stuck release limited at "
+                f"{stuck_budget} call(s), some tickets left unchecked",
                 file=err,
             )
     table = [

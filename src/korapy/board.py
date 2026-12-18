@@ -850,6 +850,27 @@ class Store:
             (repo, number, stage, moment, fix_rounds, stuck_head),
         )
 
+    def pipeline_stuck_rows(self):
+        """Every pipeline row in `stuck`, as [(repo, number)].
+
+        One statement for the whole table, ordered for deterministic
+        passes, so the stuck-release sweep never pays one query per
+        ticket. A corrupt `stuck_head` on a stuck row raises
+        `StoreError` naming the item, like `pipeline_get`, so a bad
+        head stays visible instead of releasing the wrong row.
+        """
+        found = []
+        for repo, number, stuck_head in self._conn.execute(
+            "SELECT repo, number, stuck_head FROM pipeline"
+            " WHERE stage='stuck' ORDER BY repo, number"
+        ).fetchall():
+            if stuck_head is not None and not isinstance(stuck_head, str):
+                raise StoreError(
+                    f"unusable pipeline stuck_head for {repo}#{number}: {stuck_head!r}"
+                )
+            found.append((repo, number))
+        return found
+
     def _pipeline_ensure_working(self, repo, number, *, now):
         """Carry the claim invariant: claiming sets `working`.
 
