@@ -150,6 +150,21 @@ class ManifestAgreementTest(unittest.TestCase):
             with self.subTest(verb=name):
                 self.assertIn(entry["access"], ("read", "write"), name)
 
+    def test_the_header_discloses_the_watermark_write_exception(self):
+        """`snapshot` and `coord brief` stamp watermarks while reading.
+
+        Both verbs stay labeled `read` while building the host
+        snapshot stamps the registry's tree-CPU watermarks, so the
+        header must name the exception: a generated adapter may
+        auto-run `read` verbs only.
+        """
+        header = verbs.__doc__ or ""
+        self.assertIn("watermark", header)
+        for name in ("snapshot", "coord brief"):
+            with self.subTest(verb=name):
+                self.assertEqual(self.manifest[name]["access"], "read", name)
+                self.assertIn(f"``{name}``", header)
+
 
 class ExitCodeAuditTest(unittest.TestCase):
     @classmethod
@@ -400,6 +415,10 @@ class JsonAuditTest(unittest.TestCase):
                     )
                 else:
                     self.assertIsNone(entry["json_schema"], name)
+
+    def test_coord_brief_prints_schema_two(self):
+        """`coord brief` prints schema 2: nullable fleet counts and human PRs."""
+        self.assertEqual(self.manifest["coord brief"]["json_schema"], 2)
 
     def test_the_coordinator_reads_all_support_json(self):
         for name in COORDINATOR_JSON:

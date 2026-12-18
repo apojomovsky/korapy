@@ -23,6 +23,13 @@ precedent where the plan-capable verb is still labeled by its
 writing invocation. A generated adapter may auto-run ``read``
 verbs only.
 
+Two ``read`` verbs carry one documented write exception:
+``snapshot`` and ``coord brief`` both build the host snapshot,
+which stamps the registry's lightweight tree-CPU watermarks (see
+`snapshot.build`): the next sample judges advancing CPU from the
+stamp. An adapter that must never write treats those two as
+``write``.
+
 ``json_schema`` is the version stamped in the document where the
 verb stamps one (snapshot 12, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
@@ -328,7 +335,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--entries", "--json", "--project"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 1,
+        "json_schema": 2,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 4],
