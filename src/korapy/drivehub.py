@@ -21,6 +21,7 @@ from korapy import forge as forgeiface
 from korapy import freeze, pause
 from korapy import hub as hubmod
 from korapy import merge
+from korapy import mergerefusals
 from korapy import paths, pipeline, projects, quota, settings, syncli, trackers
 from korapy import tracker as trackeriface
 from korapy.github import forge as ghforge
@@ -432,15 +433,50 @@ def hub_mode_for(resolved: settings.Resolved, *, token_path):
     return HubMode(client, str(resolved["hub.host_id"] or "").strip())
 
 
+def _forget_refusal(repo, pr, err=None) -> None:
+    """Forget one PR's refusal record; a broken record never fails the pass."""
+    try:
+        mergerefusals.clear(repo, pr)
+    except (OSError, ValueError) as problem:
+        if err is not None:
+            print(
+                f"korapy drive: cannot clear the merge refusal record: {problem}",
+                file=err,
+            )
+
+
+def _note_refusal(repo, pr, checks, now, err=None) -> None:
+    """Record one refused evaluation per PR and reason; never fails the pass.
+
+    A closed or merged PR clears the record instead of recording, and
+    a refusal with no failing row (a pure wait) records nothing. A
+    broken record warns on `err` where the caller has one, and is
+    silent otherwise: recording never changes the merge verdict.
+    """
+    if merge.closed_pr_state(checks) is not None:
+        _forget_refusal(repo, pr, err)
+        return
+    reason = mergerefusals.reason_from_checks(checks)
+    if not reason:
+        return
+    try:
+        mergerefusals.record(repo, pr, reason, now=now)
+    except (OSError, ValueError) as problem:
+        if err is not None:
+            print(f"korapy drive: cannot record the merge refusal: {problem}", file=err)
+
+
 def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     """One auto-merge attempt through the serialized merge path.
 
     The drive owns the candidate and the outcome; this adapter owns
     the merge verb and its errors, so the drive never imports the
-    forge. A landing becomes a merged outcome, a refused evaluation
-    becomes its blocking rows, and a refused or unreachable forge (or
-    a usage error) becomes the error: the pass logs each and never
-    fails on any of them.
+    forge. A landing becomes a merged outcome (clearing the PR's
+    refusal record), a refused evaluation becomes its blocking rows
+    (recording the refusal per PR and reason), and a refused or
+    unreachable forge (or a usage error) becomes the error: the pass
+    logs each and never fails on any of them. A forge timeout is
+    unreachable, never a refusal, so it records nothing.
     """
     try:
         result = merge.run_merge(
@@ -454,10 +490,12 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     except (merge.MergeError, forgeiface.ForgeError) as problem:
         return drive.MergeOutcome(merged=False, merge_sha=None, error=str(problem))
     if result.merged:
+        _forget_refusal(candidate.forge_repo, candidate.pr_number)
         return drive.MergeOutcome(merged=True, merge_sha=result.merge_sha)
     blocked = tuple(
         f"{check.name}: {check.detail}" for check in result.checks if check.status != "ok"
     )
+    _note_refusal(candidate.forge_repo, candidate.pr_number, result.checks, time.time())
     return drive.MergeOutcome(merged=False, merge_sha=None, blocked=blocked)
 
 
@@ -552,6 +590,7 @@ def pipeline_merge_step(
         next_stage, _ = pipeline.advance("merging", event)
         store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
         if event == "merged_closed":
+            _forget_refusal(forge_repo, pr_number, err)
             _release_merged(store, repo, number, claim, now=now, out=out)
             if err is not None:
                 print(f"korapy drive: {ref} already merged; released the claim", file=err)
@@ -587,6 +626,7 @@ def pipeline_merge_step(
     if result.merged:
         next_stage, _ = pipeline.advance("merging", "merged_closed")
         store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
+        _forget_refusal(forge_repo, pr_number, err)
         _release_merged(store, repo, number, claim, now=now, out=out)
         if err is not None:
             print(
@@ -615,6 +655,7 @@ def pipeline_merge_step(
             return "merging"
         back, _ = pipeline.advance("merging", "checks_red")
         store.pipeline_set(repo, number, back, now=now, fix_rounds=fix_rounds)
+        _note_refusal(forge_repo, pr_number, result.checks, now, err)
         if err is not None:
             print(
                 f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
@@ -625,6 +666,7 @@ def pipeline_merge_step(
     refused = pipeline.derive_event("merging", merge_refused=True)
     if refused is None:
         raise ValueError("merging must derive merge_refused")
+    _note_refusal(forge_repo, pr_number, result.checks, now, err)
     next_stage, _ = pipeline.advance("merging", refused)
     if tracker is None:
         if err is not None:

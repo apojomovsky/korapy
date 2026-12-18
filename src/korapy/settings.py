@@ -137,6 +137,7 @@ PROVIDERS = (
     "korapy.lane",
     "korapy.launch",
     "korapy.merge",
+    "korapy.mergerefusals",
     "korapy.pause",
     "korapy.prompts",
     "korapy.quota",

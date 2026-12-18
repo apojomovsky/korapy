@@ -123,7 +123,12 @@ recorded, so the poll never runs a check or a GitHub call, plus
 `high` or above (the board rank wins over the label when set) and per
 held ticket idle past `board.hold_max_age_s`, from the store's labels
 with no GitHub calls (`unknown` when the holds inputs
-have no reading, empty when nothing qualifies)) and `plan` (the next starts with their named
+have no reading, empty when nothing qualifies), plus
+`merge_refusals`: one row per PR refused longer than
+`merge.refusal_max_age_s` (default 3600 seconds), each naming its ref,
+the refusing row and its age, from the refusal record with no GitHub
+calls (`unknown` when the record has no reading, empty when nothing
+qualifies)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one

@@ -96,7 +96,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: then the humanized busy command (never raw argv), with
 #: `doing_source` naming the tier the line leads with (`note`,
 #: `ticket`, `command`, `unknown`).
-SCHEMA_VERSION = 15
+#: Version 16 adds the `merge_refusals` rows to `attention`: one row
+#: per PR refused longer than `merge.refusal_max_age_s` (default 3600
+#: seconds), each naming its ref, the refusing row and its age.
+SCHEMA_VERSION = 16
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -991,6 +994,8 @@ def build(
     unit_trees=None,
     ops_root=None,
     unit_tickets=None,
+    mergerefusals_view=None,
+    merge_refusal_max_age_s=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -1036,6 +1041,13 @@ def build(
     is the collected needs-you inputs (`needsyou.gather`), or the
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
+    `mergerefusals_view` is the recorded merge refusals
+    (`mergerefusals.load`), or the exception reading them raised;
+    None reads the refusal rows as `unknown`, never an error.
+    `merge_refusal_max_age_s` is the effective
+    `merge.refusal_max_age_s` setting the collector threads through;
+    None reads the registered default, so older callers keep their
+    shape.
     `stale_s` is the single quiet bound in seconds for both the agent
     `status` word and the row `command` fact, resolved once through
     `_quiet_after_s` (an unusable value reads the registry default,
@@ -1178,7 +1190,16 @@ def build(
     except Exception:  # noqa: BLE001 - the panel never breaks the document
         held = "unknown"
     try:
-        attention = dashboard.attention(events_view, doctor_view, held)
+        from korapy import mergerefusals
+
+        if mergerefusals_view is None or isinstance(mergerefusals_view, Exception):
+            refusals = "unknown"
+        else:
+            refusals = mergerefusals.stale(mergerefusals_view, now, merge_refusal_max_age_s)
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        refusals = "unknown"
+    try:
+        attention = dashboard.attention(events_view, doctor_view, held, refusals)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         attention = {"state": "error", "error": error_text(exc)}
     try:
@@ -1834,6 +1855,16 @@ def collect_kwargs() -> dict:
         needsyou_view = needsyou.gather()
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         needsyou_view = exc
+    try:
+        from korapy import mergerefusals
+
+        refusals_view = mergerefusals.load()
+    except Exception as exc:  # noqa: BLE001 - a broken record reads unknown, never fatal
+        refusals_view = exc
+    try:
+        refusal_max_age_s = resolved["merge.refusal_max_age_s"]
+    except Exception:  # noqa: BLE001 - an unregistered key reads the default window
+        refusal_max_age_s = None
     return {
         "now": now,
         "host": host,
@@ -1859,6 +1890,8 @@ def collect_kwargs() -> dict:
         "unit_trees": unit_trees,
         "ops_root": ops_root,
         "unit_tickets": unit_tickets,
+        "mergerefusals_view": refusals_view,
+        "merge_refusal_max_age_s": refusal_max_age_s,
     }
 
 
