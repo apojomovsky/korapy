@@ -76,7 +76,8 @@ then);
 otherwise a live row reads its heartbeat note as `doing` while fresh (a
 note within `dashboard.NOTE_FRESH_S`, 20 minutes), else the ticket
 sentence (`PR N open`, `CI red on PR N`, `CI running`, `reviewer
-running`, `waiting for a free slot`, each with round and with stage
+running`, `waiting for a free slot` (or `waiting for a slot (kind)`
+while a refused launch backs off), each with round and with stage
 except while CI runs, where the watch implies review, all from
 the snapshot's own ticket rows), else the humanized busy command
 (`container build or test`, `waiting for CI checks`, `running make

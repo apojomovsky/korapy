@@ -10,7 +10,7 @@ import math as _math
 import re as _re
 import time as _time
 
-from korapy import reviewrecord
+from korapy import reviewrecord, starve
 
 #: Derived agent states, most urgent first. The order is the panel's
 #: sort: blocked work beats questions, questions beat stalls, and
@@ -263,6 +263,29 @@ def _usable_round(value):
     return value
 
 
+#: Short waiting kinds the loop records in a ticket's wait reason:
+#: the refusal vocabulary from its single home (`starve`), read here
+#: so the agent table and the Doing line name the same kinds the loop
+#: records.
+_WAIT_KINDS = starve.REFUSED_KINDS
+
+
+def _waiting_sentence(wait) -> str:
+    """The waiting stage words for a queued ticket's wait reason. Pure.
+
+    A backoff wait already names its kind (`waiting for a slot
+    (share)`); it renders verbatim so the agent table and the Doing
+    line show why the ticket waits instead of a failure. Any other
+    wait reads `waiting for a free slot`, as before.
+    """
+    if isinstance(wait, str):
+        lowered = wait.lower()
+        for kind in _WAIT_KINDS:
+            if f"waiting for a slot ({kind})" in lowered:
+                return f"waiting for a slot ({kind})"
+    return "waiting for a free slot"
+
+
 def describe_ticket(ticket, *, reviewer_live=False, ci=None):
     """One sentence on where the ticket stands, or None (pure).
 
@@ -274,8 +297,9 @@ def describe_ticket(ticket, *, reviewer_live=False, ci=None):
     `PR N open` with its CI clause, its stage and its round (`CI red
     on PR N` leads when the checks failed). A watched ticket with no
     recorded pull reads its CI clause beside its stage. A queued
-    ticket the loop waits on reads `waiting for a free slot`; an in
-    review ticket with a live reviewer reads `reviewer running`
+    ticket the loop waits on reads `waiting for a free slot`, or
+    `waiting for a slot (kind)` when its wait names the refusal kind;
+    an in review ticket with a live reviewer reads `reviewer running`
     beside the pull, or `in review, reviewer running` with none.
     Every shape keeps the pull number early; the sentence reads at
     most 40 characters, dropping the stage word first when a long
@@ -304,7 +328,7 @@ def describe_ticket(ticket, *, reviewer_live=False, ci=None):
         stage_part = "reviewer running" if pull is not None else "in review, reviewer running"
     elif ci != "running" or pull is None:
         if stage == "queued" and ticket.get("wait"):
-            stage_part = "waiting for a free slot"
+            stage_part = _waiting_sentence(ticket.get("wait"))
         elif isinstance(stage, str) and stage:
             stage_part = stage
     if stage_part is not None:
