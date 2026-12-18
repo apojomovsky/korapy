@@ -308,6 +308,15 @@ class WaitingKindAgreementTest(unittest.TestCase):
         }
         self.assertEqual(dashboard.describe_ticket(ticket), "waiting for a free slot, round 0")
 
+    def test_two_kinds_read_the_first_known_kind_in_tuple_order(self):
+        ticket = {
+            "stage": "queued",
+            "round": 0,
+            "pull": None,
+            "wait": "app#7: waiting for a slot (pause) waiting for a slot (share)",
+        }
+        self.assertEqual(dashboard.describe_ticket(ticket), "waiting for a slot (share), round 0")
+
 
 class RepairBackoffQuietTest(unittest.TestCase):
     REPO = "acme/app"
