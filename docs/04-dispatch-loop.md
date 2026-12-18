@@ -541,18 +541,22 @@ action, never the pass verdict for a full fleet:
   operators, not for routine dispatch.
 
 A launch refused for a slot (exit 75 from the launch path) or a hold
-(exit 1) records the refusal reason (share, cap, load, pause) and the
-time per ticket and backs off: the next attempt waits longer after
-each refusal of the same kind (60 seconds, doubling) up to
+(exit 1) records the refusal reason (share, cap, load, pause, slot)
+and the time per ticket and backs off: the next attempt waits longer
+after each refusal of the same kind (60 seconds, doubling) up to
 `drive.refused_backoff_max_s` (default in [`configuration.md`](configuration.md)),
 and the wait resets when a slot frees (a finished ticket of the same
-project) or the kind changes. While waiting the row skips with code
-`waiting` (`waiting for a slot (kind)`), so the ticket reads as
-waiting for a slot instead of a failure; the agent table and the
-Doing line show the same sentence. The full reason logs once per
-streak, and again only when the kind changes. A launch that starts
-clears the streak, and a disabled bound (`0`) retries every pass.
-Exit codes do not change: a refused launch still exits 75.
+project) or the kind changes. `slot` is the fallback for an
+unrecognized refusal shape, so a new shape still backs off instead of
+retrying hot. While waiting the row skips with code `waiting`
+(`waiting for a slot (kind)`), so the ticket reads as waiting for a
+slot instead of a failure; the agent table and the Doing line show
+the same sentence for a known kind (share, cap, load, pause), and an
+unrecognized shape (`slot`) reads the generic `waiting for a free
+slot`. The full reason logs once per streak, and again only when the
+kind changes. A launch that starts clears the streak, and a disabled
+bound (`0`) retries every pass. Exit codes do not change: a refused
+launch still exits 75.
 
 ## 4. Claims, races, outages and orphans
 
