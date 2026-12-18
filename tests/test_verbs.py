@@ -401,6 +401,10 @@ class JsonAuditTest(unittest.TestCase):
                 else:
                     self.assertIsNone(entry["json_schema"], name)
 
+    def test_coord_brief_prints_schema_two(self):
+        """`coord brief` prints schema 2: nullable fleet counts and human PRs."""
+        self.assertEqual(self.manifest["coord brief"]["json_schema"], 2)
+
     def test_the_coordinator_reads_all_support_json(self):
         for name in COORDINATOR_JSON:
             with self.subTest(verb=name):
