@@ -14,6 +14,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -361,6 +362,19 @@ class DriveStepTest(unittest.TestCase):
         self.assertEqual(records[REF]["first_seen"], NOW)
         self.assertEqual(records[REF]["last_seen"], NOW + 70.0)
 
+    def test_configured_window_keeps_a_30_hour_old_refusal(self):
+        old = NOW - 30 * 3600.0
+        mergerefusals.record(REPO, PR, "tests", now=old, max_age_s=7200)
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        stage, _, _, _ = self.step(
+            store, claim, self.fake(files=()), FakeTracker(), now=NOW, max_age_s=7200
+        )
+        self.assertEqual(stage, "stuck")
+        records = mergerefusals.load()
+        self.assertEqual(records[REF]["count"], 2)
+        self.assertEqual(records[REF]["first_seen"], old)
+
     def test_changed_reason_replaces_the_record(self):
         store, claim = self.seed_merging()
         self.addCleanup(store.close)
@@ -486,6 +500,17 @@ class CandidateRunTest(unittest.TestCase):
         records = mergerefusals.load()
         self.assertEqual(records[REF]["reason"], "tests")
         self.assertEqual(records[REF]["count"], 1)
+
+    def test_candidate_run_passes_the_configured_window(self):
+        old = time.time() - 30 * 3600.0
+        mergerefusals.record(REPO, PR, "tests", now=old, max_age_s=7200)
+        fake = self.fake()
+        fake.files[(REPO, PR)] = ()
+        outcome = drivehub.merge_candidate_run(self.candidate(), fake, max_age_s=7200)
+        self.assertFalse(outcome.merged)
+        records = mergerefusals.load()
+        self.assertEqual(records[REF]["count"], 2)
+        self.assertEqual(records[REF]["first_seen"], old)
 
     def test_landed_candidate_clears(self):
         fake = self.fake()

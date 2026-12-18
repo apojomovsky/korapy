@@ -468,7 +468,7 @@ def _note_refusal(repo, pr, checks, now, err=None, max_age_s=None) -> None:
             print(f"korapy drive: cannot record the merge refusal: {problem}", file=err)
 
 
-def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
+def merge_candidate_run(candidate, forge, *, max_age_s=None) -> drive.MergeOutcome:
     """One auto-merge attempt through the serialized merge path.
 
     The drive owns the candidate and the outcome; this adapter owns
@@ -480,7 +480,9 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     the pass logs each and never fails on any of them. A forge timeout
     is unreachable, never a refusal, so it records nothing, and a lost
     race records nothing either (the contention belongs to the lock
-    holder, not the PR).
+    holder, not the PR). `max_age_s` is the pass's resolved
+    `merge.refusal_max_age_s` window, so pruning keeps what the
+    snapshot still pages; without it the record prunes at the default.
     """
     try:
         result = merge.run_merge(
@@ -505,7 +507,9 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     blocked = tuple(
         f"{check.name}: {check.detail}" for check in result.checks if check.status != "ok"
     )
-    _note_refusal(candidate.forge_repo, candidate.pr_number, result.checks, time.time())
+    _note_refusal(
+        candidate.forge_repo, candidate.pr_number, result.checks, time.time(), max_age_s=max_age_s
+    )
     return drive.MergeOutcome(merged=False, merge_sha=None, blocked=blocked)
 
 
@@ -528,6 +532,7 @@ def pipeline_merge_step(
     checks_state,
     merged_closed,
     cwd=None,
+    max_age_s=None,
 ) -> str:
     """One `merging` pipeline row's merge step; returns the resulting stage.
 
@@ -554,7 +559,10 @@ def pipeline_merge_step(
     omits them fails instead of merging on an assumed state:
     `checks_state` is one of `"passing"`, `"pending"` or `"failing"`
     (anything else raises `ValueError`), and `merged_closed` says
-    whether the ticket already merged by hand. With no tracker a refusal
+    whether the ticket already merged by hand. `max_age_s` is the
+    pass's resolved `merge.refusal_max_age_s` window, so pruning keeps
+    what the snapshot still pages; without it the record prunes at the
+    default. With no tracker a refusal
     keeps `merging` (the routing write is deferred, never dropped
     silently), as does an unreachable forge or a usage error, and a
     lost release race leaves the recorded `done` stage in place. A
@@ -665,7 +673,7 @@ def pipeline_merge_step(
             return "merging"
         back, _ = pipeline.advance("merging", "checks_red")
         store.pipeline_set(repo, number, back, now=now, fix_rounds=fix_rounds)
-        _note_refusal(forge_repo, pr_number, result.checks, now, err)
+        _note_refusal(forge_repo, pr_number, result.checks, now, err, max_age_s=max_age_s)
         if err is not None:
             print(
                 f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
@@ -676,7 +684,7 @@ def pipeline_merge_step(
     refused = pipeline.derive_event("merging", merge_refused=True)
     if refused is None:
         raise ValueError("merging must derive merge_refused")
-    _note_refusal(forge_repo, pr_number, result.checks, now, err)
+    _note_refusal(forge_repo, pr_number, result.checks, now, err, max_age_s=max_age_s)
     next_stage, _ = pipeline.advance("merging", refused)
     if tracker is None:
         if err is not None:
@@ -807,6 +815,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             max_starts = host_settings["drive.max_starts_per_day"]
             hold_label = host_settings["board.hold_label"]
             hub_url = host_settings["hub.url"]
+            refusal_max_age_s = host_settings["merge.refusal_max_age_s"]
             quota_refresh_override = quota.refresh_override(host_settings)
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
@@ -1072,7 +1081,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
             driven=driven,
             pool=quota_pool,
             quota_refresh_after_s=quota_refresh_after_s,
-            merge_run=lambda candidate: merge_candidate_run(candidate, forge),
+            merge_run=lambda candidate: merge_candidate_run(
+                candidate, forge, max_age_s=refusal_max_age_s
+            ),
             forge=forge,
             reprompt_resume=drive.production_reprompt_resume(
                 registered,
