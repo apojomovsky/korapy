@@ -682,9 +682,11 @@ def pipeline_stuck_step(
     (anything else is a caller bug and raises ValueError). A release
     moves through `pipeline.advance`, clears the recorded stuck head,
     logs once with the head, and appends one `unstick` journal entry:
-    the stage move itself makes the log fire-once per head. Any other
-    derived event (a hand merge, a clearing decision) is left for its
-    owner with the stage kept.
+    the stage move itself makes the log fire-once per head under the
+    single-pass assumption (two overlapping passes could both derive
+    the release before either moves the stage). Any other derived
+    event (a hand merge, a clearing decision) is left for its owner
+    with the stage kept.
     """
     if checks_state not in ("passing", "pending", "failing"):
         raise ValueError(f"pipeline_stuck_step needs a known checks_state, not {checks_state!r}")

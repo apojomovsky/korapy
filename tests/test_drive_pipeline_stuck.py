@@ -206,6 +206,23 @@ class StuckStepTest(unittest.TestCase):
         self.assertEqual(stage, "stuck")
         self.assertEqual(events, [])
 
+    def test_a_hand_merge_leaves_the_row_for_its_owner(self):
+        store = self.seed_stuck()
+        stage, out, err, events = self.step(store, merged_closed=True)
+        self.assertEqual(stage, "stuck")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], OLD)
+        self.assertEqual(events, [])
+        self.assertNotIn("unstuck", out)
+        self.assertNotIn("unstuck", err)
+
+    def test_an_unknown_checks_state_raises(self):
+        store = self.seed_stuck()
+        with self.assertRaises(ValueError):
+            self.step(store, checks_state="unknown")
+
     def test_a_non_stuck_row_is_a_caller_bug(self):
         store = stored(self.db, [(REPO, NUMBER, "open")])
         self.addCleanup(store.close)
