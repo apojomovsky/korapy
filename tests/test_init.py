@@ -308,8 +308,13 @@ TAIL = """# Defaults: uncomment to override.
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
 # [coord]
+# coord.agent_quiet_s = 1800  # seconds an agent may sit with no heartbeat before the wake fires
 # coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.decision_wait_s = 86400  # seconds a ticket may wait on the maintainer's decision before the wake fires
 # coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+# coord.event_ack_s = 86400  # seconds a handled event may sit unacknowledged before the wake fires
+# coord.pr_idle_s = 7200  # seconds an open pull request with no live agent may sit idle before the wake fires
+# coord.unstarted_s = 86400  # seconds a released ticket may sit with nothing started before the wake fires
 #
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
@@ -548,8 +553,13 @@ commits.conventional = false
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
 # [coord]
+# coord.agent_quiet_s = 1800  # seconds an agent may sit with no heartbeat before the wake fires
 # coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.decision_wait_s = 86400  # seconds a ticket may wait on the maintainer's decision before the wake fires
 # coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+# coord.event_ack_s = 86400  # seconds a handled event may sit unacknowledged before the wake fires
+# coord.pr_idle_s = 7200  # seconds an open pull request with no live agent may sit idle before the wake fires
+# coord.unstarted_s = 86400  # seconds a released ticket may sit with nothing started before the wake fires
 #
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low

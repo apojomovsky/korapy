@@ -399,9 +399,11 @@ seconds), `coord.pr_idle_after_s` (default 7200 seconds),
 `public-interface`). None of these is registered yet, so the generated
 table below carries none of them; the implementing tickets in doc 29
 section 10 register each key and this subsection goes away when they
-land. T1 already registered the wake's own check keys
-(`drive.stage_age_s`, `coord.block_age_s`, `coord.digest_every`),
-which the table below carries. The invariants reuse existing readings already in the table
+land. The wake's own check keys already registered
+(`drive.stage_age_s`, `coord.block_age_s`, `coord.digest_every`,
+`coord.agent_quiet_s`, `coord.pr_idle_s`, `coord.decision_wait_s`,
+`coord.unstarted_s`, `coord.event_ack_s`) ride in the table below.
+The invariants reuse existing readings already in the table
 (`disk.min_free_gb`, `disk.min_free_pct`,
 `drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
 which stay the single source for those facts.
@@ -438,8 +440,13 @@ what it means. Do not edit this table by hand.
 | `checks.timeout_s` | `1800` | seconds before a takeoff command is killed |
 | `clone.default_branch` | `'main'` | the default branch of the clone |
 | `clone.path` | `''` | the repository's main clone (relative to the ops root) |
+| `coord.agent_quiet_s` | `1800` | seconds an agent may sit with no heartbeat before the wake fires |
 | `coord.block_age_s` | `3600` | seconds a quota or budget block may refuse starts before the wake fires |
+| `coord.decision_wait_s` | `86400` | seconds a ticket may wait on the maintainer's decision before the wake fires |
 | `coord.digest_every` | `21600` | seconds between coordinator digests when quiet (a wake even with no triggers) |
+| `coord.event_ack_s` | `86400` | seconds a handled event may sit unacknowledged before the wake fires |
+| `coord.pr_idle_s` | `7200` | seconds an open pull request with no live agent may sit idle before the wake fires |
+| `coord.unstarted_s` | `86400` | seconds a released ticket may sit with nothing started before the wake fires |
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
