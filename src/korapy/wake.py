@@ -211,9 +211,10 @@ def _pr_cause(row, pr_idle_s):
     """Why one pull-request row needs attention, or None when it does not.
 
     A failing check or a merge conflict fires at once; an idle pull
-    request fires only past its limit and only with no live agent on
-    its ticket. Anything unreadable reads as no cause: the reader
-    reports what it could not read as `unreadable` instead.
+    request fires only past its limit and only with neither a live
+    agent nor a held board claim on its ticket. Anything unreadable
+    reads as no cause: the reader reports what it could not read as
+    `unreadable` instead.
     """
     if not isinstance(row, dict) or not row.get("ref"):
         return None
@@ -540,7 +541,7 @@ def _local_events(root):
     ]
 
 
-def _local_fleet(root, now=None):
+def _local_fleet(root, now=None, entries=None):
     """Live agents of this project, from the host registry (pure local read).
 
     Only entries whose ticket names this project count: an entry
@@ -551,12 +552,13 @@ def _local_fleet(root, now=None):
     basename: roots always come from `coord.project_root`
     (`<state>/projects/<name>`). Startable tickets have no local
     reader yet (the pipeline records land with a later ticket), so
-    they read 0 here and `decide` still sees the field.
+    they read 0 here and `decide` still sees the field. `entries`
+    reuses one already-loaded registry read; None loads it here.
     """
     from korapy import registry
 
     live = 0
-    for entry in _agent_entries(root):
+    for entry in entries if entries is not None else _agent_entries(root):
         if entry.get("ended_at") is not None:
             continue
         if registry.pid_alive(entry.get("pid")):
@@ -641,8 +643,10 @@ def _agent_entries(root):
     ]
 
 
-def _agent_rows_fn(root, now_epoch):
+def _agent_rows_fn(root, now_epoch, entries=None):
     """Live agents of this project with their quiet and run ages.
+
+    `entries` reuses one already-loaded registry read; None loads it here.
 
     One row per live entry: `ref` names the ticket (`repo#number`),
     or the agent id when a project-tagged entry carries no repo and
@@ -655,7 +659,7 @@ def _agent_rows_fn(root, now_epoch):
     from korapy import registry
 
     rows = []
-    for entry in _agent_entries(root):
+    for entry in entries if entries is not None else _agent_entries(root):
         if entry.get("ended_at") is not None:
             continue
         if not registry.pid_alive(entry.get("pid")):
@@ -677,12 +681,16 @@ def _agent_rows_fn(root, now_epoch):
     return rows
 
 
-def _live_ticket_keys(root):
-    """`{(repo, number)}` with a live agent on this project."""
+def _live_ticket_keys(root, entries=None):
+    """`{(repo, number)}` with a live agent on this project.
+
+    `entries` reuses one already-loaded registry read; None loads
+    it here.
+    """
     from korapy import registry
 
     keys = set()
-    for entry in _agent_entries(root):
+    for entry in entries if entries is not None else _agent_entries(root):
         if entry.get("ended_at") is not None:
             continue
         if not registry.pid_alive(entry.get("pid")):
@@ -691,6 +699,25 @@ def _live_ticket_keys(root):
         if key is not None:
             keys.add(key)
     return keys
+
+
+def _held_ticket_keys(items):
+    """`{(repo, number)}` the loop holds through a board claim (pure).
+
+    A claimed ticket reads as attended even with no registry row: a
+    worker unit can hold a ticket the registry never recorded, and
+    the loop releases a dead worker's claim on its next pass, so a
+    persisting claim reads as work in progress, never as
+    abandonment. The idle pull-request signal joins these keys with
+    the live-agent keys. An unreadable store leaves them empty, so
+    the check fires rather than trusts a claim it could not read.
+    """
+    held = set()
+    for item in items or ():
+        repo, number = _field(item, "repo"), _field(item, "number")
+        if repo and number and _field(item, "agent"):
+            held.add((repo, number))
+    return held
 
 
 def _default_store_items():
@@ -781,8 +808,10 @@ def _pr_rows_for_repo(repo, tracker, forge, live_keys, now_epoch, unreadable):
 
     Failing checks and merge conflicts are read off the forge's pull
     request; idleness off the tracker item's update stamp with the
-    live-agent set. Anything a seam cannot answer lands an
-    `unreadable` row instead of a guess, never a quiet row.
+    attended set (live agents joined with held board claims, so a
+    worker-held ticket never reads as abandoned). Anything a seam
+    cannot answer lands an `unreadable` row instead of a guess,
+    never a quiet row.
     """
     rows = []
     try:
@@ -876,7 +905,9 @@ def read_remote(
     be read is reported as unreadable, never as clear. Returns a
     partial snapshot with the seven new keys, merged over the quiet
     defaults by the caller. A None `hold_label` reads as the
-    tracker's hold label, never a second literal.
+    tracker's hold label, never a second literal. Held board claims
+    join the live-agent keys for pull-request idleness, read off the
+    same store items, so no extra seam is needed.
     """
     import time
 
@@ -923,11 +954,29 @@ def read_remote(
         for repo in repos:
             unreadable.append({"source": f"{repo} branch", "detail": "no forge reader"})
 
+    store_items = None
+    if store_fn is not None:
+        try:
+            store_items = store_fn()
+        except Exception as err:
+            unreadable.append(_unreadable("board store", err))
+            store_items = None
+        else:
+            if store_items is not None and not isinstance(store_items, list):
+                unreadable.append(
+                    {
+                        "source": "board store",
+                        "detail": f"reader returned {type(store_items).__name__}",
+                    }
+                )
+                store_items = None
+    held = _held_ticket_keys(store_items)
+
     if repos and (tracker_factory is not None or forge_factory is not None):
         try:
-            live = set(live_keys or ())
+            live = set(live_keys or ()) | held
         except TypeError:
-            live = set()
+            live = set(held)
         for repo in repos:
             tracker, forge = None, None
             if tracker_factory is not None:
@@ -951,26 +1000,19 @@ def read_remote(
                     unreadable.append(_unreadable(f"{repo} branch", err))
                     continue
                 if green is False:
-                    partial["branch_jobs"].append({"ref": repo, "check": "default-branch"})
+                    # The forge seam reports only green or red, so the
+                    # break's own age is unknown: the row stamps the
+                    # read itself fresh until per-job enumeration lands.
+                    partial["branch_jobs"].append(
+                        {"ref": repo, "check": "default-branch", "age_s": 0.0}
+                    )
 
-    if store_fn is not None:
-        try:
-            items = store_fn()
-        except Exception as err:
-            unreadable.append(_unreadable("board store", err))
-            items = None
-        if items is None:
-            pass
-        elif not isinstance(items, list):
-            unreadable.append(
-                {"source": "board store", "detail": f"reader returned {type(items).__name__}"}
-            )
-        elif repos:
-            decisions, unstarted = _store_signal_rows(
-                items, repos, now_epoch, ready_label=ready_label, hold_label=hold_label
-            )
-            partial["decisions"] = decisions
-            partial["unstarted"] = unstarted
+    if store_items is not None and repos:
+        decisions, unstarted = _store_signal_rows(
+            store_items, repos, now_epoch, ready_label=ready_label, hold_label=hold_label
+        )
+        partial["decisions"] = decisions
+        partial["unstarted"] = unstarted
 
     if events_fn is not None:
         try:
@@ -1021,8 +1063,13 @@ def production_scope(root):
     if not repos:
         return (), None, None, []
     notices = []
+    try:
+        short_map = _short_map(match)
+    except Exception as err:
+        notices.append(_unreadable(f"project {project_name} map", err))
+        short_map = {}
     entries = {}
-    for short, tracker_repo in _short_map(match).items():
+    for short, tracker_repo in short_map.items():
         try:
             entries[tracker_repo] = _tracker_setup(match, short)
         except Exception as err:
@@ -1164,8 +1211,20 @@ def run_check(
     if root is None:
         root = project_root()
     prior = read_state(root)
+    # One registry load for the whole check: the fleet count, the
+    # agent rows and the live-ticket keys all read the same entries,
+    # so an agent starting or dying mid-check never shows a split
+    # view for one window.
+    entries = _agent_entries(root)
     if snapshot is None:
-        snapshot = read_snapshot(root, now=moment, remote_fn=remote_fn)
+        snapshot = read_snapshot(
+            root,
+            now=moment,
+            remote_fn=remote_fn,
+            fleet_fn=lambda _root, _now, _entries=entries: _local_fleet(
+                _root, _now, entries=_entries
+            ),
+        )
         notices = list(extra_unreadable or ())
         if repos is None:
             repos, prod_tracker, prod_forge, scope_notes = production_scope(root)
@@ -1179,7 +1238,9 @@ def run_check(
         if events_fn is None:
             events_fn = lambda: _default_events_rows(root)
         if agent_rows_fn is None:
-            agent_rows_fn = _agent_rows_fn
+            agent_rows_fn = lambda _root, _now, _entries=entries: _agent_rows_fn(
+                _root, _now, entries=_entries
+            )
         extra = read_remote(
             root,
             repos,
@@ -1189,7 +1250,7 @@ def run_check(
             store_fn=store_fn,
             events_fn=events_fn,
             agent_rows_fn=agent_rows_fn,
-            live_keys=_live_ticket_keys(root),
+            live_keys=_live_ticket_keys(root, entries=entries),
             ready_label=ready_label,
             hold_label=hold_label,
         )

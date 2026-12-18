@@ -135,11 +135,14 @@ carrying its source and age (implemented in `wake.py`):
    seconds): silent and idle that long reads as stalled, never as
    working.
 9. An open pull request with failing checks, a merge conflict, or no
-   live agent past `coord.pr_idle_s` (default 7200 seconds).
+   live agent and no held board claim past `coord.pr_idle_s`
+   (default 7200 seconds): a claimed ticket reads as attended even
+   with no registry row for its worker.
 10. A default branch reading red, with no age limit: a failed job in
     a run still in progress counts as red (doc 35, section 1). The
-    row names the repository; per-job identity waits on the
-    check-runs enumeration (doc 35, section 8, T1).
+    row names the repository and stamps the read itself fresh;
+    per-job identity waits on the check-runs enumeration (doc 35,
+    section 8, T1).
 11. A ticket waiting on the maintainer's decision past
     `coord.decision_wait_s` (default 86400 seconds).
 12. A released ticket with nothing started past `coord.unstarted_s`

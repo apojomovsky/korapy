@@ -848,6 +848,116 @@ class RemoteReadersTest(unittest.TestCase):
         self.assertEqual(partial["prs"][0]["checks"], "failing")
         self.assertEqual(partial["unreadable"], [])
 
+    def test_an_idle_pr_with_no_agent_and_no_claim_fires(self):
+        from korapy import forge as forge_iface
+        from korapy.tracker import TrackerItem
+
+        pr = forge_iface.PullRequest(
+            repo="example/demo",
+            number=9,
+            state="open",
+            base_ref="main",
+            base_sha="a" * 40,
+            head_ref="feat/x",
+            head_sha="b" * 40,
+            author="app",
+            from_fork=False,
+            labels=(),
+            checks_state="passing",
+            merge_sha=None,
+        )
+        item = TrackerItem(
+            repo="example/demo",
+            number=9,
+            kind="pr",
+            title="change",
+            body="",
+            state="open",
+            author="app",
+            labels=(),
+            priority="",
+            assignees=(),
+            url="https://example.com/example/demo/pull/9",
+            updated_at=1000000.0 - 9000,
+            from_fork=False,
+        )
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({9: [item]}),
+            forge_factory=lambda repo: self._forge(prs={("example/demo", 9): pr}),
+            store_fn=lambda: [],
+            live_keys=set(),
+            now=1000000.0,
+        )
+        self.assertEqual(len(partial["prs"]), 1)
+        self.assertFalse(partial["prs"][0]["has_agent"])
+        verdict = self.wake.decide(quiet_snapshot(prs=partial["prs"]))
+        self.assertEqual(verdict["state"], "awake")
+        self.assertEqual(verdict["triggers"][0]["kind"], "pr-attention")
+
+    def test_a_board_claimed_ticket_counts_as_attended(self):
+        # A worker unit can hold a ticket the registry never
+        # recorded: the persisting board claim reads as attended, so
+        # the idle pull request stays quiet with no registry row.
+        from korapy import board
+        from korapy import forge as forge_iface
+        from korapy.tracker import TrackerItem
+
+        pr = forge_iface.PullRequest(
+            repo="example/demo",
+            number=9,
+            state="open",
+            base_ref="main",
+            base_sha="a" * 40,
+            head_ref="feat/x",
+            head_sha="b" * 40,
+            author="app",
+            from_fork=False,
+            labels=(),
+            checks_state="passing",
+            merge_sha=None,
+        )
+        item = TrackerItem(
+            repo="example/demo",
+            number=9,
+            kind="pr",
+            title="change",
+            body="",
+            state="open",
+            author="app",
+            labels=(),
+            priority="",
+            assignees=(),
+            url="https://example.com/example/demo/pull/9",
+            updated_at=1000000.0 - 9000,
+            from_fork=False,
+        )
+        claimed = board.Item(
+            repo="example/demo",
+            number=9,
+            labels=["ready"],
+            state="open",
+            agent="worker-1",
+            tracker_updated_at=1000000.0 - 60,
+        )
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({9: [item]}),
+            forge_factory=lambda repo: self._forge(prs={("example/demo", 9): pr}),
+            store_fn=lambda: [claimed],
+            live_keys=set(),
+            ready_label="ready",
+            hold_label="hold",
+            now=1000000.0,
+        )
+        self.assertEqual(len(partial["prs"]), 1)
+        self.assertTrue(partial["prs"][0]["has_agent"])
+        self.assertEqual(partial["unstarted"], [])
+        verdict = self.wake.decide(quiet_snapshot(prs=partial["prs"]))
+        self.assertEqual(verdict["state"], "parked-empty")
+
     def test_a_green_pr_with_an_agent_stays_quiet(self):
         from korapy import forge as forge_iface
 
@@ -920,6 +1030,25 @@ class RemoteReadersTest(unittest.TestCase):
         )
         self.assertEqual(len(partial["branch_jobs"]), 1)
         self.assertEqual(partial["branch_jobs"][0]["ref"], "example/demo")
+
+    def test_a_red_branch_row_carries_its_source_and_age(self):
+        # The forge seam reports only green or red, so the row names
+        # its repository and stamps the read itself fresh; the
+        # verdict still fires with no age limit.
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._forge(green=False),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        (row,) = partial["branch_jobs"]
+        self.assertEqual(row["ref"], "example/demo")
+        self.assertEqual(row["age_s"], 0.0)
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+        self.assertEqual(verdict["triggers"][0]["kind"], "branch-red")
 
     def test_a_green_branch_stays_quiet(self):
         partial = self.wake.read_remote(
@@ -1271,6 +1400,24 @@ class RunCheckSignalsTest(unittest.TestCase):
         kinds = [trigger["kind"] for trigger in verdict["triggers"]]
         self.assertIn("unreadable", kinds)
 
+    def test_one_check_loads_the_registry_once(self):
+        # The fleet count, the agent rows and the live-ticket keys
+        # share one registry read, so a mid-check start or death
+        # never shows a split view for one window.
+        from korapy import registry
+
+        calls = []
+
+        def counting():
+            calls.append(1)
+            return []
+
+        with mock.patch.object(registry, "load_all", side_effect=counting):
+            code, verdict, _ = self.wake.run_check(self.root(), launch_fn=refuse)
+        self.assertEqual(code, 1)
+        self.assertEqual(verdict["state"], "parked-empty")
+        self.assertEqual(calls, [1])
+
 
 class AgentRowsTest(unittest.TestCase):
     """The agent liveness behind the stale-agent signal.
@@ -1341,6 +1488,34 @@ class AgentRowsTest(unittest.TestCase):
                 [(row["ref"], row["quiet_s"], row["age_s"]) for row in rows],
                 [("app#1", 7200.0, 8000.0), ("agent:repoless", 7200.0, 8000.0)],
             )
+
+    def test_preloaded_entries_skip_the_registry_reload(self):
+        from korapy import registry
+
+        now = 1000000.0
+        entries = [
+            {
+                "id": "live",
+                "pid": 101,
+                "ticket": {"project": "demo", "repo": "app", "number": 1},
+                "started_at": now - 8000,
+                "last_seen": now - 60,
+            },
+        ]
+
+        def _reloaded():
+            raise AssertionError("registry reloaded")
+
+        with (
+            mock.patch.object(registry, "load_all", side_effect=_reloaded),
+            mock.patch.object(registry, "pid_alive", return_value=True),
+        ):
+            fleet = self.wake._local_fleet(self.root(), entries=entries)
+            rows = self.wake._agent_rows_fn(self.root(), now, entries=entries)
+            keys = self.wake._live_ticket_keys(self.root(), entries=entries)
+        self.assertEqual(fleet, {"live_agents": 1, "startable": 0})
+        self.assertEqual([row["ref"] for row in rows], ["app#1"])
+        self.assertEqual(keys, {("app", 1)})
 
     def test_an_ended_entry_with_a_live_pid_stays_out_of_the_fleet_count(self):
         from korapy import registry
@@ -1421,6 +1596,26 @@ class ProductionScopeTest(unittest.TestCase):
         self.assertIsNone(tracker_factory)
         self.assertIsNone(forge_factory)
         self.assertTrue(notices)
+
+    def test_a_broken_repo_map_reads_as_a_notice_never_raises(self):
+        # A bad repo config must wake the check as unreadable, never
+        # exit the check with a configuration error.
+        with (
+            mock.patch("korapy.projects.load_all", return_value=[self.project("demo")]),
+            mock.patch("korapy.drive.driven_repos", return_value=frozenset({"example/demo"})),
+            mock.patch(
+                "korapy.syncli.root_short_map",
+                side_effect=settings.SettingsError("bad repo"),
+            ),
+            mock.patch("korapy.drivehub.in_pass_forge", return_value="forge"),
+        ):
+            repos, tracker_factory, forge_factory, notices = self.wake.production_scope(
+                "/state/projects/demo"
+            )
+        self.assertEqual(repos, [])
+        self.assertIsNone(tracker_factory)
+        self.assertIsNone(forge_factory)
+        self.assertTrue([row for row in notices if "demo map" in row["source"]])
 
     def test_an_unreadable_registry_reads_as_a_notice(self):
         from korapy import projects
