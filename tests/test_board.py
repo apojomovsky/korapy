@@ -789,7 +789,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 9)
+                self.assertEqual(board.SCHEMA_VERSION, 10)
                 row, _ = store.item("app", 7, now=1000.0)
                 self.assertEqual(row.title, "Kept")
                 self.assertIsNone(store.get_cursor("app", "tracker"))
@@ -827,7 +827,7 @@ class OpenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
             conn = sqlite3.connect(path)
-            conn.execute("PRAGMA user_version=10")
+            conn.execute("PRAGMA user_version=11")
             conn.commit()
             conn.close()
             with self.assertRaises(board.StoreError):
@@ -866,6 +866,9 @@ class OpenTest(unittest.TestCase):
                 board._migrate_8_to_9(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 self.assertEqual(version, 9)
+                board._migrate_9_to_10(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 10)
             finally:
                 conn.close()
 
@@ -911,7 +914,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 9)
+                self.assertEqual(board.SCHEMA_VERSION, 10)
                 store.upsert_item(
                     reading(kind="pr", from_fork=True),
                     operators=["alice"],
@@ -919,6 +922,37 @@ class OpenTest(unittest.TestCase):
                 )
                 snapshot = {(row.repo, row.number): row for row in store.poll_snapshot()}
                 self.assertTrue(snapshot[("app", 7)].from_fork)
+
+    def test_version_9_migrates_forward_keeping_pipeline_rows(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            path = os.path.join(tmp, "board.sqlite")
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE items(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " title TEXT NOT NULL DEFAULT '',"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute(
+                "CREATE TABLE pipeline(repo TEXT NOT NULL, number INTEGER NOT NULL,"
+                " stage TEXT NOT NULL, updated_at REAL NOT NULL DEFAULT 0,"
+                " fix_rounds INTEGER NOT NULL DEFAULT 0,"
+                " PRIMARY KEY(repo, number))"
+            )
+            conn.execute(
+                "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
+                " VALUES(?, ?, ?, ?, ?)",
+                ("app", 7, "stuck", 100.0, 4),
+            )
+            conn.execute("PRAGMA user_version=9")
+            conn.commit()
+            conn.close()
+            with board.open_store(path) as store:
+                row = store.pipeline_get("app", 7)
+                self.assertIsNotNone(row)
+                assert row is not None
+                self.assertEqual(row["stage"], "stuck")
+                self.assertEqual(row["fix_rounds"], 4)
+                self.assertIsNone(row["stuck_head"])
 
     def test_version_2_migrates_forward_adding_status_sets(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:

@@ -1,0 +1,218 @@
+"""A stuck ticket is released when its head changes and CI is green (ticket 2235).
+
+A ticket that reaches the fix-round limit is marked stuck with the
+head at which the limit fired. A stuck ticket whose pull head changed
+and whose CI is green at the new head leaves `stuck` for `sent_back`
+with the count reset; a new red head, a pending read, the same head,
+or no pull at all keeps it stuck. A ticket stuck on review findings
+stays stuck at the same head: only a new head releases it. The
+release logs once per head with the head named. Fakes only: plain
+data and a temporary board store, no `gh`, no network, no real state
+dir.
+"""
+
+import io
+import os
+import tempfile
+import unittest
+
+from korapy import board, drivehub, pipeline
+from tests.test_drive import stored
+
+REPO = "acme/app"
+NUMBER = 7
+NOW = 2000.0
+OLD = "a" * 40
+NEW = "b" * 40
+
+
+class DeriveHeadGreenTest(unittest.TestCase):
+    def test_a_new_green_head_derives_the_release(self):
+        event = pipeline.derive_event("stuck", checks_green=True, stuck_head=OLD, observed_head=NEW)
+        self.assertEqual(event, "head_green")
+
+    def test_a_new_red_head_derives_nothing(self):
+        event = pipeline.derive_event("stuck", checks_red=True, stuck_head=OLD, observed_head=NEW)
+        self.assertIsNone(event)
+
+    def test_a_pending_read_derives_nothing(self):
+        event = pipeline.derive_event(
+            "stuck", checks_pending=True, stuck_head=OLD, observed_head=NEW
+        )
+        self.assertIsNone(event)
+
+    def test_the_same_green_head_derives_nothing(self):
+        event = pipeline.derive_event("stuck", checks_green=True, stuck_head=OLD, observed_head=OLD)
+        self.assertIsNone(event)
+
+    def test_a_blocking_record_at_the_same_head_derives_nothing(self):
+        event = pipeline.derive_event(
+            "stuck",
+            record_block=True,
+            checks_green=True,
+            stuck_head=OLD,
+            observed_head=OLD,
+        )
+        self.assertIsNone(event)
+
+    def test_a_missing_recorded_head_releases_on_a_green_head(self):
+        # Legacy rows migrated without a recorded head carry None: any
+        # observed green head counts as new, so long-green stuck tickets
+        # re-enter the path once instead of waiting forever.
+        event = pipeline.derive_event(
+            "stuck", checks_green=True, stuck_head=None, observed_head=NEW
+        )
+        self.assertEqual(event, "head_green")
+
+    def test_no_observed_head_derives_nothing(self):
+        event = pipeline.derive_event(
+            "stuck", checks_green=True, stuck_head=OLD, observed_head=None
+        )
+        self.assertIsNone(event)
+
+    def test_a_hand_merge_still_beats_the_release(self):
+        event = pipeline.derive_event(
+            "stuck",
+            merged_closed=True,
+            checks_green=True,
+            stuck_head=OLD,
+            observed_head=NEW,
+        )
+        self.assertEqual(event, "merged_closed")
+
+    def test_a_clearing_decision_still_beats_the_release(self):
+        event = pipeline.derive_event(
+            "stuck",
+            decision_cleared=True,
+            checks_green=True,
+            stuck_head=OLD,
+            observed_head=NEW,
+        )
+        self.assertEqual(event, "decision_cleared")
+
+    def test_the_release_moves_back_to_sent_back(self):
+        self.assertEqual(pipeline.advance("stuck", "head_green"), ("sent_back", "none"))
+
+
+class StuckHeadStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-store-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def seed(self):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        return store
+
+    def test_a_stuck_row_records_the_head(self):
+        store = self.seed()
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stuck_head"], OLD)
+
+    def test_a_fresh_row_carries_no_stuck_head(self):
+        store = self.seed()
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertIsNone(row["stuck_head"])
+
+    def test_leaving_stuck_clears_the_head(self):
+        store = self.seed()
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        store.pipeline_set(REPO, NUMBER, "sent_back", now=120.0, fix_rounds=0)
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertIsNone(row["stuck_head"])
+
+
+class StuckStepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-step-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
+    def seed_stuck(self, head=OLD, rounds=4):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=rounds, stuck_head=head)
+        return store
+
+    def step(self, store, **fields):
+        out, err = io.StringIO(), io.StringIO()
+        events = []
+        params = {"observed_head": NEW, "checks_state": "passing"}
+        params.update(fields)
+        stage = drivehub.pipeline_stuck_step(
+            store, REPO, NUMBER, now=NOW, out=out, err=err, events=events, **params
+        )
+        return stage, out.getvalue(), err.getvalue(), events
+
+    def test_a_new_green_head_releases_the_ticket(self):
+        store = self.seed_stuck()
+        stage, _out, err, events = self.step(store)
+        self.assertEqual(stage, "sent_back")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 0)
+        self.assertIsNone(row["stuck_head"])
+        self.assertIn(NEW, err)
+        releases = [event for event in events if event.get("event") == "unstick"]
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0].get("head"), NEW)
+
+    def test_the_release_logs_once_per_head(self):
+        store = self.seed_stuck()
+        self.step(store)
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        with self.assertRaises(ValueError):
+            self.step(store)
+        self.assertEqual(row["fix_rounds"], 0)
+
+    def test_a_new_red_head_stays_stuck(self):
+        store = self.seed_stuck()
+        stage, _out, err, events = self.step(store, checks_state="failing")
+        self.assertEqual(stage, "stuck")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["fix_rounds"], 4)
+        self.assertEqual(row["stuck_head"], OLD)
+        self.assertNotIn("unstuck", err)
+        self.assertEqual(events, [])
+
+    def test_the_same_green_head_stays_stuck(self):
+        store = self.seed_stuck()
+        stage, _out, err, events = self.step(store, observed_head=OLD)
+        self.assertEqual(stage, "stuck")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(events, [])
+
+    def test_a_stuck_row_without_a_pull_stays_stuck(self):
+        store = self.seed_stuck()
+        stage, _out, _err, events = self.step(store, observed_head=None)
+        self.assertEqual(stage, "stuck")
+        self.assertEqual(events, [])
+
+    def test_a_non_stuck_row_is_a_caller_bug(self):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.claim(REPO, NUMBER, "agent-1", "host-1", now=100.0)
+        store.pipeline_set(REPO, NUMBER, "sent_back", now=110.0, fix_rounds=1)
+        with self.assertRaises(ValueError):
+            self.step(store)
+
+
+if __name__ == "__main__":
+    unittest.main()

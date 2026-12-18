@@ -65,7 +65,7 @@ Stages, in pipeline order:
 | `verdict_ready` | an approving record exists; the loop waits for green checks |
 | `merging` | checks green; the loop holds the per-repo merger lock and merges |
 | `done` | merged (or closed); terminal, claim released |
-| `stuck` | the stuck sweep voted restart and the budget is spent, the fix-round limit fired, or a merge refused; waits for the maintainer |
+| `stuck` | the stuck sweep voted restart and the budget is spent, the fix-round limit fired, or a merge refused; recoverable, records the head it stopped at; a new green head releases it, otherwise waits for the maintainer |
 | `needs_design` | design-first ticket; a design round runs before any worker round |
 
 PROPOSED: one pure function over plain data, for example
@@ -91,7 +91,13 @@ checks state, then `worker finished` (or `design due`), then limit
 fired from the counter. The budget-spent half of the last column
 never derives from reads: it applies at execution, when the launch
 path refuses a fix round the pass just ordered (section 2), so the
-two halves never race for one cell. Derivation is scoped to the
+two halves never race for one cell. A stuck row records the head
+it stopped at; a new head with green checks derives `head green`
+for that row only, moving `stuck` back to `sent_back` with the
+count reset, so the next pass looks at it again. The same head
+never releases, whatever the checks say, and a new head with red
+or pending checks stays stuck. Rows that predate the recording
+carry no head, so the first green head releases them. Derivation is scoped to the
 row's stage: the pass only derives events with a non-dash cell in
 that row (plus `merged / closed` and the hold check, which apply
 everywhere), so an impossible event reaching `advance` means a
@@ -125,7 +131,7 @@ stage / action):
 | `sent_back` | `in_review` / request_review | `sent_back` / request_fix_round | `verdict_ready` / none | - | - | `done` / release | `stuck` / flag_stuck | - | - | - |
 | `verdict_ready` | - | `sent_back` / request_fix_round | - | `sent_back` / request_fix_round | `merging` / request_merge | `done` / release | - | - | - | - |
 | `merging` | - | - | - | `verdict_ready` / none | `merging` / request_merge | `done` / release | - | - | - | `stuck` / flag_stuck |
-| `stuck` | - | - | - | - | - | `done` / release | - | `sent_back` / request_fix_round | - | - |
+| `stuck` | - | - | - | - | new head, green: `sent_back` / none | `done` / release | - | `sent_back` / request_fix_round | - | - |
 | `needs_design` | design recorded, `needs_design` / none (needs-decision once, section 4) | - | - | - | - | `done` / release | - | `working` / none | `needs_design` / request_design | - |
 
 A dash means the event cannot arrive in that stage; `advance`
@@ -221,9 +227,13 @@ then resumes filing. A retry against the same head never re-files.
 A fix-round limit and a stalled-stage alert. PROPOSED: one setting
 `drive.max_fix_rounds` (default 3), resolved in one place like
 `drive.fix_round_threshold`. Past the limit the stage moves to
-`stuck`, the loop stops resuming, and the pass applies the
+`stuck` with the head it stopped at recorded, the loop stops
+resuming, and the pass applies the
 `needs-decision` label through the outbox (one batched tracker
-write) with a journal line. PROPOSED: one setting
+write) with a journal line. A later push moves the head: green
+checks at the new head move the row back to `sent_back` with the
+count reset and one journal line naming the head, while the same
+head or red checks keep it stuck. PROPOSED: one setting
 `drive.stage_age_s` (default 86400 seconds). A ticket sitting in a
 waiting stage (`in_review` with no record, `sent_back` with no
 fresh claim, `verdict_ready` with no advance, `merging` with a
@@ -255,8 +265,9 @@ derive no event: the stage is kept and the next pass re-reads. A
 `run_merge` refusal (a moved head, or a failed precondition on the
 approved head, including a late block record tripping the record
 check) derives `merge refused` for that row in the same pass and
-moves `merging` to `stuck`, recorded as one journal line naming the
-cause; the `needs-decision` label routes it to the maintainer, whose
+moves `merging` to `stuck` with the refused head recorded and
+one journal line naming the cause; the `needs-decision` label routes
+it to the maintainer, whose
 clearance returns the row via `sent_back` (section 1). A merged
 head moves the stage to `done` and
 releases the claim.
