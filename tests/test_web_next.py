@@ -473,6 +473,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNotNone(POLL_MS_VALUE.search("POLL_MS = 5000"))
         self.assertIsNotNone(BACKOFF_MS_DECLARATION.search("const BACKOFF_MS = [1]"))
         self.assertIsNotNone(BACKOFF_MS_VALUE.search("BACKOFF_MS = [5000]"))
+        self.assertIsNotNone(BACKOFF_MS_VALUE.search("BACKOFF_MS = 5000"))
         # ... but the value denials still match exactly: a longer name
         # ending in a cadence name stays clean.
         self.assertIsNone(POLL_MS_VALUE.search("PEEK_POLL_MS = 3000"))
