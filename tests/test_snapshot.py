@@ -1037,6 +1037,26 @@ class AgentStatusRow(unittest.TestCase):
         doc = doc_of(registry_view=rows, stale_s=900)
         self.assertEqual(doc["agents"][0]["status"], "running")
 
+    def test_stale_row_with_fresh_transcript_reads_running(self):
+        """Ticket 2309: a stale heartbeat with fresh output runs."""
+        rows = view((entry("s1", repo="app", number=7, age=700), "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees={"s1": {"alive": True, "procs": []}},
+            transcript_ages={"s1": 10},
+        )
+        self.assertEqual(doc["agents"][0]["status"], "running")
+
+    def test_stale_row_with_old_transcript_stays_quiet(self):
+        """Ticket 2309: a stale heartbeat with old output stays quiet."""
+        rows = view((entry("s1", repo="app", number=7, age=700), "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees={"s1": {"alive": True, "procs": []}},
+            transcript_ages={"s1": 900},
+        )
+        self.assertEqual(doc["agents"][0]["status"], "quiet")
+
 
 class LiveUnitsJoinAgents(unittest.TestCase):
     """Ticket 1977: live units without a registry entry still list, as quiet.
