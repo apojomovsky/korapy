@@ -21,4 +21,4 @@ repo-a#40 agent-a8
 repo-a#42 agent-a1
 repo-a#41 agent-a9
 :4
-host-1  data as of 19:42:16, 3 s ago | last pass 2m ago, started 1
+host-1  data as of 19:42:16, 3 s ago | Loop running, next pass in 3 min

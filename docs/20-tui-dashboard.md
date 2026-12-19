@@ -85,13 +85,15 @@ and an underline, each formatting only what the snapshot sent:
   (`Nothing needs you (N running, N waiting, N held).` when the
   list is empty, through `needsyou.build_section` on the server).
   The TUI never rewords it.
-- **Chip line.** The loop chip from `holds.loop` and `plan`
-  (`Loop paused` when the loop or drive record reads paused or
-  frozen, else `Loop running, next pass in <pane words>` from
-  `plan.next_pass_in_s` (`1 h 5 m`), `Loop running, next pass
-  due now` when the wait is at or past zero, the web's
-  `loopChip` rule), plus the `limits.verdict[]` chips. Chips
-  carry no counts the server did not send.
+- **Chip line.** The loop chip from the one shared loop wording
+  (`words::loop_text`: `Loop frozen` when the holds loop or drive
+  record reads frozen, else `Loop paused` when either reads paused,
+  else `Loop running, next pass in <pane words>` from
+  `plan.next_pass_in_s` (whole minutes, `65 min` for 3900 s),
+  `Loop running, next pass due now` when the wait is at or past
+  zero), plus the `limits.verdict[]` chips. The status bar reads
+  the same wording, so the two never disagree. Chips carry no
+  counts the server did not send.
 - **Pipeline strip.** One ruled line of the server-sent counts in
   stage order (`queued`, `blocked`, `working`, `in review`,
   `fixing`, `shipping`, `merged`: the seven `tickets.STAGES`
@@ -208,8 +210,9 @@ and an underline, each formatting only what the snapshot sent:
   (ok with the as-of age, or the failure sentence with the
   last-good time; before the first snapshot
   `waiting for the first snapshot... Ns` with the counting seconds),
-  loop (last pass age with the started count, or `Loop paused` /
-  `Loop frozen`), quota with the GitHub budget, disk only when not
+  loop (the shared `words::loop_text` wording the title chip reads:
+  `Loop frozen`, `Loop paused`, or the running countdown), quota
+  with the GitHub budget, disk only when not
   healthy (the fullest path at or past 90% full), search/filter
   while active (always kept), transient notice while its toast
   lives (errors in the error tone), mouse hint (`mouse off`,
@@ -1023,7 +1026,8 @@ from the web, unchanged:
   verdict sentence.
 - `Loop running, next pass in <pane words>` (`1 h 5 m`), `Loop
   running, next pass due now` for a wait at or past zero, and
-  `Loop paused` for the chip line.
+  `Loop paused` / `Loop frozen` for the shared loop wording (frozen
+  wins over paused).
 - `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Snapshot read failed (<detail>); showing data from 40s.`

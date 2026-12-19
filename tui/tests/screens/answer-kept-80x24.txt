@@ -21,4 +21,4 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┗ Enter send  Esc back━━━━└──────────────────────────────────────────────────┘
 ├──────────────┴───────────────────────────────────────────────────────────────┤
 q quit Tab panes a j/k move Enter details y yank / search : command ? help
-host-1  data as of 19:42:16, 3 s ago | last pass 2m ago, started 1
+host-1  data as of 19:42:16, 3 s ago | Loop running, next pass in 3 min
