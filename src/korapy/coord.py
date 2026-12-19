@@ -752,12 +752,14 @@ def is_human_pr(pr):
 #: renderer prints. Held and doctor rows stay in the snapshot panel:
 #: their shapes carry no brief question line. The refusal rows name the
 #: refusing gate row, so the brief reader sees the stale PR without
-#: opening the snapshot.
+#: opening the snapshot. The gave-up ship rows name the failed tests,
+#: so the brief reader sees what failed without opening the log.
 _ATTENTION_KINDS = (
     ("needs_decision", "question"),
     ("ready_to_merge", "held-merge"),
     ("research", "research"),
     ("merge_refusals", "merge-refused"),
+    ("ship_gave_up", "ship-gave-up"),
 )
 
 
@@ -820,10 +822,10 @@ def attention_from_snapshot(snapshot):
     with their kinds. An unknown or error panel, a missing key, or a
     malformed list reads None, never a reassuring empty list; a
     non-mapping snapshot fails closed like the fleet reader. The
-    refusal rows are the one exception: the panel degrades them to
-    `unknown` when the record is unreadable (and older snapshots carry
-    no such key), so a missing or non-list refusal value is skipped,
-    never a reason to blank the brief.
+    refusal and gave-up ship rows are the exception: the panel degrades
+    them to `unknown` when the record is unreadable (and older
+    snapshots carry no such key), so a missing or non-list value there
+    is skipped, never a reason to blank the brief.
     """
     if not isinstance(snapshot, Mapping):
         raise SnapshotError(f"snapshot reader returned {type(snapshot).__name__}, not a mapping")
@@ -833,7 +835,7 @@ def attention_from_snapshot(snapshot):
     items = []
     for key, kind in _ATTENTION_KINDS:
         rows = panel.get(key)
-        if key == "merge_refusals" and not isinstance(rows, list):
+        if key in ("merge_refusals", "ship_gave_up") and not isinstance(rows, list):
             continue
         if not isinstance(rows, list):
             return None
@@ -940,11 +942,18 @@ def render_brief_text(data):
         lines.append("attention: unknown (no reading)")
     else:
         for item in attention:
+            failed = item.get("failed_tests")
+            failed = (
+                ", ".join(name for name in failed if isinstance(name, str))
+                if isinstance(failed, list)
+                else ""
+            )
             first = (
                 item.get("question")
                 or item.get("reason")
                 or item.get("findings")
                 or item.get("title")
+                or failed
                 or ""
             )
             first = first.splitlines()[0][:100] if first else ""

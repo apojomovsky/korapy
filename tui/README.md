@@ -270,7 +270,7 @@ wheel and sdist contain no `tui/` member (pinned by
 schema pair the binary was built against:
 
 ```text
-korapy-tui 0.1.0 (api 1 schema 16)
+korapy-tui 0.1.0 (api 1 schema 17)
 ```
 
 Rebuild the TUI against a new server pair after a schema bump; the

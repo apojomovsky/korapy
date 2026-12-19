@@ -12,7 +12,7 @@ import re
 import unittest
 from pathlib import Path
 
-from korapy import cli, settings, snapshot, takeoff, verbs
+from korapy import cli, settings, shipgate, snapshot, takeoff, verbs
 from tests.test_tui_contract import read_tui_startup_defaults, terminal_section
 from tests.test_verbs import leaf_verbs
 

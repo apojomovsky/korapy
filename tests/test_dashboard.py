@@ -486,6 +486,31 @@ class Attention(unittest.TestCase):
             got = dashboard.attention(bad)
             self.assertEqual(got["state"], "error", repr(bad))
 
+    def test_gave_up_ships_list_with_tests_and_log(self):
+        rows = [
+            {
+                "ref": "fix/2330-ship",
+                "ticket": 2330,
+                "branch": "fix/2330-ship",
+                "failed_tests": ["tests.test_m.C.test_b"],
+                "log": "/tmp/ship.log",
+                "age_s": 400.0,
+                "count": 2,
+                "retry_due": False,
+            }
+        ]
+        got = dashboard.attention([], ship_gave_up=rows)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(got["ship_gave_up"], rows)
+        self.assertEqual(got["items"], [])
+
+    def test_unreadable_give_ups_read_unknown(self):
+        for bad in (ValueError("torn"), "oops", ["oops"], {"rows": []}):
+            got = dashboard.attention([], ship_gave_up=bad)
+            self.assertEqual(got["ship_gave_up"], "unknown", repr(bad))
+        got = dashboard.attention(None)
+        self.assertEqual(got["ship_gave_up"], "unknown")
+
 
 class DoctorRow(unittest.TestCase):
     """Ticket 669: failing doctor rows inside the attention band."""

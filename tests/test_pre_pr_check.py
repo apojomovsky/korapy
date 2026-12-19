@@ -267,8 +267,8 @@ class LaneWrap(unittest.TestCase):
     def run_argv(self, env):
         seen = {}
 
-        def fake_run(argv, cwd=None):
-            seen["argv"] = argv
+        def fake_run(argv, cwd=None, **kwargs):
+            seen.setdefault("argv", argv)
             return subprocess.CompletedProcess(argv, 0)
 
         with mock.patch.object(check.subprocess, "run", fake_run):
@@ -339,6 +339,199 @@ class LaneWrap(unittest.TestCase):
         self.assertTrue(reused)
         skip, reason = push.proof_decision(text, tree="9" * 40, now=time.time(), dirty=False)
         self.assertEqual((skip, reason), (True, "proof"))
+
+
+class RerunOnce(unittest.TestCase):
+    """A failed ship gate reruns only the failed tests once, then records.
+
+    The first run fails on timing under host load; the rerun of just
+    the failed ids passes and the ship goes on. A rerun that still
+    fails records the give-up with the failed tests and the log path.
+    """
+
+    FAILED_OUT = (
+        "FAIL: test_y_inside_tmux_with_clipboard_off_says_unverified "
+        "(tests.test_tui_smoke.TuiSmoke)\n"
+        "FAILED (failures=1)\n"
+    )
+    FAILED_ID = (
+        "tests.test_tui_smoke.TuiSmoke.test_y_inside_tmux_with_clipboard_off_says_unverified"
+    )
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.state = root / "state"
+        self.cache = root / "cache"
+        self.state.mkdir()
+        self.cache.mkdir()
+        self.env = {"KORAPY_STATE": str(self.state), "KORAPY_CACHE": str(self.cache)}
+        enabled = mock.patch.object(check.shipgate, "rerun_enabled", return_value=True)
+        enabled.start()
+        self.addCleanup(enabled.stop)
+
+    def run_suite(self, scripts, env=None):
+        """Run `run_suite` with faked subprocess calls, returning calls/output."""
+        calls = []
+        use_env = dict(self.env)
+        use_env.update(env or {})
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv and argv[0] == "git":
+                return subprocess.CompletedProcess(
+                    argv, 0, "fix/2330-the-ship-gate-fails-tmux-smoke-tests\n", ""
+                )
+            return scripts.pop(0)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(check.subprocess, "run", fake_run):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = check.run_suite("/tmp/work", env=use_env)
+        return code, calls, out.getvalue(), err.getvalue()
+
+    def test_a_loaded_host_failure_passes_on_rerun(self):
+        code, calls, out, err = self.run_suite(
+            [
+                subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+                subprocess.CompletedProcess([], 0, "OK\n", ""),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            calls[1], ["uv", "run", "--locked", *check.shipgate.RERUN_ARGV, self.FAILED_ID]
+        )
+        self.assertEqual(calls[2][0], "git")
+        self.assertIn("rerunning 1 failed test", out)
+        self.assertIn("passed on rerun", out)
+
+    def test_a_loaded_host_failure_replays_every_failed_id(self):
+        both = (
+            "FAIL: test_b (tests.test_m.C)\nERROR: test_c (tests.test_m.C)\nFAILED (failures=2)\n"
+        )
+        code, calls, out, err = self.run_suite(
+            [
+                subprocess.CompletedProcess([], 1, both, ""),
+                subprocess.CompletedProcess([], 1, both, ""),
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            calls[1],
+            [
+                "uv",
+                "run",
+                "--locked",
+                *check.shipgate.RERUN_ARGV,
+                "tests.test_m.C.test_b",
+                "tests.test_m.C.test_c",
+            ],
+        )
+        records = check.shipgate.load(env=self.env)
+        (entry,) = records.values()
+        self.assertEqual(entry["failed_tests"], ["tests.test_m.C.test_b", "tests.test_m.C.test_c"])
+        self.assertIn("rerunning 2 failed test", out)
+
+    def test_an_unreadable_branch_records_nothing(self):
+        git_out = []
+        scripts = [
+            subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+            subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+        ]
+
+        def fake_run(argv, **kwargs):
+            if argv and argv[0] == "git":
+                git_out.append(list(argv))
+                return subprocess.CompletedProcess(argv, 1, "", "no branch")
+            return scripts.pop(0)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(check.subprocess, "run", fake_run):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = check.run_suite("/tmp/work", env=self.env)
+        self.assertEqual(code, 1)
+        self.assertIn("gave up", out.getvalue() + err.getvalue())
+        self.assertEqual(list(self.cache.rglob("*.log")), [])
+        self.assertEqual(check.shipgate.load(env=self.env), {})
+
+    def test_a_lane_rerun_keeps_its_slot(self):
+        code, calls, out, err = self.run_suite(
+            [
+                subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+                subprocess.CompletedProcess([], 0, "OK\n", ""),
+            ],
+            env={"KORAPY_LANE": "1"},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            calls[1],
+            [
+                "uv",
+                "run",
+                "--locked",
+                *check.LANE_ARGV,
+                "uv",
+                "run",
+                "--locked",
+                *check.shipgate.RERUN_ARGV,
+                self.FAILED_ID,
+            ],
+        )
+
+    def test_a_rerun_failure_records_the_give_up(self):
+        code, calls, out, err = self.run_suite(
+            [
+                subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+                subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("gave up", out + err)
+        self.assertIn(self.FAILED_ID, out + err)
+        saved = list(self.cache.rglob("*.log"))
+        self.assertEqual(len(saved), 1)
+        self.assertIn("FAIL: test_y_inside_tmux", saved[0].read_text(encoding="utf-8"))
+        records = check.shipgate.load(env=self.env)
+        self.assertEqual(list(records), ["fix/2330-the-ship-gate-fails-tmux-smoke-tests"])
+        entry = records["fix/2330-the-ship-gate-fails-tmux-smoke-tests"]
+        self.assertEqual(entry["ticket"], 2330)
+        self.assertEqual(entry["failed_tests"], [self.FAILED_ID])
+        self.assertEqual(entry["log"], str(saved[0]))
+
+    def test_unparseable_failures_run_once(self):
+        code, calls, out, err = self.run_suite([subprocess.CompletedProcess([], 1, "boom\n", "")])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("rerunning", out)
+
+    def test_a_disabled_rerun_runs_once(self):
+        with mock.patch.object(check.shipgate, "rerun_enabled", return_value=False):
+            code, calls, out, err = self.run_suite(
+                [subprocess.CompletedProcess([], 1, self.FAILED_OUT, "")]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_busy_lane_never_reruns(self):
+        code, calls, out, err = self.run_suite([subprocess.CompletedProcess([], 75, "", "")])
+        self.assertEqual(code, 75)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_busy_lane_on_rerun_counts_no_give_up(self):
+        code, calls, out, err = self.run_suite(
+            [
+                subprocess.CompletedProcess([], 1, self.FAILED_OUT, ""),
+                subprocess.CompletedProcess([], 75, "", ""),
+            ]
+        )
+        self.assertEqual(code, 75)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("gave up", out + err)
+        self.assertEqual(list(self.cache.rglob("*.log")), [])
+        self.assertEqual(check.shipgate.load(env=self.env), {})
 
 
 if __name__ == "__main__":
