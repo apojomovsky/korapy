@@ -341,6 +341,17 @@ class AgentState(unittest.TestCase):
         for bound in (None, "soon", float("nan")):
             self.assertEqual(dashboard.agent_status(row, bound), "running", repr(bound))
 
+    def test_agent_status_unusable_bound_keeps_stale_quiet(self):
+        """Ticket 2313: a stale row with a live unit stays quiet without a usable bound."""
+        stale = {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None}
+        for bound in (None, "soon", float("nan")):
+            for age in (None, 10):
+                self.assertEqual(
+                    dashboard.agent_status(stale, bound, True, transcript_age_s=age),
+                    "quiet",
+                    repr((bound, age)),
+                )
+
     def test_urgency_orders_blocked_before_finished(self):
         rows = [
             {"derived": "finished", "project": "", "repo": "", "number": None, "id": "b"},
