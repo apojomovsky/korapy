@@ -806,7 +806,10 @@ def gather(
     attention again); a fresh answered ticket the drive still owes a
     close or resume to never lists, so once `comments_for` is wired
     the answered no-code ticket stops reading as a decision the
-    moment it is answered. With `comments_for` None no answer is ever
+    moment it is answered. A stale label-only free-text answer with
+    no Options block anywhere revives as a label decision once it
+    ages past the window, so it lists for attention again instead
+    of nowhere. With `comments_for` None no answer is ever
     on file: every decision lists as before, and no answered ticket
     ages into attention on that path (the snapshot stays offline and
     never reads comments). With neither setting every decision lists
@@ -868,7 +871,24 @@ def gather(
         elif _NEEDS_DECISION in labels:
             source = "label"
         if source is None:
-            continue
+            # A stale label-only free-text answer carries no Options
+            # block and no label, so it has no source yet: revive it
+            # as a label decision once it ages past the window, so it
+            # lists for attention again instead of nowhere.
+            if now is not None and answered_max_age_s is not None and _NEEDS_DECISION not in labels:
+                marker = answer_mod.marker_line(issue.repo, issue.number)
+                if answer_mod.find_answer(bodies[1:], marker) is not None:
+                    if (issue.repo, issue.number) not in claims:
+                        stale = answer_mod.stale_answered(
+                            [issue],
+                            {(issue.repo, issue.number): bodies[1:]},
+                            now=now,
+                            max_age_s=answered_max_age_s,
+                        )
+                        if stale:
+                            source = "label"
+            if source is None:
+                continue
         if now is not None and answered_max_age_s is not None and _NEEDS_DECISION not in labels:
             marker = answer_mod.marker_line(issue.repo, issue.number)
             if answer_mod.find_answer(bodies[1:], marker) is not None:
