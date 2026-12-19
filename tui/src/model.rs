@@ -607,8 +607,9 @@ pub struct Attention {
     /// The stale merge refusals (schema 16): one row per PR refused
     /// longer than the configured window, or the string `unknown`
     /// while the record has no reading. Named here so the wire
-    /// shape stays declared in the one place that owns it; no pane
-    /// formats these rows yet.
+    /// shape stays declared in the one place that owns it; Home
+    /// lists these rows under Needs you (`merge_refusals_heading`
+    /// plus one ledger row per refusal).
     #[serde(default)]
     pub merge_refusals: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]

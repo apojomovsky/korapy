@@ -257,6 +257,7 @@ fn kind_glyph_key(kind: &str) -> &'static str {
         "ci-failed" => "failed",
         "limit-blocked" => "held",
         "doctor" => "warning",
+        "merge-refused" => "needs-you",
         _ => "needs-you",
     }
 }
@@ -317,6 +318,7 @@ pub fn kind_tone(kind: &str) -> Tone {
         "agent-lost" | "agent-failed" | "ci-failed" => Tone::Err,
         "stuck" | "doctor" => Tone::Warn,
         "limit-blocked" => Tone::Idle,
+        "merge-refused" => Tone::You,
         _ => Tone::You,
     }
 }
@@ -379,6 +381,104 @@ pub fn needs_row_cuts(item: &NeedsYouItem, wide: bool) -> Vec<Cut> {
         cuts.push(Cut::Right);
     }
     cuts
+}
+
+/// The `KIND` cell for one merge refusal: the needs-you diamond
+/// beside the refusal title words.
+pub fn merge_refusal_kind_cell(ascii: bool) -> String {
+    let title = words::MERGE_REFUSED_TITLE;
+    let mark = match glyphs::glyph(kind_glyph_key(words::MERGE_REFUSED_KIND)) {
+        Some(glyph) if ascii => glyph.ascii,
+        Some(glyph) => glyph.unicode,
+        None => return title.to_string(),
+    };
+    format!("{mark} {title}")
+}
+
+/// The compact refused-for cell: the refusal age without its `ago`,
+/// or the empty-age dot with no reading.
+pub fn refusal_age_cell(age_s: Option<f64>, ascii: bool) -> String {
+    let Some(secs) = age_s else {
+        return if ascii {
+            crate::table::to_ascii(words::EMPTY_AGE)
+        } else {
+            words::EMPTY_AGE.to_string()
+        };
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return if ascii {
+            crate::table::to_ascii(words::EMPTY_AGE)
+        } else {
+            words::EMPTY_AGE.to_string()
+        };
+    };
+    let rounded = secs.round() as u64;
+    if rounded < 5 {
+        return words::JUST_NOW.to_string();
+    }
+    let (value, unit) = words::age_bucket(rounded);
+    words::duration_phrase(value, unit)
+}
+
+/// The merge-refusal row cells: `KIND`, `REF`, `TITLE`, `AGE`,
+/// plus an empty `NEXT STEP` at 120 columns so the row fits the
+/// Needs-you spec through the shared table code. `TITLE` names the
+/// refusing gate row with its count; `REF` names the refused pull
+/// request (the ticket ref the record carries).
+pub fn merge_refusal_cells(
+    reference: &str,
+    reason: &str,
+    age_s: Option<f64>,
+    count: Option<i64>,
+    ascii: bool,
+    wide: bool,
+) -> Vec<String> {
+    let reference = crate::render::clean(reference);
+    let reason = crate::render::clean(reason);
+    let title = crate::render::clean(&words::merge_refusal_title(&reason, count));
+    let mut cells = vec![
+        merge_refusal_kind_cell(ascii),
+        reference,
+        title,
+        refusal_age_cell(age_s, ascii),
+    ];
+    if wide {
+        cells.push(String::new());
+    }
+    cells
+}
+
+/// The per-row cuts for one merge refusal: the ref cuts left like
+/// every ticket ref, so the pull number survives; every other cell
+/// cuts right.
+pub fn merge_refusal_cuts(reference: &str, wide: bool) -> Vec<Cut> {
+    let reference = crate::render::clean(reference);
+    let ref_cut = if words::ticket_parts(&reference).is_some() {
+        Cut::Left
+    } else {
+        Cut::Right
+    };
+    let mut cuts = vec![Cut::Right, ref_cut, Cut::Right, Cut::Right];
+    if wide {
+        cuts.push(Cut::Right);
+    }
+    cuts
+}
+
+/// The per-cell tones for one merge refusal: the kind in the
+/// refusal tone, `REF` and `TITLE` in text, `AGE` and the empty
+/// `NEXT STEP` in text-2, like every other Needs-you row.
+pub fn merge_refusal_tones(wide: bool) -> Vec<Tone> {
+    let mut tones = vec![
+        kind_tone(words::MERGE_REFUSED_KIND),
+        Tone::Text,
+        Tone::Text,
+        Tone::Dim,
+    ];
+    if wide {
+        tones.push(Tone::Dim);
+    }
+    tones
 }
 
 /// The `STATUS` cell for one agent row: the glyph beside the

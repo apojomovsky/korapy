@@ -39,6 +39,32 @@ pub const NEEDS_YOU_KINDS: [(&str, &str); 7] = [
     ("doctor", "Doctor"),
 ];
 
+/// The merge-refusal kind key, owned by the snapshot `attention`
+/// panel (`merge_refusals` rows, schema 16): the brief kind is
+/// `merge-refused` on the server, and Home lists these rows under
+/// the same key. Kept out of `NEEDS_YOU_KINDS` (the web's table
+/// carries no such kind) so the web-words pin still holds.
+pub const MERGE_REFUSED_KIND: &str = "merge-refused";
+/// The merge-refusal kind title on Home: the title words for the
+/// refusal key, the way `kind_title` titles needs-you kinds.
+pub const MERGE_REFUSED_TITLE: &str = "Merge refused";
+/// The merge-refusals block heading stem on Home.
+pub const MERGE_REFUSALS_TITLE: &str = "Merge refusals";
+/// The merge-refusals block heading with its count.
+pub fn merge_refusals_heading(count: usize) -> String {
+    format!("{MERGE_REFUSALS_TITLE} ({count})")
+}
+/// The merge-refusal row title: the refusing gate row with the
+/// refusal count beside it, so both layouts name how often the
+/// gate has refused.
+pub fn merge_refusal_title(reason: &str, count: Option<i64>) -> String {
+    match count {
+        Some(n) if n > 1 => format!("{reason} ({n} refusals)"),
+        Some(1) => format!("{reason} (1 refusal)"),
+        _ => reason.to_string(),
+    }
+}
+
 /// The empty-list sentence plus the rest of the verdict sentence.
 pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you.";
 /// The chip line words.
