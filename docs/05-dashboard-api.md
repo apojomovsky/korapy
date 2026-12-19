@@ -533,7 +533,10 @@ The kinds, each from local evidence only, never a GitHub call:
   callers that pass them, though the snapshot stays offline and
   reads the body only)
   or the needs-decision label. The loop will not
-  start it; only the maintainer's answer moves it.
+  start it; only the maintainer's answer moves it. A stale
+  label-only maintainer answer with no Options block anywhere
+  revives as a label-sourced decision past the attention window;
+  its reason names the stale answer, since the label is gone.
 - `agent-lost`: a stale registry entry (the process is gone, no exit
   recorded). The `why` adds that the ticket is still claimed, so
   nothing else picks it up, when the store holds a claim for it.
