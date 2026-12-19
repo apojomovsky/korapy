@@ -4,11 +4,11 @@ Joins the ticket's plan row (the eligibility verdict and skip reason
 the dispatch pass would print), its store claim, its live agents, its
 newest session and its age, its latest review record, the merge gate
 rows and the last journal rows, each from its existing reader. The
-plan row runs the pulls-less plan gate but reads the default-branch
-status through the pass forge, like `drive --plan`, so a red default
-branch shows the same skip reason here; the claim, agents, session,
-review and journal read local state, and the merge rows stay
-unavailable without a merge read.
+plan row gates through the same pulls index as `drive --plan` and
+reads the default-branch status through the pass forge, so an open
+linked pull or a red default branch shows the same skip reason here;
+the claim, agents, session, review and journal read local state, and
+the merge rows stay unavailable without a merge read.
 
 Exit codes: 0 the ticket is known to at least one reader, 1 it is
 well-formed but no reader knows it, 4 usage (a bad repo or number,
@@ -455,9 +455,10 @@ class Seams:
     `setup` opens the store, loads the projects, their
     short-to-tracker pairs and the pass forge; each reader takes that
     setup plus the resolved spellings. `now` stamps every age. The
-    production plan row gates through the setup forge, like `--plan`;
-    the production merge reader still reports no rows: the merge
-    checks need their own read, which `why` never runs.
+    production plan row gates through the same pulls index and the
+    setup forge, like `--plan`; the production merge reader still
+    reports no rows: the merge checks need their own read, which
+    `why` never runs.
     """
 
     setup: Callable[[], Setup]
@@ -567,6 +568,14 @@ def _production_setup():
 
 def _production_plan_row(setup, trackers, number):
     inputs = setup.inputs
+    if not isinstance(inputs, dict):
+        raise SetupError("the plan gate could not run")
+    resolved = inputs.get("resolved", {})
+    if not isinstance(resolved, dict):
+        raise SetupError("the plan gate could not run")
+    index_for, problem = drive.production_pull_index(setup.registered or [], resolved)
+    if problem is not None:
+        raise SetupError(problem)
     out, err = io.StringIO(), io.StringIO()
     table, _problems, _calls, _limited, _branch, _branch_map, fatal = drive.plan_rows(
         setup.store,
@@ -597,6 +606,7 @@ def _production_plan_row(setup, trackers, number):
         unknown_passes=getattr(setup, "unknown_passes", 0),
         max_unknown_passes=getattr(setup, "max_unknown_passes", None),
         worker_resumes=inputs.get("worker_resumes"),
+        index_for=index_for,
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()

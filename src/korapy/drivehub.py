@@ -852,9 +852,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 return drive.USAGE
             # The plan lists pulls read-only through the same per-repo
             # trackers as the claiming pass, so its rows gate on the
-            # same open-pull check instead of deciding on less.
+            # same open-pull check instead of deciding on less. No
+            # store: the listing revalidates against a pass-local
+            # memory etag map, so the plan changes nothing.
             index_for, problem = drive.production_pull_index(
-                registered, inputs["resolved"], git=syncli.git, store=store
+                registered, inputs["resolved"], git=syncli.git
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
