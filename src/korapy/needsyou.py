@@ -343,7 +343,10 @@ def _decision_items(decisions, urls=None):
             )
             why = f"An Options block asks for a decision: {count} {word}{rec}."
         else:
-            why = "The needs-decision label asks for a decision; the loop will not start it."
+            if entry.get("revived") is True:
+                why = "A stale maintainer answer needs attention again; the needs-decision label is gone."
+            else:
+                why = "The needs-decision label asks for a decision; the loop will not start it."
             options = []
         problems = entry.get("options_problems")
         if not isinstance(problems, list):
@@ -809,7 +812,10 @@ def gather(
     moment it is answered. A stale label-only free-text answer with
     no Options block anywhere revives as a label decision once it
     ages past the window, so it lists for attention again instead
-    of nowhere. With `comments_for` None no answer is ever
+    of nowhere. The revived row keeps `source` as `label` for shape
+    compatibility but records `revived` as true, so the item reason
+    names the stale answer instead of the gone label. With
+    `comments_for` None no answer is ever
     on file: every decision lists as before, and no answered ticket
     ages into attention on that path (the snapshot stays offline and
     never reads comments). With neither setting every decision lists
@@ -870,6 +876,7 @@ def gather(
             source = "options"
         elif _NEEDS_DECISION in labels:
             source = "label"
+        revived = False
         if source is None:
             # A stale label-only free-text answer carries no Options
             # block and no label, so it has no source yet: revive it
@@ -887,6 +894,7 @@ def gather(
                         )
                         if stale:
                             source = "label"
+                            revived = True
             if source is None:
                 continue
         if now is not None and answered_max_age_s is not None and _NEEDS_DECISION not in labels:
@@ -913,6 +921,7 @@ def gather(
                 "options": options,
                 "options_problems": problems,
                 "labels": [label for label in labels if isinstance(label, str)],
+                "revived": revived,
             }
         )
     decisions.sort(key=lambda entry: (entry["project"] or "", entry["repo"], entry["number"]))
