@@ -1142,7 +1142,11 @@ class GatherScaling(GatherWiring):
     statements (one bulk listing, one claims read), never a statement
     per ticket, and the statement count stays flat as the board grows,
     so slow, fast and loaded machines agree without a wall-clock
-    bound.
+    bound. The per-row Python work is counted too: one row build per
+    listed row and flat record-seam calls, so a per-ticket follow-up
+    with no SQL still moves a counter. Only the cost inside one row
+    build stays out of reach: that is straight-line per-row code,
+    covered by inspection rather than a counter.
     """
 
     def seed_board(self, count):
@@ -1165,17 +1169,29 @@ class GatherScaling(GatherWiring):
                 )
 
     def counted_gather_build(self, store):
+        from unittest import mock
+
         from korapy import tickets
 
         seen = []
         store._conn.set_trace_callback(seen.append)
         try:
-            found = tickets.gather(now=T0, drive_view={}, store=store)
-            rows = tickets.build_section(now=T0, **found)
+            with (
+                mock.patch.object(tickets, "decide", wraps=tickets.decide) as decide_spy,
+                mock.patch.object(
+                    reviewrecord, "all_records", wraps=reviewrecord.all_records
+                ) as records_spy,
+                mock.patch.object(
+                    reviewrecord, "local_repo", wraps=reviewrecord.local_repo
+                ) as repo_spy,
+            ):
+                found = tickets.gather(now=T0, drive_view={}, store=store)
+                rows = tickets.build_section(now=T0, **found)
         finally:
             store._conn.set_trace_callback(None)
         selects = len([text for text in seen if text.lstrip().upper().startswith("SELECT")])
-        return rows, selects
+        record_calls = records_spy.call_count + repo_spy.call_count
+        return rows, selects, decide_spy.call_count, record_calls
 
     def test_two_thousand_tickets_cost_a_fixed_few_statements(self):
         import os
@@ -1188,9 +1204,10 @@ class GatherScaling(GatherWiring):
         self.write_project("proj-a", "repo-a")
         self.seed_board(2000)
         with board.open_store() as store:
-            rows, selects = self.counted_gather_build(store)
+            rows, selects, decides, _ = self.counted_gather_build(store)
         self.assertEqual(len(rows), 2000)
         self.assertLessEqual(selects, 12)
+        self.assertEqual(decides, len(rows))
 
     def test_statement_count_stays_flat_with_the_board(self):
         import os
@@ -1201,11 +1218,13 @@ class GatherScaling(GatherWiring):
         self.write_project("proj-a", "repo-a")
         self.seed_board(200)
         with board.open_store() as store:
-            small_rows, small_selects = self.counted_gather_build(store)
+            small_rows, small_selects, small_decides, small_records = self.counted_gather_build(
+                store
+            )
         self.assertEqual(len(small_rows), 200)
         self.seed_board(2000)
         with board.open_store() as store:
-            big_rows, big_selects = self.counted_gather_build(store)
+            big_rows, big_selects, big_decides, big_records = self.counted_gather_build(store)
         self.assertEqual(len(big_rows), 2000)
         # Ten times the tickets, the same statements: the bulk reads
         # above cost one listing plus one claims read at any board
@@ -1214,6 +1233,14 @@ class GatherScaling(GatherWiring):
         # parallel matrix legs on a loaded host agree.
         self.assertLessEqual(small_selects, 12)
         self.assertLessEqual(big_selects, small_selects)
+        # Ten times the tickets, one row build per listed row and no
+        # new record-seam calls: a per-ticket follow-up inside the row
+        # builder would multiply the decide calls instead of tracking
+        # the row count, and per-ticket record matching with no SQL
+        # would read in the record seams instead of the statements.
+        self.assertEqual(small_decides, len(small_rows))
+        self.assertEqual(big_decides, len(big_rows))
+        self.assertLessEqual(big_records, small_records)
 
 
 if __name__ == "__main__":
