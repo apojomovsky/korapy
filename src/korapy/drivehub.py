@@ -850,8 +850,20 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if backfill_problem is not None:
                 print(f"korapy drive: {backfill_problem}", file=sys.stderr)
                 return drive.USAGE
+            # The plan lists pulls read-only through the same per-repo
+            # trackers as the claiming pass, so its rows gate on the
+            # same open-pull check instead of deciding on less. No
+            # store: the listing revalidates against a pass-local
+            # memory etag map, so the plan changes nothing.
+            index_for, problem = drive.production_pull_index(
+                registered, inputs["resolved"], git=syncli.git
+            )
+            if problem is not None:
+                print(f"korapy drive: {problem}", file=sys.stderr)
+                return drive.USAGE
             return drive.run_pass(
                 plan=True,
+                index_for=index_for,
                 store=store,
                 lock_path=drive.lock_path(),
                 out=sys.stdout,

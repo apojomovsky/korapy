@@ -21,6 +21,7 @@ from korapy import projects as projects_mod
 from korapy import why
 from tests import support
 from tests.test_drive_branch_green import FakeBranchForge
+from tests.test_tracker import FakeTracker, reading
 
 
 def stored(path, items):
@@ -682,8 +683,9 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
 
     The hermetic pass below reads the ops root and the board store from
     temporary directories with every host read faked, exactly like the
-    `--plan` tests; the only GitHub reader is the injected branch-green
-    double, so a red default branch must refuse the startable ticket.
+    `--plan` tests; the pulls seam is faked with no index and the only
+    GitHub reader is the injected branch-green double, so a red
+    default branch must refuse the startable ticket.
     """
 
     def setUp(self):
@@ -736,7 +738,8 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
 
     def test_red_branch_names_the_branch_green_reason(self):
         forge = FakeBranchForge(red={"acme/app"})
-        found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
+        with mock.patch.object(drive, "production_pull_index", return_value=(None, None)):
+            found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual(found["verdict"], "skip")
@@ -745,12 +748,94 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
 
     def test_green_branch_leaves_the_startable_ticket_alone(self):
         forge = FakeBranchForge(green={"acme/app"})
-        found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
+        with mock.patch.object(drive, "production_pull_index", return_value=(None, None)):
+            found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual(found["verdict"], "start")
         self.assertEqual(forge.calls, ["acme/app"])
 
+
+class ProductionPlanRowOpenPrTest(unittest.TestCase):
+    """`why` refuses a fresh start on a ticket with an open linked pull.
+
+    The hermetic pass below seeds one open ticket with no review
+    record and threads a fake pulls index carrying one open pull, so
+    the plan row must skip with the same open-pull reason the real
+    pass prints. A pulls-index problem surfaces as a setup error,
+    which `cmd_why` maps to exit 4 like `drive --plan`.
+    """
+
+    def setUp(self):
+        self.tmp = support.tmp_dir(self, "korapy-why-open-pr-")
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        os.makedirs(self.ops)
+        self.store = stored(os.path.join(self.state, "board.sqlite"), [("acme/app", 7, "open")])
+        self.addCleanup(self.store.close)
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n')
+        policy = os.path.join(self.ops, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("acme/app", 7, "start")]))
+        self.project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=self.ops,
+            eligibility=policy + ":eligible",
+        )
+        env_patch = mock.patch.dict(
+            os.environ, {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        units_patch = mock.patch("korapy.units.list_units", return_value=[])
+        units_patch.start()
+        self.addCleanup(units_patch.stop)
+
+    def setup_with(self):
+        return why.Setup(
+            store=self.store,
+            registered=[self.project],
+            pairs=[("app", "acme/app")],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": frozenset(),
+                "held_worktrees": {},
+                "repo_map": {"blue": {"app": "acme/app"}},
+                "review_reader": None,
+                "driven": {"blue": ["acme/app"]},
+                "resolved": {},
+            },
+            forge=None,
+        )
+
+    def test_open_pull_refuses_the_fresh_start(self):
+        fake = FakeTracker([reading(repo="acme/app", number=7, updated_at=1900.0)])
+        fake.index["acme/app"] = {7: [reading(repo="acme/app", number=9, kind="pr")]}
+        index_for = drive.pulls_index_for(lambda repo: fake)
+        with mock.patch.object(drive, "production_pull_index", return_value=(index_for, None)):
+            found = why._production_plan_row(self.setup_with(), ["acme/app"], 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "skip")
+        self.assertIn("pull #9 is open, not a fresh start", found["reason"])
+
+    def test_pull_index_problem_is_a_setup_error(self):
+        with mock.patch.object(
+            drive, "production_pull_index", return_value=(None, "test pulls problem")
+        ):
+            with self.assertRaises(why.SetupError) as ctx:
+                why._production_plan_row(self.setup_with(), ["acme/app"], 7)
+        self.assertIn("test pulls problem", str(ctx.exception))
+
+
+class ProductionSetupForgeTest(unittest.TestCase):
     def test_production_setup_threads_the_pass_forge(self):
         store = mock.Mock()
         inputs = {"registered": [], "repo_map": {}}
@@ -843,9 +928,10 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
 
     The store, host config, project registry and ops root are real
     files in temporary directories; the seeded row stands for
-    tracker-synced state (`--plan` never contacts a tracker). The
-    systemd seam reads empty, the branch gate reads green, and the
-    load gate reads quiet, so the hermetic pass starts the candidate.
+    tracker-synced state (the pulls seam is faked with no index, so
+    the hermetic pass lists nothing). The systemd seam reads empty,
+    the branch gate reads green, and the load gate reads quiet, so
+    the hermetic pass starts the candidate.
     The JSON document stays on stdout while the sync-order line stays
     on stderr, so a future edit moving the note onto stdout (or
     dropping the `as_json` thread-through) fails here instead of
@@ -907,6 +993,7 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
         with (
             mock.patch.object(drive.sys, "stdout", out),
             mock.patch.object(drive.sys, "stderr", err),
+            mock.patch.object(drive, "production_pull_index", return_value=(None, None)),
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=True, drive_verb=None))
         self.assertEqual(code, 0)

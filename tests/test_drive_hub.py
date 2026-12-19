@@ -1165,8 +1165,9 @@ class CmdDriveHubBuildTest(unittest.TestCase):
 
     The store, host config, project registry and ops root are real
     files in temporary directories; the seeded rows stand for
-    tracker-synced state (`--plan` never contacts a tracker). The
-    systemd seam reads empty through a stubbed `units.list_units`,
+    tracker-synced state (the pulls seam is faked with no index, so
+    the hermetic plan lists nothing). The systemd seam reads empty
+    through a stubbed `units.list_units`,
     and agent state reads empty from the fresh temp state dir. With
     no hub configured no hub client is ever built; with `hub.url`
     set the plan still makes zero hub calls, while the claiming pass
@@ -1232,6 +1233,12 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         )
         quiet.start()
         self.addCleanup(quiet.stop)
+        # Ticket 2305: production `--plan` lists pulls through
+        # `production_pull_index`; these hermetic tests fake that seam
+        # with no index so the plan lists nothing, like before.
+        pulls_patch = mock.patch.object(drive, "production_pull_index", return_value=(None, None))
+        pulls_patch.start()
+        self.addCleanup(pulls_patch.stop)
 
     def run_plan(self):
         out, err = io.StringIO(), io.StringIO()

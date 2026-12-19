@@ -1021,7 +1021,12 @@ class WhyDrainTest(unittest.TestCase):
         )
 
     def test_why_names_the_waiting_ticket_for_a_drained_low(self):
-        found = self.why_mod._production_plan_row(self.setup_with(), ["acme/app"], 13)
+        from unittest import mock as _mock
+
+        from korapy import drive as _drive
+
+        with _mock.patch.object(_drive, "production_pull_index", return_value=(None, None)):
+            found = self.why_mod._production_plan_row(self.setup_with(), ["acme/app"], 13)
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual(found["verdict"], "skip")
@@ -1029,7 +1034,12 @@ class WhyDrainTest(unittest.TestCase):
         self.assertIn("priority `high` waiting", found["reason"])
 
     def test_why_keeps_the_limit_reason_for_the_waiter(self):
-        found = self.why_mod._production_plan_row(self.setup_with(), ["acme/app"], 12)
+        from unittest import mock as _mock
+
+        from korapy import drive as _drive
+
+        with _mock.patch.object(_drive, "production_pull_index", return_value=(None, None)):
+            found = self.why_mod._production_plan_row(self.setup_with(), ["acme/app"], 12)
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual(found["verdict"], "skip")

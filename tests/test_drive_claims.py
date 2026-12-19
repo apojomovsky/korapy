@@ -377,7 +377,12 @@ class ClaimLaunchTest(unittest.TestCase):
             launcher=launcher,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(fake.calls, [])
+        # Ticket 2305: the plan lists pulls read-only through the same
+        # index as the claiming pass, so it may read but never writes.
+        self.assertEqual(
+            [call for call in fake.calls if call[0] != "pulls_index"],
+            [],
+        )
         self.assertEqual(launcher.calls, [])
         store.close()
         with open(self.db, "rb") as handle:
