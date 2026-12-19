@@ -118,10 +118,12 @@ pub struct MergeRefusal {
     pub count: Option<i64>,
 }
 
-/// The stale merge refusals in snapshot order. Malformed rows never
-/// list; an unreadable panel (`unknown`, a missing key, a torn
-/// record) lists nothing, never a guess, so a snapshot with no
-/// stale refusals renders no row and no empty heading.
+/// The stale merge refusals in snapshot order: the TUI never
+/// re-sorts, so the rows read exactly as the snapshot sends them.
+/// Malformed rows never list; an unreadable panel (`unknown`, a
+/// missing key, a torn record) lists nothing, never a guess, so a
+/// snapshot with no stale refusals renders no row and no empty
+/// heading.
 pub fn merge_refusals(snapshot: &Snapshot) -> Vec<MergeRefusal> {
     let Some(panel) = snapshot.attention.as_ref() else {
         return Vec::new();
@@ -163,7 +165,6 @@ pub fn merge_refusals(snapshot: &Snapshot) -> Vec<MergeRefusal> {
             count,
         });
     }
-    found.sort_by(|left, right| left.ref_str.cmp(&right.ref_str));
     found
 }
 
@@ -428,18 +429,14 @@ fn need_lines_narrow(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> Vec<
 /// The refused-for age for one plain refusal head: the duration
 /// with its `ago`, or `not reported` with no reading.
 fn refusal_head_age(age_s: Option<f64>) -> String {
-    let Some(secs) = age_s else {
-        return words::NOT_REPORTED.to_string();
-    };
-    if !secs.is_finite() || secs < 0.0 {
-        return words::NOT_REPORTED.to_string();
+    match words::refused_for(age_s) {
+        words::RefusedFor::Missing => words::NOT_REPORTED.to_string(),
+        words::RefusedFor::JustNow => words::JUST_NOW.to_string(),
+        words::RefusedFor::Secs(rounded) => {
+            let (value, unit) = words::age_bucket(rounded);
+            words::age_phrase(value, unit)
+        }
     }
-    let rounded = secs.round() as u64;
-    if rounded < 5 {
-        return words::JUST_NOW.to_string();
-    }
-    let (value, unit) = words::age_bucket(rounded);
-    words::age_phrase(value, unit)
 }
 
 /// The head line for one stale merge refusal: glyph, kind title,
@@ -11042,9 +11039,12 @@ mod tests {
             })
         }
         fn screen(doc: &Snapshot, width: u16) -> String {
+            screen_with(doc, width, 40)
+        }
+        fn screen_with(doc: &Snapshot, width: u16, height: u16) -> String {
             let state = HomeState {
                 view_width: width as usize,
-                view_height: 40,
+                view_height: height as usize,
                 ..HomeState::default()
             };
             home_frame(
@@ -11054,7 +11054,7 @@ mod tests {
                 0,
                 crate::render::Outage::Live { read_s: None },
                 width,
-                40,
+                height,
                 false,
                 &[],
                 "",
@@ -11137,5 +11137,68 @@ mod tests {
                 "width {width}: malformed rows never list, got {shown:?}"
             );
         }
+        // Plain pane: the same rows read through `home_needs_block`,
+        // which the buffer renderer draws, with the head age phrase.
+        fn plain(doc: &Snapshot) -> String {
+            home_needs_block(&HomeState::default(), doc, None, false, false).join("\n")
+        }
+        let none = fixture_doc();
+        assert!(
+            !plain(&none).contains("Merge refus"),
+            "plain: no refusal reads with none, got {:?}",
+            plain(&none)
+        );
+        let one = doc_with(vec![refusal("repo-a#9", "tests+checks", 7200.0, 8)]);
+        let shown = plain(&one);
+        assert!(
+            shown.contains("Merge refusals (1)"),
+            "plain: the heading names its count, got {shown:?}"
+        );
+        assert!(
+            shown.contains("repo-a#9") && shown.contains("tests+checks"),
+            "plain: the ref and reason read, got {shown:?}"
+        );
+        assert!(
+            shown.contains("2h ago"),
+            "plain: the refused-for age reads, got {shown:?}"
+        );
+        let two = doc_with(vec![
+            refusal("repo-a#9", "tests+checks", 7200.0, 8),
+            refusal("repo-b#12", "review", 3700.0, 2),
+        ]);
+        let shown = plain(&two);
+        assert!(
+            shown.contains("Merge refusals (2)"),
+            "plain: the heading names both rows, got {shown:?}"
+        );
+        assert!(
+            shown.contains("repo-a#9") && shown.contains("repo-b#12"),
+            "plain: every refused PR reads, got {shown:?}"
+        );
+        // Narrow frame: below 60 columns the plain rows read through
+        // `needs_body` in narrow mode, one refusal over two lines.
+        // The taller frame fits the whole Needs-you list, so the
+        // foot refusals never window away.
+        let shown = screen_with(&one, 50, 80);
+        assert!(
+            shown.contains("Merge refusals (1)") && shown.contains("repo-a#9"),
+            "width 50: the refusal reads, got {shown:?}"
+        );
+        assert!(
+            shown.contains("2h ago"),
+            "width 50: the refused-for age reads, got {shown:?}"
+        );
+        let shown = screen_with(&two, 50, 80);
+        assert!(
+            shown.contains("Merge refusals (2)")
+                && shown.contains("repo-a#9")
+                && shown.contains("repo-b#12"),
+            "width 50: every refused PR reads, got {shown:?}"
+        );
+        let shown = screen_with(&none, 50, 80);
+        assert!(
+            !shown.contains("Merge refus"),
+            "width 50: no refusal reads with none, got {shown:?}"
+        );
     }
 }

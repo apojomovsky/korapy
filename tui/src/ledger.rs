@@ -398,26 +398,20 @@ pub fn merge_refusal_kind_cell(ascii: bool) -> String {
 /// The compact refused-for cell: the refusal age without its `ago`,
 /// or the empty-age dot with no reading.
 pub fn refusal_age_cell(age_s: Option<f64>, ascii: bool) -> String {
-    let Some(secs) = age_s else {
-        return if ascii {
-            crate::table::to_ascii(words::EMPTY_AGE)
-        } else {
-            words::EMPTY_AGE.to_string()
-        };
-    };
-    if !secs.is_finite() || secs < 0.0 {
-        return if ascii {
-            crate::table::to_ascii(words::EMPTY_AGE)
-        } else {
-            words::EMPTY_AGE.to_string()
-        };
-    };
-    let rounded = secs.round() as u64;
-    if rounded < 5 {
-        return words::JUST_NOW.to_string();
+    match words::refused_for(age_s) {
+        words::RefusedFor::Missing => {
+            if ascii {
+                crate::table::to_ascii(words::EMPTY_AGE)
+            } else {
+                words::EMPTY_AGE.to_string()
+            }
+        }
+        words::RefusedFor::JustNow => words::JUST_NOW.to_string(),
+        words::RefusedFor::Secs(rounded) => {
+            let (value, unit) = words::age_bucket(rounded);
+            words::duration_phrase(value, unit)
+        }
     }
-    let (value, unit) = words::age_bucket(rounded);
-    words::duration_phrase(value, unit)
 }
 
 /// The merge-refusal row cells: `KIND`, `REF`, `TITLE`, `AGE`,

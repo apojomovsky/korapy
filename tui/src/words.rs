@@ -919,6 +919,36 @@ pub fn duration_phrase(secs: u64, unit: &str) -> String {
     format!("{secs}{unit}")
 }
 
+/// The guarded refused-for age: no reading, just now, or rounded
+/// seconds past the just-now cutoff. Both refusal layouts share
+/// this guard and cutoff, so the plain head and the ledger cell
+/// never diverge; each call site keeps only its phrase shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedFor {
+    /// No reading: missing, non-finite or negative.
+    Missing,
+    /// Under five seconds.
+    JustNow,
+    /// Rounded seconds at or past the cutoff.
+    Secs(u64),
+}
+
+/// The one refused-for rule: finite and non-negative seconds round
+/// to whole seconds, under five reads just now.
+pub fn refused_for(age_s: Option<f64>) -> RefusedFor {
+    let Some(secs) = age_s else {
+        return RefusedFor::Missing;
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return RefusedFor::Missing;
+    }
+    let rounded = secs.round() as u64;
+    if rounded < 5 {
+        return RefusedFor::JustNow;
+    }
+    RefusedFor::Secs(rounded)
+}
+
 /// The rest of the verdict sentence past its `Nothing needs you.`
 /// lead, mirroring the web's
 /// `sentence.replace(/^Nothing needs you\.?\s*/, "")`: the lead with
