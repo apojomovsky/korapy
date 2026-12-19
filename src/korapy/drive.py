@@ -2264,9 +2264,10 @@ def gate(
     verdict the real pass would print. Every input is plain data or an
     injected seam (`read_labels`); nothing is launched,
     claimed or written. With no pulls on the row the linked-pull check
-    reads the recorded board review instead, which is what `--plan`
-    builds: it never contacts the tracker, so a card the board shows
-    in review at last sync still refuses a fresh start. A finished
+    reads the recorded board review instead, which is what a
+    pulls-less `--plan` builds: without a pulls index it contacts no
+    tracker, so a card the board shows in review at last sync still
+    refuses a fresh start. A finished
     worker whose newest entry ended `failed` or `timed-out` never
     hands to a reviewer: the row diverts to a worker `resume` with
     the failure named (`worker_resumes`, `drive.worker_resume_max`
@@ -4476,8 +4477,8 @@ def board_review_keys(store, items):
     keeps the recorded Status verdict outside the items, and
     `status_set_of` is its one resolver for it. A card whose recorded
     derived state is `review` carried an open linked pull at the last
-    sync, so a pulls-less pass (a plan, which never contacts the
-    tracker) still refuses a fresh start on it instead of starting
+    sync, so a pulls-less plan (one with no pulls index, which lists
+    nothing) still refuses a fresh start on it instead of starting
     blind. Any other recorded state, or no record, maps to False. A
     store failure raises, and the caller fails the pass instead of
     gating blind.
@@ -4802,10 +4803,11 @@ def _gate_all(
     feeds the gate's fix-round threshold; `fix_threshold` (None reads
     the `drive.fix_round_threshold` host setting) is the lowest finding
     severity that still opens a fix round; `index_for` (None builds
-    rows with no pulls, which is what `--plan` does: it never contacts
-    the tracker) feeds the pass's one linked-pull map, which the
-    eligibility rows and the gate rows share, so the policies and the
-    gate read the same row pulls with no second lookup.
+    rows with no pulls, which is what a pulls-less `--plan` does: with
+    no pulls index it lists nothing) feeds the pass's one linked-pull
+    map, which the eligibility rows and the gate rows share, so the
+    policies and the gate read the same row pulls with no second
+    lookup.
     `claims_by_key` ({(repo, number): claim start} from `claim_starts`,
     None reads every row as unclaimed) scopes the merged-pull check to
     merges newer than the claim start, and bounds the closed-pull
@@ -4816,8 +4818,9 @@ def _gate_all(
     `review_by_key` ({(repo, number): recorded in review}
     from `board_review_keys`, None reads every row as no recorded
     review) carries the board's stored Status verdict onto the rows,
-    so a pulls-less pass (a plan, which never contacts the tracker)
-    still refuses a fresh start on a card the board shows in review.
+    so a pulls-less plan (one with no pulls index, which lists
+    nothing) still refuses a fresh start on a card the board shows
+    in review.
     The dependency block resolves every stored
     `blocked_by` ref against the same rows the gate reads, so a
     blocked ticket skips with its blocker named and `--plan` shows
@@ -5391,13 +5394,20 @@ def plan_rows(
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
+    index_for=None,
+    pulls_max_calls=None,
 ):
     """The read-only plan's candidate table, without printing it.
 
     The same join and gate `_pass` prints: `(table, problems,
     pulls_calls, pulls_limited, branch_calls, branch_map, None)`, or
     `(None, [], 0, False, 0, None, fatal)` when the pass cannot
-    proceed. `branch_map` is the effective default-branch gate map
+    proceed. `index_for` feeds the pass's one linked-pull map, shared
+    with the claiming pass through `pulls_index_for`, so the plan
+    applies the same open-pull check instead of deciding on less;
+    with none every row reads empty pulls and the summary counts zero
+    pulls calls. `pulls_max_calls` caps the listing calls the same
+    way. `branch_map` is the effective default-branch gate map
     (the input `branch_green`, or the map the pass just read), so
     `_pass` can print the summary's one reading line. `out` carries the
     missing-record log lines callers discard or keep; the table
@@ -5510,6 +5520,8 @@ def plan_rows(
         worker_resumes=worker_resumes,
         worker_resume_max=worker_resume_max,
         worker_resume_backoff_s=worker_resume_backoff_s,
+        index_for=index_for,
+        pulls_max_calls=pulls_max_calls,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -5566,6 +5578,8 @@ def _pass(
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
+    index_for=None,
+    pulls_max_calls=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -5588,10 +5602,14 @@ def _pass(
     reaches the lookup and prints no error line. Both passes also
     log each unheld finished reviewer (outcome `ok`) with no record
     once, naming the ticket and the reviewer, before the table, so a
-    kept claim never logs a line the gate did not skip on. The plan
-    never lists pull requests: every row reads empty pulls and the
-    summary counts zero pulls calls, so a dry run contacts no tracker.
-    `driven` ({project name: tracker repos it drives}, through the one
+    kept claim never logs a line the gate did not skip on. `index_for`
+    (None reads every row with empty pulls and counts zero pulls
+    calls) feeds the pass's one linked-pull map, shared with the
+    claiming pass through `pulls_index_for`, so the plan applies the
+    same open-pull check; listing is read-only, and the pass still
+    syncs, claims, launches and mirrors nothing. `pulls_max_calls`
+    caps the listing calls the same way. `driven` ({project name:
+    tracker repos it drives}, through the one
     `driven_repos` resolver; required, and an empty mapping drives
     nothing) keeps each project on its own repositories, and each
     project with a dropped row prints how many foreign rows it
@@ -5647,6 +5665,8 @@ def _pass(
         worker_resumes=worker_resumes,
         worker_resume_max=worker_resume_max,
         worker_resume_backoff_s=worker_resume_backoff_s,
+        index_for=index_for,
+        pulls_max_calls=pulls_max_calls,
     )
     if fatal is not None:
         return fatal
@@ -5758,6 +5778,49 @@ def production_operators(registered, git, *, resolved=None):
     if problem is not None:
         return None, problem
     return mapping, None
+
+
+def production_pull_index(registered, resolved, *, git=None, store=None):
+    """`(index_for, None)` over the pass's trackers, or `(None, problem)`.
+
+    The plan's read-only pulls listing through the same per-repo
+    trackers as the claiming pass, so the plan gates on the same
+    open-pull check instead of deciding on less. `resolved` maps each
+    registered root to its already-resolved entries (every root in
+    `registered` must have one); `git` is the local git seam (None
+    reads the host default) and `store` backs the etag map the
+    listing revalidates against (None keeps one pass-local memory
+    map). A root that does not resolve is the problem string naming
+    it. Building the trackers reads no tracker: the listing itself
+    happens later in the pass, read-only.
+    """
+    run = syncli.git if git is None else git
+    by_repo: dict = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError as err:
+            return None, str(err)
+        try:
+            root_entries = resolved[project.root]
+        except KeyError:
+            return None, f"project {project.name} has no resolved entries"
+        mapping, problem = trackers.production_trackers(
+            project.root,
+            list(root_entries),
+            git=run,
+            entries=root_entries,
+            etags=store,
+        )
+        if problem is not None:
+            return None, problem
+        for entry in mapping.values():
+            by_repo.setdefault(entry.tracker_repo, entry.tracker)
+
+    def plan_tracker_factory(repo, _by_repo=by_repo):
+        return _by_repo[repo]
+
+    return pulls_index_for(plan_tracker_factory), None
 
 
 def production_plan_inputs(*, now, git=None):
@@ -13996,11 +14059,13 @@ def run_pass(
     (reads only, like the registry); with none the threshold sees no
     records, exactly as before. Only rows in a repository the pass
     drives are read, so a foreign row never reaches the lookup and
-    prints no error line. `index_for` feeds the claiming pass's
-    one linked-pull map, which the eligibility rows and the gate rows
-    share; with none every row reads empty. `--plan` never takes it,
-    so a dry run contacts no tracker. `pulls_max_calls` caps the
-    listing calls (None reads the `drive.pulls_max_calls` host
+    prints no error line. `index_for` feeds the pass's one linked-pull
+    map, which the eligibility rows and the gate rows share; with none
+    every row reads empty. `--plan` takes it too when given (deriving
+    it from `tracker_factory` when that is given instead), so the
+    plan lists pulls read-only and gates on the same open-pull check;
+    without either, a dry run lists nothing. `pulls_max_calls` caps
+    the listing calls (None reads the `drive.pulls_max_calls` host
     setting); a capped pass prints "pulls lookup limited" and refuses
     the unchecked starts. `rest_budget` (None spends uncapped and
     prints nothing) caps the pass's REST calls through its trackers;
@@ -14163,6 +14228,12 @@ def run_pass(
         else:
             recorded = 0
         unknown_passes = next_unknown_streak(recorded, load_per_cpu)
+        if index_for is None and tracker_factory is not None:
+            # The plan reads the same linked-pull map as the claiming
+            # pass through the one `pulls_index_for` resolver, so its
+            # rows gate on the same open-pull check; without a tracker
+            # factory the rows read empty pulls, exactly as before.
+            index_for = pulls_index_for(tracker_factory)
         return _pass(
             store,
             out,
@@ -14193,6 +14264,8 @@ def run_pass(
             backfill_config=backfill_config,
             backfill_day_path=backfill_day_path,
             backfill_today=backfill_today,
+            index_for=index_for,
+            pulls_max_calls=pulls_max_calls,
             **args,
         )
     try:

@@ -122,18 +122,59 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
         self.assertNotIn("unclaimed, fresh start", out)
         self.assertIn("pulls calls 1", out)
 
-    def test_plan_prints_start_with_no_pulls_calls_for_unclaimed_ticket(self):
-        # The plan half of the symptom-2 divergence: plan rows carry no
-        # pulls by design, so this prints start; the claiming pass on
-        # the same ticket shape refuses, pinned by
-        # test_released_claim_with_open_pr_is_refused_never_a_fresh_start.
+    def test_plan_with_open_pr_refuses_never_a_fresh_start(self):
+        # Ticket 2305: the plan view applies the same open-pull check
+        # as the real pass through the same pulls index, so it skips
+        # instead of printing a fresh start with "pulls calls 0".
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)
         out, err = io.StringIO(), io.StringIO()
-        code = drive_pass(store, self.lock, out, err, plan=True, found=[basic_project()])
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=[basic_project()],
+            fake_tracker=open_pr_tracker(),
+        )
         self.assertEqual(code, 0)
-        self.assertIn("unclaimed, fresh start", out.getvalue())
-        self.assertIn("pulls calls 0", out.getvalue())
+        self.assertIn("pull #9 is open, not a fresh start", out.getvalue())
+        self.assertNotIn("unclaimed, fresh start", out.getvalue())
+        self.assertNotIn("pulls calls 0", out.getvalue())
+        self.assertIn("pulls calls 1", out.getvalue())
+
+    def test_plan_and_claiming_agree_on_skipping_open_pr(self):
+        # Ticket 2305: one ticket with an open pull request gates as
+        # skipped in both the plan view and the claiming pass.
+        plan_store = stored(os.path.join(self.tmp.name, "plan.sqlite"), [(REPO, 7, "open")])
+        self.addCleanup(plan_store.close)
+        fake = open_pr_tracker()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            plan_store,
+            self.lock,
+            out,
+            err,
+            plan=True,
+            found=[basic_project()],
+            index_for=drive.pulls_index_for(lambda repo: fake),
+        )
+        plan_text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("pull #9 is open, not a fresh start", plan_text)
+        self.assertNotIn("unclaimed, fresh start", plan_text)
+        self.assertNotIn("pulls calls 0", plan_text)
+        self.assertIn("pulls calls 1", plan_text)
+
+        claim_store = stored(os.path.join(self.tmp.name, "claim.sqlite"), [(REPO, 7, "open")])
+        self.addCleanup(claim_store.close)
+        launcher = FakeLauncher()
+        code, real_text, _ = self.run_open_pr(claim_store, fake, launcher)
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("pull #9 is open, not a fresh start", real_text)
+        self.assertNotIn("unclaimed, fresh start", real_text)
 
     def test_approving_record_with_green_checks_reaches_the_merge(self):
         store = stored(self.db, [(REPO, 7, "open")])

@@ -1527,6 +1527,7 @@ class BackfillWiringTest(unittest.TestCase):
             ),
             mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2, 3)),
             mock.patch.object(drivehub, "in_pass_forge", return_value=mock.MagicMock()),
+            mock.patch.object(drive, "production_pull_index", return_value=(None, None)),
             mock.patch.object(drive, "ordered_projects", return_value=["p"]),
             mock.patch.object(
                 drive, "backfill_config_for_pass", return_value=(config, None)
@@ -1557,6 +1558,7 @@ class BackfillWiringTest(unittest.TestCase):
                 "production_plan_inputs",
                 return_value=(self.plan_inputs(registered, driven), None, None),
             ),
+            mock.patch.object(drive, "production_pull_index", return_value=(None, None)),
             mock.patch.object(
                 drive, "backfill_config_for_pass", return_value=(None, "test disagreement")
             ) as for_pass,

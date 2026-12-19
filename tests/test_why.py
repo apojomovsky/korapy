@@ -843,9 +843,10 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
 
     The store, host config, project registry and ops root are real
     files in temporary directories; the seeded row stands for
-    tracker-synced state (`--plan` never contacts a tracker). The
-    systemd seam reads empty, the branch gate reads green, and the
-    load gate reads quiet, so the hermetic pass starts the candidate.
+    tracker-synced state (the pulls seam is faked with no index, so
+    the hermetic pass lists nothing). The systemd seam reads empty,
+    the branch gate reads green, and the load gate reads quiet, so
+    the hermetic pass starts the candidate.
     The JSON document stays on stdout while the sync-order line stays
     on stderr, so a future edit moving the note onto stdout (or
     dropping the `as_json` thread-through) fails here instead of
@@ -907,6 +908,7 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
         with (
             mock.patch.object(drive.sys, "stdout", out),
             mock.patch.object(drive.sys, "stderr", err),
+            mock.patch.object(drive, "production_pull_index", return_value=(None, None)),
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=True, drive_verb=None))
         self.assertEqual(code, 0)
