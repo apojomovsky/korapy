@@ -1006,8 +1006,11 @@ test compares its keys with the web's words table
 `NEEDS_YOU_KINDS`, plus the Home and shell sentences). Reused
 from the web, unchanged:
 
-- Agent statuses: `running` (output within the quiet threshold),
-  `quiet` (no output for a while, still present), `lost`
+- Agent statuses: `running` (output within the quiet threshold:
+  a heartbeat newer than the bound, a command fact on a live row,
+  or a transcript event newer than the bound on a live unit),
+  `quiet` (a live unit with a stale heartbeat, no command fact, and
+  no transcript event newer than the bound, still present), `lost`
   (process gone, no exit recorded), `failed` (exited with an
   error or timed out), `ended` (exited cleanly). The word comes
   from the server (T0); the TUI prints it beside its glyph and

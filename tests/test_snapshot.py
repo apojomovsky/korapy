@@ -1011,6 +1011,67 @@ class SectionErrors(unittest.TestCase):
                 )
 
 
+class DefaultTranscriptAges(unittest.TestCase):
+    """Ticket 2313: the transcript-age join wires registry rows to mtimes."""
+
+    def join(self, rows, times, **overrides):
+        params = {"registry_view": rows, "now": T0, "host": HOST}
+        params.update(overrides)
+        calls = []
+
+        def fake(repo, number, role=None):
+            calls.append((repo, number, role))
+            if (repo, number) == ("bad", 1):
+                raise OSError("unreadable session")
+            return times.get((repo, number))
+
+        with mock.patch("korapy.peek.latest_transcript_at", side_effect=fake):
+            return snapshot.default_transcript_ages(**params), calls
+
+    def test_live_and_stale_rows_join_by_agent_id(self):
+        rows = view(
+            (entry("s1", repo="app", number=7, age=10), "live"),
+            (entry("s2", repo="app", number=8, age=700), "stale"),
+        )
+        got, _calls = self.join(rows, {("app", 7): T0 - 10, ("app", 8): T0 - 20})
+        self.assertEqual(got, {"s1": 10.0, "s2": 20.0})
+
+    def test_finished_foreign_and_ticketless_rows_stay_absent(self):
+        foreign = entry("f2", repo="app", number=8, age=700)
+        foreign["host"] = "host-2"
+        rows = view(
+            (entry("f1", state="finished", repo="app", number=7, age=700), "finished"),
+            (foreign, "stale"),
+            (entry("f3", repo=None, age=700), "stale"),
+        )
+        got, calls = self.join(rows, {("app", 7): T0 - 10, ("app", 8): T0 - 10})
+        self.assertEqual(got, {})
+        self.assertEqual(calls, [])
+
+    def test_role_skew_and_bad_sessions(self):
+        rows = view(
+            (entry("r1", repo="app", number=7, age=700, role="reviewer"), "stale"),
+            (entry("r2", repo="app", number=8, age=700), "stale"),
+            (entry("r3", repo="bad", number=1, age=700), "stale"),
+        )
+        got, calls = self.join(rows, {("app", 7): T0 + 30, ("app", 8): T0 - 10})
+        self.assertEqual(got, {"r1": 0.0, "r2": 10.0})
+        self.assertIn(("app", 7, "reviewer"), calls)
+
+    def test_registry_row_wins_over_unit_ticket(self):
+        rows = view((entry("u1", repo="app", number=7, age=10), "live"))
+        got, calls = self.join(
+            rows,
+            {("app", 7): T0 - 10, ("other", 9): T0 - 50},
+            unit_tickets={
+                "u1": {"repo": "other", "number": 9},
+                "u2": {"repo": "other", "number": 9},
+            },
+        )
+        self.assertEqual(got, {"u1": 10.0, "u2": 50.0})
+        self.assertIn(("other", 9, None), calls)
+
+
 class AgentStatusRow(unittest.TestCase):
     """Every agent row carries the one server-decided status word."""
 
@@ -1036,6 +1097,26 @@ class AgentStatusRow(unittest.TestCase):
         rows = view((entry("q1", age=700), "live"))
         doc = doc_of(registry_view=rows, stale_s=900)
         self.assertEqual(doc["agents"][0]["status"], "running")
+
+    def test_stale_row_with_fresh_transcript_reads_running(self):
+        """Ticket 2309: a stale heartbeat with fresh output runs."""
+        rows = view((entry("s1", repo="app", number=7, age=700), "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees={"s1": {"alive": True, "procs": []}},
+            transcript_ages={"s1": 10},
+        )
+        self.assertEqual(doc["agents"][0]["status"], "running")
+
+    def test_stale_row_with_old_transcript_stays_quiet(self):
+        """Ticket 2309: a stale heartbeat with old output stays quiet."""
+        rows = view((entry("s1", repo="app", number=7, age=700), "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees={"s1": {"alive": True, "procs": []}},
+            transcript_ages={"s1": 900},
+        )
+        self.assertEqual(doc["agents"][0]["status"], "quiet")
 
 
 class LiveUnitsJoinAgents(unittest.TestCase):

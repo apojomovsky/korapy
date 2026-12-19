@@ -1139,15 +1139,13 @@ class GatherScaling(GatherWiring):
     """The tickets section scales with the board: bulk reads only.
 
     A 2,000-ticket board builds the section with a fixed few store
-    statements (one bulk listing, one claims read, one pull read),
-    never a statement per ticket, and the wall time grows near
-    linearly with the board (a ratio bound, never a wall-clock one,
-    so slow and fast machines agree).
+    statements (one bulk listing, one claims read), never a statement
+    per ticket, and the statement count stays flat as the board grows,
+    so slow, fast and loaded machines agree without a wall-clock
+    bound.
     """
 
     def seed_board(self, count):
-        import time
-
         from korapy import board
 
         with board.open_store() as store:
@@ -1166,29 +1164,18 @@ class GatherScaling(GatherWiring):
                     now=T0,
                 )
 
-    def timed_gather_build(self, store):
-        import time
-
+    def counted_gather_build(self, store):
         from korapy import tickets
 
-        # Best of five: a scheduling hiccup or a cold page cache
-        # must not read as superlinear work on a loaded machine.
-        best = None
-        selects = 0
-        rows = []
-        for _ in range(5):
-            seen = []
-            store._conn.set_trace_callback(seen.append)
-            try:
-                start = time.perf_counter()
-                found = tickets.gather(now=T0, drive_view={}, store=store)
-                rows = tickets.build_section(now=T0, **found)
-                elapsed = time.perf_counter() - start
-            finally:
-                store._conn.set_trace_callback(None)
-            selects = len([text for text in seen if text.lstrip().upper().startswith("SELECT")])
-            best = elapsed if best is None else min(best, elapsed)
-        return rows, best, selects
+        seen = []
+        store._conn.set_trace_callback(seen.append)
+        try:
+            found = tickets.gather(now=T0, drive_view={}, store=store)
+            rows = tickets.build_section(now=T0, **found)
+        finally:
+            store._conn.set_trace_callback(None)
+        selects = len([text for text in seen if text.lstrip().upper().startswith("SELECT")])
+        return rows, selects
 
     def test_two_thousand_tickets_cost_a_fixed_few_statements(self):
         import os
@@ -1201,11 +1188,11 @@ class GatherScaling(GatherWiring):
         self.write_project("proj-a", "repo-a")
         self.seed_board(2000)
         with board.open_store() as store:
-            rows, _, selects = self.timed_gather_build(store)
+            rows, selects = self.counted_gather_build(store)
         self.assertEqual(len(rows), 2000)
         self.assertLessEqual(selects, 12)
 
-    def test_build_time_grows_near_linearly_with_the_board(self):
+    def test_statement_count_stays_flat_with_the_board(self):
         import os
 
         from korapy import board
@@ -1214,19 +1201,19 @@ class GatherScaling(GatherWiring):
         self.write_project("proj-a", "repo-a")
         self.seed_board(200)
         with board.open_store() as store:
-            small_rows, small_s, _ = self.timed_gather_build(store)
+            small_rows, small_selects = self.counted_gather_build(store)
         self.assertEqual(len(small_rows), 200)
         self.seed_board(2000)
         with board.open_store() as store:
-            big_rows, big_s, _ = self.timed_gather_build(store)
+            big_rows, big_selects = self.counted_gather_build(store)
         self.assertEqual(len(big_rows), 2000)
-        # Ten times the tickets, comparable work per ticket: the
-        # ratio bound holds on slow machines too (no wall clock).
-        # The statement-count test above is the precise scaling
-        # guard; this is a smoke bound with room for scheduling
-        # noise (the true ratio is ~11; an N+1 regression would
-        # read ~100x, not ~11x).
-        self.assertLess(big_s / max(small_s, 1e-9), 25.0)
+        # Ten times the tickets, the same statements: the bulk reads
+        # above cost one listing plus one claims read at any board
+        # size, so a per-ticket follow-up regression would read ~10x
+        # here. A statement count, never a wall-clock ratio, so
+        # parallel matrix legs on a loaded host agree.
+        self.assertLessEqual(small_selects, 12)
+        self.assertLessEqual(big_selects, small_selects)
 
 
 if __name__ == "__main__":
