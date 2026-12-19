@@ -1024,7 +1024,7 @@ from the web, unchanged:
   `Limit blocked`, `Doctor`. No new word.
 - `Nothing needs you.` for the empty list, plus the rest of the
   verdict sentence.
-- `Loop running, next pass in <pane words>` (`1 h 5 m`), `Loop
+- `Loop running, next pass in 65 min` (whole minutes), `Loop
   running, next pass due now` for a wait at or past zero, and
   `Loop paused` / `Loop frozen` for the shared loop wording (frozen
   wins over paused).

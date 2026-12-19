@@ -7843,6 +7843,22 @@ mod tests {
     }
 
     #[test]
+    fn a_same_record_freeze_beats_its_pause() {
+        // Frozen wins inside one record too: holds naming both
+        // paused and frozen still chips the freeze, so a reorder
+        // of the shared checks cannot flip the wording unnoticed.
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
+        doc.holds.as_mut().unwrap().loop_state.frozen = Some(true);
+        assert_eq!(
+            crate::words::loop_text(&doc),
+            Some(words::LOOP_FROZEN.to_string()),
+            "the shared resolver names the freeze"
+        );
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_FROZEN.to_string()));
+    }
+
+    #[test]
     fn a_frozen_drive_without_holds_chips_frozen() {
         // The drive freeze names the freeze with no holds section:
         // frozen wins over the pause it holds as fallback.

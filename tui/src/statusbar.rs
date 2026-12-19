@@ -599,6 +599,35 @@ mod tests {
     }
 
     #[test]
+    fn narrow_down_state_keeps_the_outage_text_over_the_loop() {
+        // The accepted cost of the decided wording: the unified
+        // countdown no longer fits beside the pinned outage text on
+        // an 80-column down screen, so the loop segment drops and
+        // the outage notice stays. Raising keep cannot change that:
+        // the fit drops the only unpinned segment whatever its
+        // keep is, while the pinned feed always survives.
+        let mut app = live_app();
+        let doc = app.snapshot.as_mut().expect("snapshot reads");
+        doc.plan = Some(crate::model::Plan {
+            next_pass_in_s: Some(180.0),
+            ..Default::default()
+        });
+        app.footer = Some(Footer::Down {
+            age_s: 40,
+            addr: None,
+        });
+        let (line, _) = status_line(&app, 80);
+        assert!(
+            line.contains("Cannot reach the server"),
+            "narrow keeps the outage text, got {line:?}"
+        );
+        assert!(
+            !line.contains("next pass in"),
+            "narrow drops the loop countdown, got {line:?}"
+        );
+    }
+
+    #[test]
     fn worst_quota_provider_wins_over_two() {
         use crate::model::{QuotaProvider, QuotaWindow};
         use std::collections::BTreeMap;
