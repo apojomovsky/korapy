@@ -196,6 +196,66 @@ class AgentState(unittest.TestCase):
             "quiet",
         )
 
+    def test_agent_status_stale_with_live_unit_and_fresh_transcript_runs(self):
+        """Ticket 2309: a stale heartbeat with a live unit and fresh output runs."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+                transcript_age_s=10,
+            ),
+            "running",
+        )
+
+    def test_agent_status_stale_with_live_unit_and_old_transcript_stays_quiet(self):
+        """Ticket 2309: a stale heartbeat with a live unit and old output stays quiet."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+                transcript_age_s=900,
+            ),
+            "quiet",
+        )
+
+    def test_agent_status_stale_without_live_unit_stays_lost_with_fresh_transcript(self):
+        """Ticket 2309: no live unit still reads lost, even with fresh output."""
+        for unit_live in (None, False):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                    600,
+                    unit_live,
+                    transcript_age_s=10,
+                ),
+                "lost",
+                repr(unit_live),
+            )
+
+    def test_agent_status_finished_ignores_fresh_transcript(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "finished", "derived": "finished", "idle_s": 10_000, "command": None},
+                600,
+                True,
+                transcript_age_s=10,
+            ),
+            "ended",
+        )
+
+    def test_agent_status_live_with_fresh_transcript_runs_past_the_quiet_bound(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 900, "command": None},
+                600,
+                None,
+                transcript_age_s=10,
+            ),
+            "running",
+        )
+
     def test_agent_status_stale_with_a_dead_unit_is_lost(self):
         self.assertEqual(
             dashboard.agent_status(

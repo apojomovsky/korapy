@@ -485,27 +485,41 @@ def _finite_number(value):
     return _math.isfinite(value)
 
 
-def agent_status(row, quiet_after_s, unit_live=None):
+def _transcript_fresh(transcript_age_s, quiet_after_s):
+    """Whether a transcript event is newer than the quiet bound (pure)."""
+    return (
+        _finite_number(transcript_age_s)
+        and _finite_number(quiet_after_s)
+        and 0 <= transcript_age_s < quiet_after_s
+    )
+
+
+def agent_status(row, quiet_after_s, unit_live=None, transcript_age_s=None):
     """One agent's status word from its snapshot row (pure).
 
     The one classifier every client reads: the web pane, Home and
     Tickets views render the row's `status` verbatim, and the TUI reads
     the same word. Finished rows read their outcome (`failed` stays
     `failed`, like `timed-out`, anything else reads `ended`). A stale
-    row with a live unit reads `quiet`: the agent runs without a fresh
-    heartbeat, so the fleet shows it silent instead of dropping it. A
-    stale row without one reads `lost`: the unit reading never proved
-    it live (a proven-dead unit drops out as `gone` before it lists).
-    Only a live unit is ever busy, so a
-    command fact never overrides a stale row. A live row carrying the
-    snapshot's command reads `running` past the quiet bound: the agent
-    is silent because the command holds it, not because it went quiet.
-    A silent row past the bound reads `quiet`, everything else reads
-    `running`. Anything but a row reads `unknown`, never a guess; an
-    unusable bound reads as no bound, so the row reads `running`
-    instead of `quiet`. `unit_live` is the snapshot's unit reading for
-    the row (True only when the manager lists the unit live); None
-    reads as unproven, never as live.
+    row with a live unit and a transcript event newer than the quiet
+    bound reads `running`: the heartbeat stopped but the session keeps
+    writing, so the fleet shows it working instead of warning it quiet.
+    A stale row with a live unit and no recent transcript event reads
+    `quiet`: the agent runs without a fresh heartbeat and without fresh
+    output. A stale row without a live unit reads `lost`: the unit
+    reading never proved it live (a proven-dead unit drops out as
+    `gone` before it lists). A live row carrying the snapshot's
+    command reads `running` past the quiet bound, as does a live row
+    with a fresh transcript event: the agent is silent because the work
+    holds it, not because it went quiet. A silent row past the bound
+    reads `quiet`, everything else reads `running`. Anything but a row
+    reads `unknown`, never a guess; an unusable bound reads as no
+    bound, so the row reads `running` instead of `quiet`, except a
+    stale row with a live unit stays `quiet` without a fresh transcript.
+    `unit_live` is the snapshot's unit reading for the row (True only
+    when the manager lists the unit live); None reads as unproven,
+    never as live. `transcript_age_s` is seconds since the newest
+    transcript or command event for the row (None when unknown).
     """
     word = "unknown"
     if isinstance(row, dict):
@@ -515,8 +529,15 @@ def agent_status(row, quiet_after_s, unit_live=None):
         elif state == "stale":
             # `False` is defensive: the collector drops proven-dead
             # entries as `gone` before they reach this classifier.
-            word = "quiet" if unit_live is True else "lost"
+            if unit_live is not True:
+                word = "lost"
+            elif _transcript_fresh(transcript_age_s, quiet_after_s):
+                word = "running"
+            else:
+                word = "quiet"
         elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
+            word = "running"
+        elif _transcript_fresh(transcript_age_s, quiet_after_s):
             word = "running"
         elif (
             _finite_number(row.get("idle_s"))

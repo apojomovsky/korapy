@@ -670,11 +670,59 @@ def _live_session(repo, number, role=None, env=None, root=None):
     return best[1] if best is not None else None
 
 
+def _live_activity_target(repo, number, role=None, env=None, root=None):
+    """`(session dir, activity file)` for the live session, or `(None, None)`.
+
+    The one session-plus-target resolver the detail view reads: the
+    session is the one holding the newest activity file (see
+    `_live_session`), and its activity file resolves through its
+    runtime's adapter (`_session_runtime`, the one runtime resolver).
+    Any miss along that chain (a bad ticket name, no session, no
+    activity yet, an unreadable file) reads `(None, None)`, never an
+    exception and never a guess. Read-only.
+    """
+    session = _live_session(repo, number, role, env=env, root=root)
+    if session is None:
+        return (None, None)
+    want = str(role or "") or prompts.DEFAULT_ROLE
+    try:
+        ticket = paths.ticket_session_dir(repo, number, env=env, root=root)
+        sessions = prompts.ticket_sessions(repo, number, env=env, root=root)
+    except Exception:  # noqa: BLE001 - a bad name is a miss, never a crash
+        return (None, None)
+    try:
+        adapter = runtimes.get(_session_runtime(ticket, session, sessions, want))
+        target = adapter.activity_file(session)
+    except Exception:  # noqa: BLE001 - an unknown runtime is a miss, not a crash
+        return (None, None)
+    if target is None:
+        return (None, None)
+    return (session, target)
+
+
+def latest_transcript_at(repo, number, role=None, root=None, env=None):
+    """Epoch seconds of the newest transcript event, or None (read-only).
+
+    The one transcript-time resolver the snapshot and the status word
+    read: the modification time of the live session's activity file
+    through `_live_activity_target` (the same session-plus-target the
+    detail view reads), so the classifier and the pane agree on which
+    file is live. A transcript write and a command write land in the
+    same activity file, so the mtime is the newest transcript or
+    command event time. Any miss reads None, never a guess.
+    """
+    _session, target = _live_activity_target(repo, number, role, env=env, root=root)
+    if target is None:
+        return None
+    return _activity_mtime(target)
+
+
 def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     """The peek document for one ticket's live session of `role`.
 
-    The session is the one holding the newest activity file (see
-    `_live_session`), and its activity file resolves through its
+    The session and its activity file resolve through
+    `_live_activity_target` (the one session-plus-target resolver the
+    transcript time shares), and its activity file resolves through its
     runtime's adapter (`_session_runtime`, the one runtime
     resolver). Any miss
     along that chain (a bad ticket name, no session, no activity yet,
@@ -683,20 +731,7 @@ def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     document keeps the newest entries (`MAX_ENTRIES`); an explicit
     `last` keeps the newest lines instead, clamped to `MAX_LINES`.
     """
-    session = _live_session(repo, number, role, env=env, root=root)
-    if session is None:
-        return _not_available()
-    want = str(role or "") or prompts.DEFAULT_ROLE
-    try:
-        ticket = paths.ticket_session_dir(repo, number, env=env, root=root)
-        sessions = prompts.ticket_sessions(repo, number, env=env, root=root)
-    except Exception:  # noqa: BLE001 - a bad name is a miss, never a crash
-        return _not_available()
-    try:
-        adapter = runtimes.get(_session_runtime(ticket, session, sessions, want))
-        target = adapter.activity_file(session)
-    except Exception:  # noqa: BLE001 - an unknown runtime is a miss, not a crash
-        return _not_available()
+    _session, target = _live_activity_target(repo, number, role, env=env, root=root)
     if target is None:
         return _not_available()
     if last is None:
