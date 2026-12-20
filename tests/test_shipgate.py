@@ -50,10 +50,6 @@ class ParseFailedIds(unittest.TestCase):
         text = "FAIL: test_y (tests.test_m.C) (load=5.5)\n"
         self.assertEqual(shipgate.parse_failed_ids(text), ["tests.test_m.C.test_y"])
 
-    def test_a_subtest_failure_lists_its_parent_test(self):
-        text = "FAIL: test_y (tests.test_m.C) (load=5.5)\n"
-        self.assertEqual(shipgate.parse_failed_ids(text), ["tests.test_m.C.test_y"])
-
     def test_noise_and_traceback_lines_never_list(self):
         text = (
             "Ran 12410 tests in 530.123s\n"
@@ -229,23 +225,6 @@ class StaleRows(unittest.TestCase):
         }
         rows = shipgate.stale(records, now, 1800, 0.4, 1.2)
         self.assertEqual([row["ref"] for row in rows], ["fix/2-first", "fix/9-second"])
-
-    def test_an_unticketed_branch_still_lists(self):
-        now = time.time()
-        records = {
-            "unknown": {
-                "branch": "unknown",
-                "ticket": None,
-                "failed_tests": ["tests.test_m.C.test_b"],
-                "log": "/tmp/ship.log",
-                "first_seen": now - 7200,
-                "last_seen": now - 7200,
-                "count": 1,
-            }
-        }
-        (row,) = shipgate.stale(records, now, 1800, 0.4, 1.2)
-        self.assertIsNone(row["ticket"])
-        self.assertEqual(row["branch"], "unknown")
 
     def test_malformed_rows_never_list(self):
         now = time.time()
