@@ -612,6 +612,12 @@ pub struct Attention {
     /// plus one ledger row per refusal).
     #[serde(default)]
     pub merge_refusals: Option<ListOrUnknown<serde_json::Value>>,
+    /// The gave-up ships (schema 17): one row per ticket branch whose
+    /// suite failed twice, or the string `unknown` while the record
+    /// has no reading. Named here so the wire shape stays declared
+    /// in the one place that owns it; no pane formats these rows yet.
+    #[serde(default)]
+    pub ship_gave_up: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
     pub items: Option<ListOrUnknown<serde_json::Value>>,
 }
@@ -1055,6 +1061,7 @@ mod tests {
             "doctor_failing": "unknown",
             "held_attention": "unknown",
             "merge_refusals": "unknown",
+            "ship_gave_up": "unknown",
             "items": "unknown",
         }))
         .expect("attention unknown parses");
