@@ -205,6 +205,27 @@ class StaleRows(unittest.TestCase):
         self.assertIsNone(row["ticket"])
         self.assertEqual(row["branch"], "unknown")
 
+    def test_two_branches_list_sorted_by_ref(self):
+        now = time.time()
+
+        def record(branch, ticket):
+            return {
+                "branch": branch,
+                "ticket": ticket,
+                "failed_tests": ["tests.test_m.C.test_b"],
+                "log": "/tmp/ship.log",
+                "first_seen": now - 7200,
+                "last_seen": now - 7200,
+                "count": 1,
+            }
+
+        records = {
+            "fix/9-second": record("fix/9-second", 9),
+            "fix/2-first": record("fix/2-first", 2),
+        }
+        rows = shipgate.stale(records, now, 1800, 0.4, 1.2)
+        self.assertEqual([row["ref"] for row in rows], ["fix/2-first", "fix/9-second"])
+
     def test_malformed_rows_never_list(self):
         now = time.time()
         records = {
