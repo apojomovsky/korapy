@@ -144,6 +144,7 @@ PROVIDERS = (
     "korapy.registry",
     "korapy.resources",
     "korapy.serve",
+    "korapy.shipgate",
     "korapy.starve",
     "korapy.sync",
     "korapy.takeoff",
