@@ -209,7 +209,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 16,
+                "schema_version": 17,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -393,6 +393,7 @@ class FullDocument(unittest.TestCase):
                     "doctor_failing": "unknown",
                     "held_attention": "unknown",
                     "merge_refusals": "unknown",
+                    "ship_gave_up": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -562,7 +563,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 16)
+        self.assertEqual(doc["schema_version"], 17)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -659,6 +660,59 @@ class FullDocument(unittest.TestCase):
         del naked["profile"]
         doc = doc_of(registry_view=view((naked, "live")))
         self.assertEqual(doc["agents"][0]["profile"], "default")
+
+
+class ShipGiveUpRows(unittest.TestCase):
+    """Gave-up ships page in attention with tests, log and retry verdict."""
+
+    BRANCH = "fix/2330-the-ship-gate-fails-tmux-smoke-tests"
+
+    def view(self, age_s):
+        return {
+            self.BRANCH: {
+                "branch": self.BRANCH,
+                "ticket": 2330,
+                "failed_tests": ["tests.test_m.C.test_b"],
+                "log": "/tmp/ship.log",
+                "first_seen": T0 - age_s,
+                "last_seen": T0 - age_s,
+                "count": 1,
+            }
+        }
+
+    def test_a_gave_up_ship_lists_with_tests_log_and_verdict(self):
+        doc = doc_of(
+            shipgate_view=self.view(7200),
+            ship_cooldown_s=1800,
+            ship_max_load_factor=1.2,
+        )
+        (row,) = doc["attention"]["ship_gave_up"]
+        self.assertEqual(row["ref"], self.BRANCH)
+        self.assertEqual(row["ticket"], 2330)
+        self.assertEqual(row["failed_tests"], ["tests.test_m.C.test_b"])
+        self.assertEqual(row["log"], "/tmp/ship.log")
+        self.assertTrue(row["retry_due"])
+
+    def test_a_fresh_give_up_waits_out_the_cooldown(self):
+        doc = doc_of(
+            shipgate_view=self.view(100),
+            ship_cooldown_s=1800,
+            ship_max_load_factor=1.2,
+        )
+        (row,) = doc["attention"]["ship_gave_up"]
+        self.assertFalse(row["retry_due"])
+
+    def test_unreadable_threshold_leaves_the_verdict_unknown(self):
+        doc = doc_of(
+            shipgate_view=self.view(7200),
+            ship_cooldown_s=1800,
+        )
+        (row,) = doc["attention"]["ship_gave_up"]
+        self.assertIsNone(row["retry_due"])
+
+    def test_no_record_reads_unknown(self):
+        doc = doc_of()
+        self.assertEqual(doc["attention"]["ship_gave_up"], "unknown")
 
 
 class SchemaThirteenFields(unittest.TestCase):
@@ -2295,7 +2349,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 16)
+        self.assertEqual(doc["schema_version"], 17)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

@@ -31,7 +31,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import checkstamp, lane
+from korapy import checkstamp, lane, shipgate
 
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
@@ -136,20 +136,117 @@ SUITE_ARGV = ("python", "-m", "unittest", "discover", "-t", ".", "-s", "tests")
 LANE_ARGV = ("korapy", "lane", "run", "--name", "tests", "--")
 
 
+def _ship_identity(cwd):
+    """`(branch, ticket)` for the ship record, best effort.
+
+    The branch names the ticket (`<type>/<n>-<slug>`); anything
+    unreadable reads `("unknown", None)`, so identity never fails the
+    gate: the rerun still runs, only the record goes generic.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", None
+    if proc.returncode != 0:
+        return "unknown", None
+    branch = (proc.stdout or "").strip()
+    match = BRANCH_RE.match(branch or "")
+    if match is None:
+        return branch or "unknown", None
+    return branch, int(match.group(1))
+
+
+def _replay(proc):
+    """Print a captured suite run's output back to its own streams."""
+    if proc.stdout:
+        print(proc.stdout, end="")
+    if proc.stderr:
+        print(proc.stderr, end="", file=sys.stderr)
+
+
+def _record_give_up(cwd, failed, output, env):
+    """Record a gave-up ship with its failed tests and log path.
+
+    Best effort and silent: the record pages the loop through
+    snapshot attention, but a torn state dir never changes the
+    verdict the caller already computed.
+    """
+    try:
+        branch, ticket = _ship_identity(cwd)
+        if branch == "unknown":
+            return
+        log = shipgate.save_log(branch, output, env=env)
+        shipgate.record(branch, ticket, failed, log, env=env)
+    except (OSError, ValueError):
+        pass
+
+
+def _clear_give_up(cwd, env):
+    """Forget a branch's give-up once its ship goes green.
+
+    Best effort and silent, like the record path: a torn state dir
+    never fails a green gate.
+    """
+    try:
+        branch, _ = _ship_identity(cwd)
+        shipgate.clear(branch, env=env)
+    except (OSError, ValueError):
+        pass
+
+
 def run_suite(cwd, env=None):
     """Run the suite, through the test lane only when the switch opts in.
 
     Only a run with `LANE=1` (or `KORAPY_LANE=1` in the environment)
     queues: a person's run builds now instead of waiting behind agent
-    suites. Tests fake the seam.
+    suites. A failed run reruns only the failed tests once (through
+    the same lane wrap) before counting the failure, and records
+    which tests failed; a rerun that still fails records the give-up
+    with the failed tests and the log path for snapshot attention.
+    A green run clears the branch's give-up record. Tests fake the
+    seam.
     """
     resolved = env if env is not None else os.environ
     if lane.use_lane(resolved):
-        argv = ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked", *SUITE_ARGV]
+        prefix = ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked"]
     else:
-        argv = ["uv", "run", "--locked", *SUITE_ARGV]
-    proc = subprocess.run(argv, cwd=cwd)
-    return proc.returncode
+        prefix = ["uv", "run", "--locked"]
+    argv = [*prefix, *SUITE_ARGV]
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+    if proc.returncode == 75:
+        _replay(proc)
+        return proc.returncode
+    if proc.returncode == 0:
+        _replay(proc)
+        _clear_give_up(cwd, env if env is not None else os.environ)
+        return 0
+    failed = shipgate.parse_failed_ids((proc.stdout or "") + (proc.stderr or ""))
+    if not failed or not shipgate.rerun_enabled():
+        _replay(proc)
+        return proc.returncode
+    print(f"pre-pr-check: rerunning {len(failed)} failed test(s): {' '.join(failed)}")
+    rerun = subprocess.run(
+        [*prefix, *shipgate.rerun_argv(failed)], cwd=cwd, capture_output=True, text=True
+    )
+    _replay(rerun)
+    if rerun.returncode == 75:
+        return rerun.returncode
+    if rerun.returncode == 0:
+        print("pre-pr-check: failed tests passed on rerun, counting the ship as green")
+        _clear_give_up(cwd, env if env is not None else os.environ)
+        return 0
+    output = (rerun.stdout or "") + (rerun.stderr or "")
+    _record_give_up(cwd, failed, output, env if env is not None else os.environ)
+    print(
+        f"pre-pr-check: ship gave up after rerun: {' '.join(failed)}",
+        file=sys.stderr,
+    )
+    return rerun.returncode
 
 
 def suite_proof_with(text, tree, pythons, now):

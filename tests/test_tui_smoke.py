@@ -56,6 +56,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from korapy import shipgate
 
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "tui" / "target" / "korapy-tui"
@@ -195,15 +198,18 @@ class RefetchStubHandler(StubHandler):
         super().do_GET()
 
 
-def read_until(master, needle, timeout_s=20.0, initial=b""):
+def read_until(master, needle, timeout_s=None, initial=b""):
     """Read from the pty until ``needle`` appears or time runs out.
 
     Returns only the bytes read by this call, so a test can prove
     a sentence disappeared after a point instead of matching
     output from before it. ``initial`` carries the tail already
     seen by an earlier wait into the match, so a needle split
-    across the two reads still matches.
+    across the two reads still matches. The bound scales with the
+    measured load average through `shipgate.smoke_timeout`, so a
+    loaded host waits longer instead of timing out on slow panes.
     """
+    timeout_s = shipgate.smoke_timeout(20.0 if timeout_s is None else timeout_s)
     seen = b""
     window = bytes(initial)
     deadline = time.monotonic() + timeout_s
@@ -225,13 +231,14 @@ def read_until(master, needle, timeout_s=20.0, initial=b""):
     return seen
 
 
-def read_until_redrawn_digit(master, digit, timeout_s=20.0):
+def read_until_redrawn_digit(master, digit, timeout_s=None):
     """Read until the header countdown repaints to ``digit``.
 
     ratatui repaints only the changed digit cell on a tick, so the
     full sentence never re-emits after the first draw: the evidence
     is the styled digit write itself (an SGR sequence, the digit,
-    then the reset).
+    then the reset). The bound scales once inside `read_until`:
+    scaling it here too would scale the already-scaled bound again.
     """
     needle = b"m" + str(digit).encode() + b"\x1b["
     return read_until(master, needle, timeout_s=timeout_s)
@@ -256,13 +263,15 @@ def gap_pattern(text):
     return re.compile(sep.join(word_pattern(word) for word in text.split(b" ")))
 
 
-def read_until_pattern(master, pattern, timeout_s=20.0, initial=b""):
+def read_until_pattern(master, pattern, timeout_s=None, initial=b""):
     """Read until the regex ``pattern`` matches the bytes seen so far.
 
     ``initial`` carries the tail already seen by an earlier wait
     into the match, so a needle split across the two reads still
-    matches; only the newly read bytes are returned.
+    matches; only the newly read bytes are returned. The bound
+    scales with the measured load average like `read_until`.
     """
+    timeout_s = shipgate.smoke_timeout(20.0 if timeout_s is None else timeout_s)
     seen = b""
     window = bytes(initial)
     deadline = time.monotonic() + timeout_s
@@ -363,7 +372,7 @@ def emulate_screen(stream, rows=24, cols=80):
     return ["".join(line) for line in grid]
 
 
-def read_until_closed(master, needle, timeout_s=20.0):
+def read_until_closed(master, needle, timeout_s=None):
     """Collect teardown bytes until ``needle`` arrives or the pty closes.
 
     Like ``read_until``, but the child exiting first is an ending,
@@ -371,7 +380,10 @@ def read_until_closed(master, needle, timeout_s=20.0):
     gather the teardown bytes (leaving the alternate screen) that may
     already be fully written when the child is gone. A missing needle
     still fails the caller's ``assertIn``, so nothing passes silent.
+    The bound scales with the measured load average like
+    `read_until`.
     """
+    timeout_s = shipgate.smoke_timeout(20.0 if timeout_s is None else timeout_s)
     seen = b""
     deadline = time.monotonic() + timeout_s
     while needle not in seen:
@@ -516,6 +528,75 @@ class ReadUntilInitial(unittest.TestCase):
             )
         self.assertIn("pty closed", str(ctx.exception))
         self.assertIn("carried-tail-marker", str(ctx.exception))
+
+
+class ScaledWaits(unittest.TestCase):
+    """The pane-wait bounds scale with the measured load average.
+
+    Needs no binary: the helpers route their bound through
+    `shipgate.smoke_timeout`, so a loaded host waits longer instead
+    of timing out on slow panes. The cases below prove the routing
+    with instant needles, never with timing.
+    """
+
+    def _pipe_with(self, chunk):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.write(write_fd, chunk)
+        return read_fd
+
+    def test_read_until_scales_its_default_bound(self):
+        seen = []
+        real = shipgate.smoke_timeout
+
+        def fake(base):
+            seen.append(base)
+            return real(base, load1_fn=lambda: 0.0, cpus_fn=lambda: 4)
+
+        with mock.patch.object(shipgate, "smoke_timeout", fake):
+            read_until(self._pipe_with(b"needle-here"), b"needle-here")
+        self.assertEqual(seen, [20.0])
+
+    def test_read_until_scales_an_explicit_bound(self):
+        seen = []
+        real = shipgate.smoke_timeout
+
+        def fake(base):
+            seen.append(base)
+            return real(base, load1_fn=lambda: 0.0, cpus_fn=lambda: 4)
+
+        with mock.patch.object(shipgate, "smoke_timeout", fake):
+            read_until(self._pipe_with(b"needle-here"), b"needle-here", timeout_s=7.0)
+        self.assertEqual(seen, [7.0])
+
+    def test_read_until_pattern_scales_its_default_bound(self):
+        seen = []
+        real = shipgate.smoke_timeout
+
+        def fake(base):
+            seen.append(base)
+            return real(base, load1_fn=lambda: 0.0, cpus_fn=lambda: 4)
+
+        with mock.patch.object(shipgate, "smoke_timeout", fake):
+            read_until_pattern(self._pipe_with(b"needle-here"), re.compile(b"needle"))
+        self.assertEqual(seen, [20.0])
+
+    def test_read_until_redrawn_digit_scales_only_once(self):
+        # The digit wait threads its bound through `read_until`,
+        # which scales it: entering `smoke_timeout` here too would
+        # scale the already-scaled bound a second time. A loaded
+        # host (factor 4) makes the double entry visible.
+        seen = []
+        real = shipgate.smoke_timeout
+
+        def fake(base):
+            seen.append(base)
+            return real(base, load1_fn=lambda: 16.0, cpus_fn=lambda: 4)
+
+        with mock.patch.object(shipgate, "smoke_timeout", fake):
+            read_until_redrawn_digit(self._pipe_with(b"m4\x1b["), 4)
+        self.assertEqual(seen, [20.0])
 
 
 @unittest.skipUnless(
@@ -840,6 +921,10 @@ class TuiSmoke(unittest.TestCase):
             return tmux_run("capture-pane", "-p", "-t", "popup").stdout
 
         def wait_for(needle, timeout_s):
+            # The tmux cases poll the pane itself; the deadline only
+            # scales with the measured load average, so a loaded host
+            # waits longer instead of timing out on slow panes.
+            timeout_s = shipgate.smoke_timeout(timeout_s)
             deadline = time.monotonic() + timeout_s
             while True:
                 seen = pane_text()
@@ -1074,6 +1159,10 @@ class TuiSmoke(unittest.TestCase):
             return tmux_run("capture-pane", "-p", "-t", "stuck").stdout
 
         def wait_for(needle, timeout_s):
+            # The tmux cases poll the pane itself; the deadline only
+            # scales with the measured load average, so a loaded host
+            # waits longer instead of timing out on slow panes.
+            timeout_s = shipgate.smoke_timeout(timeout_s)
             deadline = time.monotonic() + timeout_s
             while True:
                 seen = pane_text()
@@ -1163,6 +1252,10 @@ class TuiSmoke(unittest.TestCase):
             return tmux_run("capture-pane", "-p", "-t", "doctor").stdout
 
         def wait_for(needle, timeout_s):
+            # The tmux cases poll the pane itself; the deadline only
+            # scales with the measured load average, so a loaded host
+            # waits longer instead of timing out on slow panes.
+            timeout_s = shipgate.smoke_timeout(timeout_s)
             deadline = time.monotonic() + timeout_s
             while True:
                 seen = pane_text()
@@ -1260,6 +1353,10 @@ class TuiSmoke(unittest.TestCase):
             return tmux_run("capture-pane", "-p", "-t", "copy").stdout
 
         def wait_for(needle, timeout_s):
+            # The tmux cases poll the pane itself; the deadline only
+            # scales with the measured load average, so a loaded host
+            # waits longer instead of timing out on slow panes.
+            timeout_s = shipgate.smoke_timeout(timeout_s)
             deadline = time.monotonic() + timeout_s
             while True:
                 seen = pane_text()
@@ -1335,6 +1432,10 @@ class TuiSmoke(unittest.TestCase):
             return tmux_run("capture-pane", "-p", "-t", "copy").stdout
 
         def wait_for(needle, timeout_s):
+            # The tmux cases poll the pane itself; the deadline only
+            # scales with the measured load average, so a loaded host
+            # waits longer instead of timing out on slow panes.
+            timeout_s = shipgate.smoke_timeout(timeout_s)
             deadline = time.monotonic() + timeout_s
             while True:
                 seen = pane_text()

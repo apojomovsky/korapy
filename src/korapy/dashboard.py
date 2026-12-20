@@ -909,7 +909,9 @@ def held_attention(holds_view, *, now):
     return hold.attention(enriched, hold_label=label, max_age_s=window, now=now)
 
 
-def attention(events, doctor_view=None, held="unknown", merge_refusals="unknown"):
+def attention(
+    events, doctor_view=None, held="unknown", merge_refusals="unknown", ship_gave_up="unknown"
+):
     """The attention band from unresolved event rows (pure).
 
     `events` is `coordevents.unresolved` rows, None when uncollected,
@@ -931,10 +933,14 @@ def attention(events, doctor_view=None, held="unknown", merge_refusals="unknown"
     PR refused longer than `merge.refusal_max_age_s`, each with its
     ref, the refusing row and its age); anything unreadable reads
     `unknown`, never an error, so a torn refusal record never breaks
-    the band.
+    the band. `ship_gave_up` carries the gave-up ships (one row per
+    ticket branch whose suite failed twice, each with its ticket,
+    branch, failed tests, log path, age and retry verdict); anything
+    unreadable reads `unknown`, never an error, like the refusals.
     """
     failing = _doctor_failing(doctor_view)
     refusals = _merge_refusals(merge_refusals)
+    ships = _ship_give_ups(ship_gave_up)
     if events is None:
         return {
             "state": "unknown",
@@ -945,6 +951,7 @@ def attention(events, doctor_view=None, held="unknown", merge_refusals="unknown"
             "doctor_failing": failing,
             "held_attention": held,
             "merge_refusals": refusals,
+            "ship_gave_up": ships,
             "items": "unknown",
         }
     if isinstance(events, Exception):
@@ -957,6 +964,7 @@ def attention(events, doctor_view=None, held="unknown", merge_refusals="unknown"
             "doctor_failing": failing,
             "held_attention": held,
             "merge_refusals": refusals,
+            "ship_gave_up": ships,
             "items": [],
             "error": str(events) or repr(events),
         }
@@ -970,6 +978,7 @@ def attention(events, doctor_view=None, held="unknown", merge_refusals="unknown"
             "doctor_failing": failing,
             "held_attention": held,
             "merge_refusals": refusals,
+            "ship_gave_up": ships,
             "items": [],
             "error": f"attention events is {type(events).__name__}, want a list of rows",
         }
@@ -1003,8 +1012,26 @@ def attention(events, doctor_view=None, held="unknown", merge_refusals="unknown"
         "doctor_failing": failing,
         "held_attention": held,
         "merge_refusals": refusals,
+        "ship_gave_up": ships,
         "items": list(needs) + list(merges) + list(findings),
     }
+
+
+def _ship_give_ups(view):
+    """The gave-up ship rows for the attention band (pure).
+
+    A list of plain row dicts passes through; anything else (None,
+    the `unknown` sentinel, an exception from a torn record, a
+    wrong-shaped view) reads `unknown`, never an error, so the
+    give-up read never breaks the band.
+    """
+    if isinstance(view, str) and view == "unknown":
+        return "unknown"
+    if view is None or isinstance(view, Exception):
+        return "unknown"
+    if not isinstance(view, (list, tuple)) or any(not isinstance(row, dict) for row in view):
+        return "unknown"
+    return list(view)
 
 
 def _merge_refusals(view):
