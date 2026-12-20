@@ -237,10 +237,9 @@ def read_until_redrawn_digit(master, digit, timeout_s=None):
     ratatui repaints only the changed digit cell on a tick, so the
     full sentence never re-emits after the first draw: the evidence
     is the styled digit write itself (an SGR sequence, the digit,
-    then the reset). The bound scales with the measured load average
-    like `read_until`.
+    then the reset). The bound scales once inside `read_until`:
+    scaling it here too would scale the already-scaled bound again.
     """
-    timeout_s = shipgate.smoke_timeout(20.0 if timeout_s is None else timeout_s)
     needle = b"m" + str(digit).encode() + b"\x1b["
     return read_until(master, needle, timeout_s=timeout_s)
 
@@ -581,6 +580,22 @@ class ScaledWaits(unittest.TestCase):
 
         with mock.patch.object(shipgate, "smoke_timeout", fake):
             read_until_pattern(self._pipe_with(b"needle-here"), re.compile(b"needle"))
+        self.assertEqual(seen, [20.0])
+
+    def test_read_until_redrawn_digit_scales_only_once(self):
+        # The digit wait threads its bound through `read_until`,
+        # which scales it: entering `smoke_timeout` here too would
+        # scale the already-scaled bound a second time. A loaded
+        # host (factor 4) makes the double entry visible.
+        seen = []
+        real = shipgate.smoke_timeout
+
+        def fake(base):
+            seen.append(base)
+            return real(base, load1_fn=lambda: 16.0, cpus_fn=lambda: 4)
+
+        with mock.patch.object(shipgate, "smoke_timeout", fake):
+            read_until_redrawn_digit(self._pipe_with(b"m4\x1b["), 4)
         self.assertEqual(seen, [20.0])
 
 
