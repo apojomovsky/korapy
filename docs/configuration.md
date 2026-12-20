@@ -205,6 +205,28 @@ so the agent's hooks can tell a loop start from a hand start without
 reading the registry; the same value is recorded in the registry entry
 and sent in the snapshot's agent rows as `started_by`.
 
+### Ship gate
+
+The takeoff ritual (`make pre-pr-check TEST=1`,
+`scripts/pre_pr_check.py`) is the ship gate: the loop runs the full
+local suite on a host that runs agents at the same time, so under load
+the suite can fail on timing. A failed run reruns only the failed
+tests once (parsed from the unittest `FAIL:`/`ERROR:` lines, through
+the same lane wrap) before it counts the failure, unless
+`ship.rerun_failed_tests` (default `True`) is false. A rerun that still
+fails saves the suite log under `<cache>/ship-logs/` and records the
+give-up per ticket branch with the failed tests and the log path,
+while a green ship clears the branch record. The tmux smoke tests in
+`tests/test_tui_smoke.py` wait on bounds scaled by the measured load
+average, so slow panes do not fail the gate at once. A gave-up ship
+shows in snapshot `attention` as one `ship_gave_up` row per branch,
+with its ticket, failed tests, log path, age and retry verdict
+(`retry_due`, through `shipgate.retry_due`); the coordinator brief
+lists gave-up ships too, so a loop reading the brief retries the row
+past `ship.cooldown_s` (default `1800` seconds) once load per cpu sits
+below `admission.max_load_factor` (default `1.2`), and unknown load
+never reads as due.
+
 ## Private terms
 
 The ops root's `korapy.toml` may list private terms that must never
@@ -523,6 +545,8 @@ what it means. Do not edit this table by hand.
 | `serve.port` | `8420` | port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance) |
 | `serve.snapshot_ttl_s` | `2` | seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is |
 | `serve.tail_max` | `200` | maximum activity lines one tail read returns |
+| `ship.cooldown_s` | `1800` | seconds a gave-up ship waits before the loop retries it |
+| `ship.rerun_failed_tests` | `True` | rerun only the failed tests once before counting a ship failure |
 | `starvation.passes` | `3` | consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count) |
 | `starvation.renotify` | `7200` | seconds between starvation notifications while one episode stays active |
 | `sync.audit_per_pass` | `5` | rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit) |
