@@ -604,8 +604,8 @@ mod tests {
         // countdown no longer fits beside the pinned outage text on
         // an 80-column down screen, so the loop segment drops and
         // the outage notice stays. Raising keep cannot change that:
-        // the fit drops the only unpinned segment whatever its
-        // keep is, while the pinned feed always survives.
+        // the loop is already the last unpinned segment the fit
+        // drops, while the pinned feed always survives.
         let mut app = live_app();
         let doc = app.snapshot.as_mut().expect("snapshot reads");
         doc.plan = Some(crate::model::Plan {

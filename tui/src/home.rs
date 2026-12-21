@@ -7859,6 +7859,26 @@ mod tests {
     }
 
     #[test]
+    fn a_same_record_drive_freeze_beats_its_pause() {
+        // The drive record wins the same way: naming both paused
+        // and frozen still chips the freeze once holds is neutral,
+        // so a reorder of the shared checks cannot flip it either.
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = Some(false);
+        doc.holds.as_mut().unwrap().loop_state.frozen = Some(false);
+        if let Some(Section::Data(drive)) = doc.drive.as_mut() {
+            drive["paused"] = serde_json::json!(true);
+            drive["frozen"] = serde_json::json!(true);
+        }
+        assert_eq!(
+            crate::words::loop_text(&doc),
+            Some(words::LOOP_FROZEN.to_string()),
+            "the shared resolver names the drive freeze"
+        );
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_FROZEN.to_string()));
+    }
+
+    #[test]
     fn a_frozen_drive_without_holds_chips_frozen() {
         // The drive freeze names the freeze with no holds section:
         // frozen wins over the pause it holds as fallback.
