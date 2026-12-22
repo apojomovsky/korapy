@@ -1154,5 +1154,231 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         self.assertEqual(again_calls, 0)
 
 
+def check_run_entry(
+    name,
+    status="completed",
+    conclusion="success",
+    app="ci",
+    run_id=1,
+    head_sha="a" * 40,
+    completed_at="2026-12-01T00:00:00+00:00",
+):
+    """One canned check-runs entry with per-job identity."""
+    return {
+        "id": run_id,
+        "head_sha": head_sha,
+        "status": status,
+        "conclusion": conclusion,
+        "name": name,
+        "html_url": f"https://example.com/acme/app/actions/runs/{run_id}",
+        "completed_at": completed_at,
+        "app": {"slug": app},
+    }
+
+
+def branch_checks_run(pages, branch="master"):
+    """A `gh` runner fake serving canned check-runs pages."""
+    calls = []
+
+    def run(args):
+        calls.append(list(args))
+        key = tuple(args)
+        if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+            return branch
+        for index, page in enumerate(pages, start=1):
+            if key == (
+                "api",
+                f"repos/acme/app/commits/master/check-runs?per_page=100&page={index}",
+            ):
+                return json.dumps({"total_count": len(page), "check_runs": page})
+        raise AssertionError(f"unexpected call {args}")
+
+    return run, calls
+
+
+class BranchChecksAdapterTest(unittest.TestCase):
+    def checks(self, pages):
+        run, calls = branch_checks_run(pages)
+        result = ghforge.GithubForge(run).branch_checks("acme/app")
+        return result, calls
+
+    def test_red_beside_running_reads_red(self):
+        result, _ = self.checks(
+            [
+                [
+                    check_run_entry("tests", conclusion="failure", run_id=101),
+                    check_run_entry(
+                        "lint",
+                        status="in_progress",
+                        conclusion=None,
+                        run_id=102,
+                        completed_at=None,
+                    ),
+                ]
+            ]
+        )
+        self.assertTrue(result.complete)
+        (failed,) = result.checks
+        self.assertEqual(failed.repo, "acme/app")
+        self.assertEqual(failed.workflow, "ci")
+        self.assertEqual(failed.check, "tests")
+        self.assertEqual(failed.conclusion, "failure")
+        self.assertEqual(failed.head_sha, "a" * 40)
+        self.assertEqual(failed.run_url, "https://example.com/acme/app/actions/runs/101")
+        self.assertEqual(failed.run_id, 101)
+
+    def test_red_beside_running_across_pages_reads_red(self):
+        running = [
+            check_run_entry(
+                f"slow-{i}",
+                status="in_progress",
+                conclusion=None,
+                run_id=1000 + i,
+                completed_at=None,
+            )
+            for i in range(100)
+        ]
+        red = check_run_entry("tests", conclusion="failure", run_id=101)
+        tail = [
+            check_run_entry(
+                "lint",
+                status="in_progress",
+                conclusion=None,
+                run_id=9999,
+                completed_at=None,
+            )
+        ]
+        red_first = [[red] + running[:99], tail]
+        red_last = [running, [red]]
+        for pages in (red_first, red_last):
+            with self.subTest(pages=[len(page) for page in pages]):
+                result, _ = self.checks(pages)
+                self.assertTrue(result.complete)
+                self.assertEqual([check.check for check in result.checks], ["tests"])
+
+    def test_passed_rerun_beside_failed_attempt_reads_green(self):
+        old = check_run_entry(
+            "tests",
+            conclusion="failure",
+            run_id=101,
+            completed_at="2026-12-01T00:00:00+00:00",
+        )
+        new = check_run_entry(
+            "tests",
+            conclusion="success",
+            run_id=102,
+            completed_at="2026-12-01T01:00:00+00:00",
+        )
+        for pages in ([[old, new]], [[new, old]]):
+            with self.subTest(order=[run["id"] for run in pages[0]]):
+                result, _ = self.checks(pages)
+                self.assertTrue(result.complete)
+                self.assertEqual(list(result.checks), [])
+
+    def test_failed_rerun_beside_passed_attempt_stays_red(self):
+        old = check_run_entry(
+            "tests",
+            conclusion="success",
+            run_id=101,
+            completed_at="2026-12-01T00:00:00+00:00",
+        )
+        new = check_run_entry(
+            "tests",
+            conclusion="failure",
+            run_id=102,
+            completed_at="2026-12-01T01:00:00+00:00",
+        )
+        result, _ = self.checks([[old, new]])
+        self.assertTrue(result.complete)
+        (failed,) = result.checks
+        self.assertEqual(failed.run_id, 102)
+
+    def test_running_rerun_never_beats_a_completed_failure(self):
+        failed = check_run_entry(
+            "tests",
+            conclusion="failure",
+            run_id=101,
+            completed_at="2026-12-01T00:00:00+00:00",
+        )
+        rerun = check_run_entry(
+            "tests",
+            status="in_progress",
+            conclusion=None,
+            run_id=102,
+            completed_at=None,
+        )
+        for pages in ([[failed, rerun]], [[rerun, failed]]):
+            with self.subTest(order=[run["id"] for run in pages[0]]):
+                result, _ = self.checks(pages)
+                self.assertTrue(result.complete)
+                self.assertEqual([check.run_id for check in result.checks], [101])
+
+    def test_same_job_name_under_two_workflows_keys_separately(self):
+        red = check_run_entry("tests", app="ci-a", conclusion="failure", run_id=101)
+        green = check_run_entry("tests", app="ci-b", conclusion="success", run_id=202)
+        result, _ = self.checks([[red, green]])
+        self.assertTrue(result.complete)
+        (failed,) = result.checks
+        self.assertEqual(failed.workflow, "ci-a")
+
+    def test_green_head_lists_nothing_complete(self):
+        result, calls = self.checks([[check_run_entry("tests", conclusion="success", run_id=101)]])
+        self.assertTrue(result.complete)
+        self.assertEqual(list(result.checks), [])
+        self.assertEqual(len(calls), 2)
+
+    def test_empty_head_lists_nothing_complete(self):
+        result, _ = self.checks([[]])
+        self.assertTrue(result.complete)
+        self.assertEqual(list(result.checks), [])
+
+    def test_truncated_listing_reports_incomplete_with_red_seen_so_far(self):
+        green_page = [check_run_entry(f"job-{i}", run_id=1000 + i) for i in range(100)]
+        pages = [list(green_page) for _ in range(5)]
+        pages[2][7] = check_run_entry(
+            "tests",
+            conclusion="failure",
+            run_id=4242,
+            completed_at="2026-12-01T02:00:00+00:00",
+        )
+        result, calls = self.checks(pages)
+        self.assertFalse(result.complete)
+        self.assertEqual([check.check for check in result.checks], ["tests"])
+        check_calls = [call for call in calls if "check-runs" in call[1]]
+        self.assertEqual(len(check_calls), 5)
+
+    def test_malformed_entries_are_forge_error(self):
+        good = check_run_entry("tests", run_id=101)
+        bads = [
+            dict(good, id="101"),
+            dict(good, head_sha="short"),
+            dict(good, status="bogus"),
+            dict(good, conclusion=None),
+            dict(good, name=""),
+            dict(good, html_url=""),
+            dict(good, completed_at="not-a-time"),
+        ]
+        for bad in bads:
+            with self.subTest(bad={k: bad[k] for k in ("id", "head_sha", "status", "name")}):
+                run, _ = branch_checks_run([[bad]])
+                with self.assertRaises(forgeiface.ForgeError):
+                    ghforge.GithubForge(run).branch_checks("acme/app")
+        with self.subTest(bad="check_runs-not-a-list"):
+            run, _ = branch_checks_run([None])
+            with self.assertRaises(forgeiface.ForgeError):
+                ghforge.GithubForge(run).branch_checks("acme/app")
+
+    def test_bad_repo_is_forge_error(self):
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(lambda args: "").branch_checks("not-a-repo")
+
+    def test_runner_failure_is_forge_error(self):
+        def run(args):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).branch_checks("acme/app")
+
+
 if __name__ == "__main__":
     unittest.main()
