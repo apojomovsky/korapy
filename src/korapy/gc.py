@@ -451,6 +451,8 @@ def _cache_row(cache_real, name, *, repo_name, categories, pr_index, live, walk,
         return CacheRow(path, ticket, 0, False, "cannot read directory")
     if is_link:
         return CacheRow(path, ticket, 0, False, "is a symlink")
+    if not os.path.lexists(path):
+        return CacheRow(path, ticket, 0, False, "no longer present")
     if not os.path.isdir(path):
         return CacheRow(path, ticket, 0, False, "not a directory")
     if _managed(real, managed_roots):
@@ -859,9 +861,6 @@ def apply(
             walk=disk.measure if walk is None else walk,
             managed_roots=managed_roots,
         )
-        if fresh is None:
-            result.kept.append((row.path, "no longer present"))
-            continue
         if not isinstance(fresh, CacheRow) or not fresh.planned:
             result.kept.append(
                 (

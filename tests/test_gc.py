@@ -1118,6 +1118,33 @@ class BuildCacheTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(target))
         self.assertIn(target, dict(result.kept))
 
+    def test_apply_cache_vanished_between_plan_and_apply_is_kept(self):
+        self._branch("fix/1115-v", subject="vanished work")
+        target = self._cache("build-1115-v", size=128)
+        preview = self._plan({"fix/1115-v": "merged"}, set())
+        self.assertTrue({c.path: c for c in preview.caches}[target].planned)
+        removed = []
+
+        def vanishing_live():
+            shutil.rmtree(target, ignore_errors=True)
+            return set()
+
+        _, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1115-v": "merged"},
+            root=".worktrees/",
+            remove=removed.append,
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=set(),
+            live_source=vanishing_live,
+        )
+        self.assertEqual(removed, [])
+        kept = dict(result.kept)
+        self.assertIn(target, kept)
+        self.assertIn("no longer present", kept[target])
+
     def test_apply_report_names_bytes_for_removed_caches(self):
         self._branch("fix/1114-r", subject="report work")
         target = self._cache("build-1114-r", size=512)
