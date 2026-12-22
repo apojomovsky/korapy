@@ -11302,7 +11302,7 @@ def reclaim_sweep(
                     kept.append((path, "no longer planned"))
                     continue
                 if not any(worktrees.inside(os.path.realpath(path), one) for one in ground):
-                    kept.append((path, "escapes the worktree root"))
+                    kept.append((path, "escapes its declared root"))
                     continue
                 try:
                     remove_wt(path)
