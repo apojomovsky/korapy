@@ -1610,3 +1610,67 @@ class DriftRecordingTest(unittest.TestCase):
         result = self.run_board_step(reader)
         self.assertEqual(result.status_written, ())
         self.assertEqual(self.store.drift_flags(), [(REPO, 7, T0 - 100)])
+
+
+class SyncBoardStatusClaimScopeTest(unittest.TestCase):
+    """The pass Status step only reads claims behind open issues.
+
+    The shared claim-start map costs one store read per card it is
+    given; closed cards and pull-request readings never feed the
+    Status derivation, so looking them up turns a corrupt claim row
+    behind them into a usage error and makes closed-only polls pay
+    for store reads they discard.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-board-claim-scope-")
+        self.addCleanup(self.tmp.cleanup)
+        self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
+        self.addCleanup(self.store.close)
+
+    def test_skips_closed_and_pr_claim_lookups(self):
+        cards = [
+            card(7, status="Available"),
+            card(8, state="closed", status="Available"),
+            card(9, status="Available", kind="pr"),
+        ]
+        real_claim_of = self.store.claim_of
+        seen = []
+        with mock.patch.object(
+            self.store,
+            "claim_of",
+            side_effect=lambda repo, number: seen.append(number) or real_claim_of(repo, number),
+        ):
+            sync._sync_board_status(
+                self.store, FakeStatusReader(), schema(), REPO, cards, now=T0, pulls_max_calls=20
+            )
+        self.assertIn(7, seen)
+        self.assertNotIn(8, seen)
+        self.assertNotIn(9, seen)
+
+    def test_closed_only_poll_makes_no_claim_reads(self):
+        cards = [card(8, state="closed", status="Available")]
+        with mock.patch.object(self.store, "claim_of", side_effect=AssertionError("no claim read")):
+            outcome, _, _, _ = sync._sync_board_status(
+                self.store, FakeStatusReader(), schema(), REPO, cards, now=T0, pulls_max_calls=20
+            )
+        self.assertEqual(outcome.written, (f"{REPO}#8",))
+
+    def test_corrupt_closed_claim_row_does_not_fail_the_step(self):
+        cards = [
+            card(7, status="Available"),
+            card(8, state="closed", status="Available"),
+        ]
+        real_claim_of = self.store.claim_of
+
+        def flaky(repo, number):
+            if number == 8:
+                raise board.StoreError("corrupt claim row")
+            return real_claim_of(repo, number)
+
+        with mock.patch.object(self.store, "claim_of", side_effect=flaky):
+            outcome, _, _, _ = sync._sync_board_status(
+                self.store, FakeStatusReader(), schema(), REPO, cards, now=T0, pulls_max_calls=20
+            )
+        self.assertEqual(outcome.errors, ())
+        self.assertIn(f"{REPO}#8", outcome.written)
