@@ -183,6 +183,45 @@ class RoleSessions(unittest.TestCase):
                 paths.role_session_dir("lib", 5, role, gen, root=self.root)
 
 
+class BuildCaches(unittest.TestCase):
+    """The per-worktree build-cache resolvers: one root, one shape."""
+
+    def test_project_cache_dir_scopes_ticket_dirs(self):
+        root = os.path.join("cache")
+        self.assertEqual(paths.project_cache_dir("acme", root=root), os.path.join(root, "acme"))
+        with self.assertRaises(paths.PathError):
+            paths.project_cache_dir("../evil", root=root)
+
+    def test_build_cache_root_lives_beside_scratch(self):
+        root = os.path.join("cache")
+        self.assertEqual(
+            paths.worktree_build_cache_root("acme", root=root),
+            os.path.join(root, "acme", "builds"),
+        )
+
+    def test_build_cache_path_renders_the_token_one_way(self):
+        root = os.path.join("cache")
+        self.assertEqual(
+            paths.worktree_build_cache_path("acme", "1102-slug", root=root),
+            os.path.join(root, "acme", "builds", "build-1102-slug"),
+        )
+        self.assertEqual(paths.parse_worktree_token("1102-slug"), 1102)
+        self.assertIsNone(paths.parse_worktree_token("shared-cache"))
+        self.assertIsNone(paths.parse_worktree_token("no-number-here"))
+        with self.assertRaises(paths.PathError):
+            paths.worktree_build_cache_path("acme", "shared-cache", root=root)
+
+    def test_ticket_scratch_and_build_cache_share_the_project_root(self):
+        base = os.path.join(os.path.sep, "cache")
+        env = {"KORAPY_CACHE": base}
+        project = paths.project_cache_dir("acme", env=env)
+        scratch = paths.ticket_scratch_dir("acme", 1102, env=env)
+        cache = paths.worktree_build_cache_path("acme", "1102-slug", env=env)
+        self.assertEqual(project, os.path.join(base, "acme"))
+        self.assertTrue(scratch.startswith(project + os.sep))
+        self.assertTrue(cache.startswith(project + os.sep))
+
+
 class HostLedgerPath(unittest.TestCase):
     def test_default_follows_xdg_state(self):
         self.assertEqual(
