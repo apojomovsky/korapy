@@ -1177,9 +1177,9 @@ def js_waiting_note(next_in, format_span):
     Only finite numbers earn the next-pass prefix, exactly like the
     shipped body: a wait at or past zero reads the due-now word the
     home loop chip reads, anything later the pane's span through the
-    passed resolver. `test_waiting_note_matches_the_loop_chip` fails
-    on any edit to the shipped branch, which is the signal to update
-    this mirror and re-check the matrix.
+    passed resolver. `test_waiting_note_matches_the_loop_chip` pins
+    the shipped branch's gate, key and wording, which is the signal
+    to update this mirror and re-check the matrix.
     """
     if isinstance(next_in, bool) or not isinstance(next_in, (int, float)):
         return WAITING_BASE
@@ -1290,6 +1290,11 @@ class LimitsViewSource(unittest.TestCase):
         # split Limits and Home.
         for token in ('"Next pass due now. "', '"Next pass in "', "formatSpan(nextIn)"):
             self.assertIn(token, body, token)
+        # Pin the gate and the key literally: `nextIn < 0` or a wrong
+        # key keeps every wording token yet splits the note from the
+        # chip (at zero, or everywhere).
+        self.assertIn("nextIn <= 0", body, "nextIn <= 0")
+        self.assertIn("plan.next_pass_in_s", body, "plan.next_pass_in_s")
         # The ticket's own examples, in both wordings: the wait inside
         # the notetip equals the wait inside the chip, and a missing
         # plan earns no next-pass wording on either side.
