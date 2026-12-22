@@ -117,6 +117,49 @@ class TicketRow:
             object.__setattr__(self, "extra", {})
 
 
+def claim_starts(store, items):
+    """``{(repo, number): claim start}`` for the items. One query each.
+
+    The one builder of the claim-start map the rows carry: the store
+    keeps claims outside the items, and `claim_of` is its one resolver
+    for them. Unclaimed items map to None, which reads the same as
+    missing: no current claim. A store failure raises, and the caller
+    fails the pass instead of gating blind.
+    """
+    starts = {}
+    for item in items or ():
+        claim = store.claim_of(item.repo, item.number)
+        starts[(item.repo, item.number)] = claim.claimed_at if claim is not None else None
+    return starts
+
+
+def merged_in_scope(pull, claimed_at):
+    """Whether one linked pull is an in-scope merge. Pure.
+
+    The one merged-scope rule the dispatch gate and the board Status
+    step share: a pull merged since the ticket's current claim start
+    means the work landed during this round; a ticket with no claim
+    reads the same way. A pull merged before the claim start reads as
+    landed-before-this-round (a reopened ticket picked up again), so
+    it is out of scope. A merge at exactly the claim start, or with
+    no readable time, is in scope, failing closed without an ordering
+    proof. The scope reads the merge time (`merged_at`), falling back
+    to the last-update time (`updated_at`) only when the listing
+    carries no merge time, so a comment on a long-merged pull never
+    re-arms the scope. A pull not merged is never in scope.
+    """
+    if getattr(pull, "state", "") != "merged":
+        return False
+    if claimed_at is None:
+        return True
+    merged_at = getattr(pull, "merged_at", 0.0)
+    if not isinstance(merged_at, (int, float)) or merged_at <= 0:
+        merged_at = getattr(pull, "updated_at", 0.0)
+    if not isinstance(merged_at, (int, float)) or merged_at >= claimed_at:
+        return True
+    return False
+
+
 def merged_pull(row: TicketRow):
     """The row's first in-scope merged linked pull, else None. Pure.
 
@@ -138,14 +181,7 @@ def merged_pull(row: TicketRow):
     """
     claimed_at = getattr(row, "claimed_at", None)
     for pull in row.pulls or ():
-        if getattr(pull, "state", "") != "merged":
-            continue
-        if claimed_at is None:
-            return pull
-        merged_at = getattr(pull, "merged_at", 0.0)
-        if not isinstance(merged_at, (int, float)) or merged_at <= 0:
-            merged_at = getattr(pull, "updated_at", 0.0)
-        if not isinstance(merged_at, (int, float)) or merged_at >= claimed_at:
+        if merged_in_scope(pull, claimed_at):
             return pull
     return None
 

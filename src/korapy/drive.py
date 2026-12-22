@@ -84,6 +84,7 @@ from korapy.eligibility import (
     MERGED_SINCE_HORIZON_DAYS,
     MERGED_SINCE_MAX_DAYS,
     LinkedPull,
+    claim_starts,
     merged_since_for,
 )
 from korapy.ordering import GateInput, milestone_suffix, order
@@ -4858,22 +4859,6 @@ def _read_inputs(
         quota_for,
         pool,
     ), None
-
-
-def claim_starts(store, items):
-    """{(repo, number): claim start} for the claimed items. One query each.
-
-    The one builder of the claim-start map the rows carry: the store
-    keeps claims outside the items, and `claim_of` is its one resolver
-    for them. Unclaimed items map to None, which reads the same as
-    missing: no current claim. A store failure raises, and the caller
-    fails the pass instead of gating blind.
-    """
-    starts = {}
-    for item in items:
-        claim = store.claim_of(item.repo, item.number)
-        starts[(item.repo, item.number)] = claim.claimed_at if claim is not None else None
-    return starts
 
 
 def board_review_keys(store, items):
