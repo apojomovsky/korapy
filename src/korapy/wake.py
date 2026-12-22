@@ -207,6 +207,26 @@ def _refs(rows):
     return [str(row.get("ref") or "") for row in rows if row.get("ref")]
 
 
+def _branch_job_name(row):
+    """One branch-job row as `ref (conclusion, short-sha) run-url`.
+
+    The ref already carries the job (`repo workflow/check`); the
+    conclusion, the short head SHA and the run URL ride in the detail
+    because the verdict keeps only refs and details. Blanks drop out,
+    so a repo-level row still reads as just its repository.
+    """
+    ref = str(row.get("ref") or "")
+    bits = []
+    if row.get("conclusion"):
+        bits.append(str(row.get("conclusion")))
+    head = str(row.get("head_sha") or "")
+    if head:
+        bits.append(head[:7])
+    name = ref + (f" ({', '.join(bits)})" if bits else "")
+    url = str(row.get("run_url") or "")
+    return f"{name} {url}".rstrip() if url else name
+
+
 def _pr_cause(row, pr_idle_s):
     """Why one pull-request row needs attention, or None when it does not.
 
@@ -384,15 +404,12 @@ def decide(
         if isinstance(row, dict) and row.get("ref")
     ]
     if branch_jobs:
-        names = ", ".join(
-            f"{row.get('ref')}" + (f" ({row.get('check')})" if row.get("check") else "")
-            for row in branch_jobs
-        )
         triggers.append(
             {
                 "kind": TRIGGER_BRANCH,
                 "refs": _refs(branch_jobs),
-                "detail": f"{len(branch_jobs)} failed branch job(s): {names}",
+                "detail": f"{len(branch_jobs)} failed branch job(s): "
+                + ", ".join(_branch_job_name(row) for row in branch_jobs),
             }
         )
 
@@ -882,6 +899,80 @@ def _pr_rows_for_repo(repo, tracker, forge, live_keys, now_epoch, unreadable):
     return rows
 
 
+def _branch_job_rows(repo, forge, partial, unreadable):
+    """One row per failed check behind a red default branch (thin seam).
+
+    A forge with `branch_checks` names each failing job (its workflow
+    or app, check, head SHA, run URL and conclusion); without it the
+    row names only the repository, as before. A red listing with no
+    failed checks is a status-red head with green runs, so the row
+    still names the repository: the break is proven even when no job
+    identifies it. An unreadable enumeration keeps the proven red row
+    and reports the enumeration as `unreadable` instead of guessing;
+    a truncated enumeration reports what it saw plus the truncation,
+    never a quiet row. Every row stamps the read itself fresh: the
+    seam reports no age, so the signal fires with no age limit.
+    """
+
+    def _fallback():
+        partial["branch_jobs"].append({"ref": repo, "check": "default-branch", "age_s": 0.0})
+
+    def _broken(detail):
+        unreadable.append({"source": f"{repo} branch", "detail": detail})
+
+    from korapy import forge as forge_iface
+
+    checks_fn = getattr(forge, "branch_checks", None)
+    if checks_fn is None:
+        _fallback()
+        return
+    try:
+        result = checks_fn(repo)
+    except Exception as err:
+        _broken(f"{type(err).__name__}: {err}")
+        _fallback()
+        return
+    if not isinstance(result, forge_iface.BranchChecks):
+        _broken(f"reader returned {type(result).__name__}")
+        _fallback()
+        return
+    checks = getattr(result, "checks", None)
+    if not isinstance(checks, (list, tuple)):
+        _broken(f"reader returned {type(checks).__name__}")
+        _fallback()
+        return
+    rows = []
+    for check in checks:
+        if (
+            not isinstance(check, forge_iface.BranchCheck)
+            or not check.workflow
+            or not check.check
+            or not check.head_sha
+            or not check.run_url
+            or not check.conclusion
+        ):
+            _broken("branch check answer is unusable")
+            _fallback()
+            return
+        rows.append(
+            {
+                "ref": f"{repo} {check.workflow}/{check.check}",
+                "check": check.check,
+                "workflow": check.workflow,
+                "head_sha": check.head_sha,
+                "run_url": check.run_url,
+                "conclusion": check.conclusion,
+                "age_s": 0.0,
+            }
+        )
+    if rows:
+        partial["branch_jobs"].extend(rows)
+    else:
+        _fallback()
+    if not result.complete:
+        _broken("listing truncated: unseen checks unproven")
+
+
 def read_remote(
     root=None,
     repos=(),
@@ -1000,12 +1091,7 @@ def read_remote(
                     unreadable.append(_unreadable(f"{repo} branch", err))
                     continue
                 if green is False:
-                    # The forge seam reports only green or red, so the
-                    # break's own age is unknown: the row stamps the
-                    # read itself fresh until per-job enumeration lands.
-                    partial["branch_jobs"].append(
-                        {"ref": repo, "check": "default-branch", "age_s": 0.0}
-                    )
+                    _branch_job_rows(repo, forge, partial, unreadable)
 
     if store_items is not None and repos:
         decisions, unstarted = _store_signal_rows(
