@@ -981,5 +981,80 @@ class LiveAgreementCase(SweepCase):
         self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
 
 
+class PlanClaimScopeTest(SweepCase):
+    """The sweep plan only reads claims behind open issues."""
+
+    def plan_with_store(self, items, store):
+        tracker = FakeBoardTracker(list(items))
+        return boardcli._plan_repo(
+            entry(),
+            tracker,
+            store=store,
+            now=T0,
+            pulls_max_calls=20,
+            live=None,
+            root=self.tmp.name,
+        )
+
+    def test_plan_skips_closed_and_pr_claim_lookups(self):
+        store = board.open_store(self.path)
+        try:
+            real_claim_of = store.claim_of
+            seen = []
+            with mock.patch.object(
+                store,
+                "claim_of",
+                side_effect=lambda repo, number: seen.append(number) or real_claim_of(repo, number),
+            ):
+                self.plan_with_store(
+                    [
+                        card(7, status="Available"),
+                        card(8, state="closed", status="Available"),
+                        card(9, status="Available", kind="pr"),
+                    ],
+                    store,
+                )
+        finally:
+            store.close()
+        self.assertIn(7, seen)
+        self.assertNotIn(8, seen)
+        self.assertNotIn(9, seen)
+
+    def test_plan_closed_only_poll_makes_no_claim_reads(self):
+        store = board.open_store(self.path)
+        try:
+            with mock.patch.object(store, "claim_of", side_effect=AssertionError("no claim read")):
+                moves, notes, blocked, _ = self.plan_with_store(
+                    [card(8, state="closed", status="Available")], store
+                )
+        finally:
+            store.close()
+        self.assertEqual(blocked, "")
+        self.assertTrue(any(move.number == 8 for move in moves))
+
+    def test_plan_tolerates_corrupt_closed_claim_row(self):
+        store = board.open_store(self.path)
+        try:
+            real_claim_of = store.claim_of
+
+            def flaky(repo, number):
+                if number == 8:
+                    raise board.StoreError("corrupt claim row")
+                return real_claim_of(repo, number)
+
+            with mock.patch.object(store, "claim_of", side_effect=flaky):
+                moves, notes, blocked, _ = self.plan_with_store(
+                    [
+                        card(7, status="Available"),
+                        card(8, state="closed", status="Available"),
+                    ],
+                    store,
+                )
+        finally:
+            store.close()
+        self.assertEqual(blocked, "")
+        self.assertTrue(any(move.number == 8 for move in moves))
+
+
 if __name__ == "__main__":
     unittest.main()
