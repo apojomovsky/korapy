@@ -385,14 +385,15 @@ def pick(
     Each release counts as one more live agent for the rest of the
     pick, so the fleet never releases past the room it saw. `used_today`
     counts this UTC day's releases against `config.max_per_day`
-    (zero means no daily cap). Order is highest priority first, then
-    oldest first; at most `config.max_per_pass` releases (zero
-    releases nothing).
+    (zero means no daily cap). An unreadable `used_today` (a bool, a
+    non-integer or a negative count) fails closed like an unreadable
+    live count: every ticket skips naming the day count. Order is
+    highest priority first, then oldest first; at most
+    `config.max_per_pass` releases (zero releases nothing).
     """
     live, cap = live_counts(live_total, total_cap)
-    if not isinstance(used_today, int) or isinstance(used_today, bool) or used_today < 0:
-        used_today = 0
-    if config.max_per_day > 0:
+    day_unknown = isinstance(used_today, bool) or not isinstance(used_today, int) or used_today < 0
+    if config.max_per_day > 0 and not day_unknown:
         remaining = max(0, config.max_per_day - used_today)
     else:
         remaining = None
@@ -413,6 +414,9 @@ def pick(
                 skip(ticket, "agent count unreadable, triage-release waits")
             else:
                 skip(ticket, "host agent cap unreadable, triage-release waits")
+            continue
+        if day_unknown:
+            skip(ticket, "day count unreadable, triage-release waits")
             continue
         if effective >= config.below:
             skip(
@@ -463,6 +467,8 @@ def skip_category(reason) -> str:
         return "agent-unknown"
     if "agent cap unreadable" in reason:
         return "cap-unknown"
+    if "day count unreadable" in reason:
+        return "day-unknown"
     if "acts below" in reason:
         return "at-capacity"
     if "at its agent cap" in reason:
@@ -533,10 +539,12 @@ def summary_line(found, *, live_total, total_cap, config, used_today, preview=Fa
     live, cap = live_counts(live_total, total_cap)
     live_text = "-" if live is None else str(live)
     cap_text = "-" if cap is None else str(cap)
+    day_ok = isinstance(used_today, int) and not isinstance(used_today, bool) and used_today >= 0
+    used_text = str(used_today) if day_ok else "-"
     if config.max_per_day > 0:
-        daily = f"daily={used_today}/{config.max_per_day}"
+        daily = f"daily={used_text}/{config.max_per_day}"
     else:
-        daily = f"daily={used_today}/off"
+        daily = f"daily={used_text}/off"
     verb = "would-release" if preview else "released"
     head = "triage-release: preview:" if preview else "triage-release: summary:"
     return (
@@ -556,6 +564,7 @@ def summary_event(found, *, live_total, total_cap, config, used_today, released,
     live, cap = live_counts(live_total, total_cap)
     counts = skip_counts(found)
     waiting = len(found.picked or ()) + len(found.skipped or ())
+    day_ok = isinstance(used_today, int) and not isinstance(used_today, bool) and used_today >= 0
     return {
         "event": SUMMARY_EVENT,
         "at": at,
@@ -565,7 +574,7 @@ def summary_event(found, *, live_total, total_cap, config, used_today, released,
         "live": -1 if live is None else live,
         "below": config.below,
         "host_cap": -1 if cap is None else cap,
-        "used": used_today,
+        "used": used_today if day_ok else -1,
         "daily_cap": config.max_per_day,
         "top": top_category(counts),
     }
