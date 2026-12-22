@@ -883,6 +883,171 @@ class DriveReleaseTest(unittest.TestCase):
         self.assertIn("left held", text)
         self.assertTrue(kept)
 
+    def test_a_driven_membership_skip_logs_a_line_and_keeps(self):
+        import tempfile
+
+        def owners(repo, number):
+            return "blue"
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            handle = self.seed(directory, 7, "drive-aaa-7", 3 * DAY)
+            try:
+                count, text, events = self.release(
+                    handle,
+                    tracker_factory=lambda repo: None,
+                    pulls_by_key={("app", 7): ()},
+                    stuck_project=owners,
+                    driven={"blue": ["other-repo"]},
+                )
+                kept = handle.claim_of("app", 7).agent
+            finally:
+                handle.close()
+        self.assertEqual(count, 0)
+        self.assertEqual(events, [])
+        self.assertTrue(kept)
+        self.assertIn("app#7", text)
+        self.assertIn("blue", text)
+        self.assertIn("left held", text)
+
+    def test_an_owner_with_no_driven_map_is_kept_like_the_stuck_path(self):
+        import tempfile
+
+        def owners(repo, number):
+            return "blue"
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            handle = self.seed(directory, 7, "drive-aaa-7", 3 * DAY)
+            try:
+                count, text, events = self.release(
+                    handle,
+                    tracker_factory=lambda repo: None,
+                    pulls_by_key={("app", 7): ()},
+                    stuck_project=owners,
+                    driven=None,
+                )
+                kept = handle.claim_of("app", 7).agent
+            finally:
+                handle.close()
+        self.assertEqual(count, 0)
+        self.assertEqual(events, [])
+        self.assertTrue(kept)
+        self.assertIn("app#7", text)
+        self.assertIn("left held", text)
+
+    def test_a_store_error_in_one_release_still_releases_the_rest(self):
+        import tempfile
+
+        from korapy import board as store
+
+        commented = []
+
+        class FakeTracker:
+            def comment(self, repo, number, body):
+                commented.append((repo, number))
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            handle = self.seed(directory, 7, "drive-aaa-7", 3 * DAY)
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=8,
+                    author="op",
+                    state="open",
+                    labels=[],
+                    priority="low",
+                    title="Title 8",
+                    body="Body",
+                    tracker_updated_at=NOW,
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+            handle.claim("app", 8, "drive-bbb-8", "host-1", now=NOW - 3 * DAY)
+            real_release = handle.release
+
+            def flaky_release(repo, number, agent, epoch, *, now):
+                if (repo, number) == ("app", 7):
+                    raise store.StoreError("row deleted mid-pass")
+                return real_release(repo, number, agent, epoch, now=now)
+
+            handle.release = flaky_release
+            try:
+                count, text, events = self.release(
+                    handle,
+                    tracker_factory=lambda repo: FakeTracker(),
+                    pulls_by_key={("app", 7): (), ("app", 8): ()},
+                )
+            finally:
+                handle.close()
+        self.assertEqual(count, 1)
+        self.assertIn(("app", 8), commented)
+        self.assertIn("app#7", text)
+        self.assertEqual([event["ticket"] for event in events], ["app#8"])
+
+    def test_a_managed_claim_outside_policy_still_fetches_pulls(self):
+        import io
+        import os
+        import tempfile
+
+        from korapy import admission, board, drive
+        from korapy import projects as projects_mod
+        from tests.test_drive import policy_source
+        from tests.test_tracker import FakeTracker
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-fetch-") as tmp:
+            root = os.path.join(tmp, "ops", "blue")
+            os.makedirs(root, exist_ok=True)
+            with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[drive]\narea_prefix = ""\n')
+            policy_path = os.path.join(tmp, "blue.py")
+            with open(policy_path, "w", encoding="utf-8") as handle:
+                handle.write(policy_source([]))
+            project = projects_mod.Project(
+                name="blue",
+                unit_prefix="blue-agent-",
+                root=root,
+                eligibility=policy_path + ":eligible",
+            )
+            items = [
+                board.Item(
+                    repo="app",
+                    number=7,
+                    kind="issue",
+                    title="Title 7",
+                    body="Body",
+                    state="open",
+                    author="operator",
+                    labels=[],
+                    priority="high",
+                    assignees=[],
+                    url="https://example.com/app/7",
+                    tracker_updated_at=1000.0,
+                    extra={},
+                    agent="drive-aaa-7",
+                )
+            ]
+            fake = FakeTracker()
+            out = io.StringIO()
+            _, _, _, _, _, pulls_by_key, _ = drive._gate_all(
+                items,
+                [project],
+                out,
+                now=NOW,
+                live_set=frozenset(),
+                limits=admission.Limits(total=4),
+                quota_for={"blue": drive.QuotaSource(chains={}, stale_after=10**12)},
+                pool=None,
+                ledger_data={},
+                read_labels=lambda kind, repo, number: [],
+                hold_label="hold",
+                index_for=drive.pulls_index_for(lambda repo: fake),
+                pulls_max_calls=20,
+                claims_by_key={("app", 7): NOW - 3 * DAY},
+                driven={"blue": frozenset({"app"})},
+            )
+        self.assertIsNotNone(pulls_by_key)
+        self.assertIn(("app", 7), pulls_by_key or {})
+
 
 if __name__ == "__main__":
     unittest.main()
