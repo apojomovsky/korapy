@@ -6102,6 +6102,8 @@ def sync_all(
     now,
     pulls_max_calls=None,
     live=None,
+    hold_labels=None,
+    hold_label=hold.HOLD_LABEL,
     audit_per_pass=None,
     rest_budget=None,
     driven=None,
@@ -6128,7 +6130,11 @@ def sync_all(
     ``(repo, number)`` keys with a live agent, or None when liveness
     is unknown: the board step derives Claimed only for live claims
     (unknown reads every claim as live), so a stale Claimed card
-    falls back to In review or Available. ``audit_per_pass`` caps the
+    falls back to In review or Available. ``hold_labels`` maps project
+    names to their ``board.hold_label`` (``hold_label`` the default):
+    the board step derives Status on each repo's own hold, so a held
+    card is never Claimed whatever the project names its label.
+    ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
     audit; a broken host setting fails the pass as a configuration
@@ -6347,6 +6353,7 @@ def sync_all(
             max_pages=tracker.board_poll_pages,
             pulls_max_calls=pulls_max_calls,
             live=live,
+            hold_label=(hold_labels or {}).get(project, hold_label),
         )
         seen += board_result.items_seen
         board_kept, board_spent = _without_share_spent(board_result.errors, slice_budget)
@@ -6668,6 +6675,244 @@ def release_orphans(
                 }
             )
         released += 1
+    return released
+
+
+def stale_claim_body(repo, number, *, holder, age_s, last_event) -> str:
+    """The ticket comment behind a stale-claim release. Pure.
+
+    Names the holder, the age, the missing live agent and pull
+    request, and the last agent event, so the ticket records why its
+    claim went away and how to reclaim it.
+    """
+    return (
+        f"korapy drive released the stale claim by `{holder}` on {repo}#{number}: "
+        f"claimed {needsyou.format_span(age_s)} with no live agent and no open pull "
+        f"request ({last_event}). Resume or start the ticket to reclaim it."
+    )
+
+
+def release_stale_claim(store, claim, tracker, *, age_s, last_event, now, out, events=None):
+    """Post the stale notice, then release the claim. One row only.
+
+    The comment goes first, like the give-up path: a comment failure
+    keeps the claim with nothing posted, so the retry cannot duplicate
+    a comment that never landed. A lost release race keeps the row
+    for a later pass. With no tracker the release is deferred, never
+    blind: an unrecorded release would strand the ticket with no note
+    of why its claim went away.
+    """
+    ref = f"{claim.repo}#{claim.number}"
+    if tracker is None:
+        print(f"{ref}: stale claim past the window, release deferred (no tracker)", file=out)
+        return
+    try:
+        tracker.comment(
+            claim.repo,
+            claim.number,
+            stale_claim_body(
+                claim.repo,
+                claim.number,
+                holder=claim.agent,
+                age_s=age_s,
+                last_event=last_event,
+            ),
+        )
+    except iface.TrackerError as problem:
+        print(f"{ref}: stale-claim write failed ({problem}), claim kept", file=out)
+        return
+    try:
+        store.release(claim.repo, claim.number, claim.agent, claim.epoch, now=now)
+    except board.Claimed:
+        print(f"{ref}: stale-claim release raced a re-claim, left held", file=out)
+        return
+    print(f"{ref}: released stale claim by `{claim.agent}`, epoch {claim.epoch} kept", file=out)
+    if events is not None:
+        events.append(
+            {
+                "event": "release",
+                "at": now,
+                "ticket": ref,
+                "agent": claim.agent,
+                "cause": "stale-claim",
+            }
+        )
+
+
+def release_stale_claims(
+    store,
+    *,
+    items,
+    live_units=None,
+    agent_states=None,
+    agent_tickets=None,
+    pulls_by_key=None,
+    hold_label=hold.HOLD_LABEL,
+    hold_labels=None,
+    hold_disagreements=None,
+    stuck_project=None,
+    driven=None,
+    finished=None,
+    agent_roles=None,
+    tracker_factory=None,
+    now,
+    max_age_s,
+    out,
+    events=None,
+    sync_failed_repos=None,
+    budget_skipped_repos=None,
+) -> int:
+    """Release managed claims stale past the window, one comment each.
+
+    A row qualifies when its claim is managed, older than ``max_age_s``
+    (through ``boardsweep.stale_claimed``, the one stale check), with
+    no live agent, no open pull request, no hold label and no review
+    round behind it: the board would no longer show it as Claimed, so
+    the loop releases it and records why in the ticket instead of
+    restarting it. A row whose owning project disagrees on
+    ``board.hold_label`` (``hold_disagreements``, resolved once per
+    pass beside the labels) keeps its claim with a logbook line, like
+    the stuck path: the hold check cannot name the owning entry's
+    label, so it refuses to judge instead of releasing under the wrong
+    one. Unknown liveness prints one line for the pass and keeps
+    every claim; a row the pass never listed pulls for prints one
+    line and is kept, so the pass never reads quiet about what it
+    could not check. Rows in
+    ``sync_failed_repos`` are refused with one line per claim-holding
+    repo, like the orphan and stuck paths: their rows are unverified
+    this pass. A finished research row awaiting settlement is never
+    released here, whatever its age: its Findings comment settles it,
+    like the orphan scan. A failed comment or a lost release race
+    keeps the row for a later pass. Returns the released count.
+    """
+    window = boardsweep.claimed_window_or_default(max_age_s)
+    pulls_map = pulls_by_key if isinstance(pulls_by_key, Mapping) else {}
+    candidates = []
+    for item in items or ():
+        if getattr(item, "state", "open") != "open":
+            continue
+        if _repo_unverified(item.repo, sync_failed_repos):
+            continue
+        try:
+            claim = store.claim_of(item.repo, item.number)
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(f"{item.repo}#{item.number}: claim unreadable ({problem}), left held", file=out)
+            continue
+        if claim is None or not claim.agent or not is_managed_agent(claim.agent):
+            continue
+        if _research_awaiting_settlement(item, claim, finished):
+            continue
+        candidates.append((item, claim))
+    if not candidates:
+        for repo in _refused_repos_with_claims(store, sync_failed_repos):
+            cause = _refusal_cause(repo, budget_skipped_repos)
+            print(f"stale-claim recovery refused {repo}: {cause}, claims kept", file=out)
+        return 0
+    live = status_live_keys(
+        [(item.repo, item.number) for item, _ in candidates],
+        live_units=live_units,
+        agent_states=agent_states,
+        agent_tickets=agent_tickets,
+    )
+    if live is None:
+        print("stale-claim recovery skipped: agent liveness unknown, claims kept", file=out)
+        return 0
+    rows = []
+    pull_keys = set()
+    for item, claim in candidates:
+        key = (item.repo, item.number)
+        pulls = pulls_map.get(key)
+        if pulls is None:
+            print(f"{item.repo}#{item.number}: pulls not checked this pass, claim kept", file=out)
+            continue
+        if any(getattr(pull, "state", "") == "open" for pull in pulls):
+            pull_keys.add(key)
+            continue
+        owner = stuck_project(item.repo, item.number) if stuck_project is not None else None
+        if owner is not None and driven is not None:
+            allowed = driven.get(owner)
+            if allowed is None or item.repo not in allowed:
+                continue
+        if owner is not None and owner in (hold_disagreements or {}):
+            print(
+                f"{item.repo}#{item.number}: project {owner!r} has conflicting"
+                " board.hold_label entries, left held",
+                file=out,
+            )
+            continue
+        label = (hold_labels or {}).get(owner, hold_label) if owner else hold_label
+        if hold.labels_held(getattr(item, "labels", None) or (), label):
+            continue
+        seen = entry_for_claim(claim, agent_states=agent_states, agent_tickets=agent_tickets)
+        span = (
+            needsyou.format_span(now - seen[2])
+            if seen is not None and isinstance(seen[2], (int, float))
+            else "unknown"
+        )
+        if span == "unknown":
+            last_event = ""
+        else:
+            last_event = f"last heartbeat {span} ago"
+        rows.append(
+            {
+                "repo": item.repo,
+                "number": item.number,
+                "claimed_at": claim.claimed_at,
+                "agent": claim.agent,
+                "labels": [],
+                "last_event": last_event,
+                "review_round": holder_role(
+                    claim.agent,
+                    item.repo,
+                    item.number,
+                    agent_states=agent_states,
+                    agent_tickets=agent_tickets,
+                    agent_roles=agent_roles,
+                )
+                == reviewrecord.REVIEWER_ROLE,
+            }
+        )
+    stale = {
+        (found.repo, found.number): found
+        for found in boardsweep.stale_claimed(
+            rows,
+            live=live,
+            pulls=pull_keys,
+            hold_label=None,
+            now=now,
+            max_age_s=window,
+        )
+    }
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
+        cause = _refusal_cause(repo, budget_skipped_repos)
+        print(f"stale-claim recovery refused {repo}: {cause}, claims kept", file=out)
+    by_key = {(item.repo, item.number): (item, claim) for item, claim in candidates}
+    released = 0
+    for key in sorted(stale):
+        item, claim = by_key[key]
+        found = stale[key]
+        tracker = None
+        if tracker_factory is not None:
+            try:
+                tracker = tracker_factory(item.repo)
+            except KeyError:
+                tracker = None
+        release_stale_claim(
+            store,
+            claim,
+            tracker,
+            age_s=found.age_s,
+            last_event=found.last_event,
+            now=now,
+            out=out,
+            events=events,
+        )
+        try:
+            kept = store.claim_of(item.repo, item.number)
+        except (board.StoreError, sqlite3.Error):
+            continue
+        if kept is None or not kept.agent:
+            released += 1
     return released
 
 
@@ -7609,12 +7854,13 @@ def give_up_body(repo, number, *, observed, restarts):
 def holder_role(holder, repo, number, *, agent_states, agent_tickets, agent_roles):
     """The registry role behind this claim holder, or None. Pure.
 
-    The only reader of `agent_roles` by holder: it resolves the
-    holder to its registry entry through `entry_for_claim` (by
-    ticket, never by holder id) and reads that entry's role, so a
-    unit-name-keyed role map is never keyed by an opaque drive id.
-    Unknown holders and entries without a recorded role read as
-    None, which every caller treats as not a reviewer.
+    One of the readers of `agent_roles` by holder (the other is the
+    stale-claim release): it resolves the holder to its registry
+    entry through `entry_for_claim` (by ticket, never by holder id)
+    and reads that entry's role, so a unit-name-keyed role map is
+    never keyed by an opaque drive id. Unknown holders and entries
+    without a recorded role read as None, which every caller treats
+    as not a reviewer.
     """
     entry = entry_for_claim(
         _holder_claim(holder, repo, number),
@@ -13148,6 +13394,14 @@ def _launching_pass_body(
         if sync_order:
             print(f"korapy drive: sync order: {', '.join(sync_order)}", file=err)
     try:
+        sync_projects = (projects_fn or projects.load_all)()
+    except projects.ProjectsError:
+        # The read-inputs step below reports a projects failure as a
+        # usage error; the board sync degrades to the default hold
+        # label meanwhile instead of failing the pass twice.
+        sync_projects = ()
+    sync_hold_labels, _ = hold_labels_for(sync_projects)
+    try:
         (
             seen,
             sync_errors,
@@ -13166,6 +13420,8 @@ def _launching_pass_body(
             now=now,
             pulls_max_calls=pulls_max_calls,
             live=sync_live,
+            hold_labels=sync_hold_labels,
+            hold_label=hold_label,
             rest_budget=rest_budget,
             driven=driven if project_budgets is not None else None,
             project_order=sync_order,
@@ -13755,6 +14011,36 @@ def _launching_pass_body(
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: stuck handling skipped ({problem})", file=err)
+        try:
+            claimed_max_age_s = boardsweep.claimed_max_age_limit()
+        except settings.SettingsError as problem:
+            print(f"korapy drive: {problem}", file=err)
+            return finish(USAGE)
+        try:
+            release_stale_claims(
+                store,
+                items=_items,
+                live_units=live_units,
+                agent_states=agent_states,
+                agent_tickets=agent_tickets,
+                pulls_by_key=pulls_by_key,
+                hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
+                stuck_project=stuck_project,
+                driven=driven,
+                finished=finished,
+                agent_roles=agent_roles,
+                tracker_factory=tracker_factory,
+                now=now,
+                max_age_s=claimed_max_age_s,
+                out=out,
+                events=journal,
+                sync_failed_repos=failed_repos,
+                budget_skipped_repos=budget_skipped_repos,
+            )
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(f"korapy drive: stale-claim recovery skipped ({problem})", file=err)
     # Bound on every path: the cap note below reads `total` even when day
     # tracking is off (its attention reads None then, the cap being off).
     total = day_units.total if day_units is not None else day_used + started

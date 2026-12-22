@@ -448,6 +448,7 @@ what it means. Do not edit this table by hand.
 | `agents.reviewer_max_time` | `'3h'` | wall-clock limit for reviewer runs, like 30m; when unset it follows agents.max_time |
 | `agents.unit_prefix` | `'korapy-agent-'` | prefix of transient agent unit names |
 | `board.add_per_pass` | `20` | missing board issues added per repo per pass (default: 20; 0 or less adopts nothing) |
+| `board.claimed_max_age_s` | `86400` | seconds a claimed card may sit with no live agent and no open pull request before it counts as stale |
 | `board.drift_max_age_s` | `600` | seconds a card may stay out of step with its issue before the doctor fails the repo |
 | `board.hold_label` | `'hold'` | label that holds a ticket for the maintainer |
 | `board.hold_max_age_s` | `1209600` | seconds a held ticket may sit unchanged before the attention rows name it |
@@ -472,7 +473,6 @@ what it means. Do not edit this table by hand.
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
-| `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
 | `drive.answered_max_age_s` | `86400` | seconds an answered ticket may sit without a close or resume before it counts as needing attention |
 | `drive.area_cap` | `1` | workers that may run at once in one label area (1 keeps the single lane) |

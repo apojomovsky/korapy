@@ -51,7 +51,7 @@ def option_names(id_to_name) -> dict:
     return by_name
 
 
-def derive(state, has_open_pull, claimed):
+def derive(state, has_open_pull, claimed, *, held=False):
     """The derived status key for one card: closed wins over everything,
     then a live claim, then an open linked pull request, else available.
 
@@ -60,7 +60,12 @@ def derive(state, has_open_pull, claimed):
     In review (open pull) or Available. A live claim beats an open
     pull, so a card reads Claimed again while a worker fixes review
     findings or a red check, and In review once the worker is gone.
+    A held card is never Claimed: the maintainer holds it, so it reads
+    In review (open pull) or Available whatever its claim says, and
+    the loop never picks it back up.
     """
+    if held:
+        claimed = False
     if state == "closed":
         return DONE
     if claimed:
