@@ -909,8 +909,32 @@ def held_attention(holds_view, *, now):
     return hold.attention(enriched, hold_label=label, max_age_s=window, now=now)
 
 
+def _ui_reviews(view):
+    """The UI-waiting rows for the attention band (pure).
+
+    A list of plain row dicts passes through; anything else (None,
+    the `unknown` sentinel, an exception from a torn record, a
+    wrong-shaped view) reads `unknown`, never an error, so the
+    UI review read never breaks the band. Row shapes are the
+    producer's contract (`uireview.waiting_rows`): each row names
+    its `ref` and the `head` it waits for.
+    """
+    if isinstance(view, str) and view == "unknown":
+        return "unknown"
+    if view is None or isinstance(view, Exception):
+        return "unknown"
+    if not isinstance(view, (list, tuple)) or any(not isinstance(row, dict) for row in view):
+        return "unknown"
+    return list(view)
+
+
 def attention(
-    events, doctor_view=None, held="unknown", merge_refusals="unknown", ship_gave_up="unknown"
+    events,
+    doctor_view=None,
+    held="unknown",
+    merge_refusals="unknown",
+    ship_gave_up="unknown",
+    ui_reviews="unknown",
 ):
     """The attention band from unresolved event rows (pure).
 
@@ -937,10 +961,16 @@ def attention(
     ticket branch whose suite failed twice, each with its ticket,
     branch, failed tests, log path, age and retry verdict); anything
     unreadable reads `unknown`, never an error, like the refusals.
+    `ui_reviews` carries the tickets waiting on a UI review (one
+    row per `tui`-scoped ticket whose latest approving review head
+    has no UI approval, each with its ref, the head it waits for
+    and its title); anything unreadable reads `unknown`, like the
+    refusals.
     """
     failing = _doctor_failing(doctor_view)
     refusals = _merge_refusals(merge_refusals)
     ships = _ship_give_ups(ship_gave_up)
+    waiting = _ui_reviews(ui_reviews)
     if events is None:
         return {
             "state": "unknown",
@@ -952,6 +982,7 @@ def attention(
             "held_attention": held,
             "merge_refusals": refusals,
             "ship_gave_up": ships,
+            "ui_reviews": waiting,
             "items": "unknown",
         }
     if isinstance(events, Exception):
@@ -965,6 +996,7 @@ def attention(
             "held_attention": held,
             "merge_refusals": refusals,
             "ship_gave_up": ships,
+            "ui_reviews": waiting,
             "items": [],
             "error": str(events) or repr(events),
         }
@@ -979,6 +1011,7 @@ def attention(
             "held_attention": held,
             "merge_refusals": refusals,
             "ship_gave_up": ships,
+            "ui_reviews": waiting,
             "items": [],
             "error": f"attention events is {type(events).__name__}, want a list of rows",
         }
@@ -1013,6 +1046,7 @@ def attention(
         "held_attention": held,
         "merge_refusals": refusals,
         "ship_gave_up": ships,
+        "ui_reviews": waiting,
         "items": list(needs) + list(merges) + list(findings),
     }
 
