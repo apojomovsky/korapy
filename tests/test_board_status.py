@@ -881,6 +881,34 @@ class DriveStatusTest(unittest.TestCase):
             boardstatus.StatusRecord(option_id="opt-d", derived=boardstatus.DONE),
         )
 
+    def test_sync_all_derives_a_custom_hold_label_as_available(self):
+        self.seed(7)
+        self.store.claim(REPO, 7, "drive-aaa-7", "host-1", now=T0)
+        reader = BoardStepReader([card(7, status="Claimed", labels=["paused"])])
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+            _failed,
+        ) = self.drive.sync_all(
+            self.store,
+            lambda repo: reader,
+            operators=["alice"],
+            now=T0,
+            live={(REPO, 7)},
+            driven={"proj": [REPO]},
+            hold_labels={"proj": "paused"},
+        )
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-a")])
+        self.assertEqual(status_errors, [])
+        self.assertEqual(errors, [])
+
     def test_sync_all_carries_status_failures_out(self):
         self.seed(7)
         reader = BoardStepReader(
