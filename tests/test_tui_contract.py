@@ -406,6 +406,17 @@ def make_recipe(name):
     raise AssertionError(f"Makefile has no {name} target")
 
 
+def clippy_steps_lint_test_targets(recipe):
+    """Every cargo clippy step lints test targets; a bare step raises."""
+    matches = list(re.finditer(r"cargo clippy(?: ([^&|;\n]*))?", recipe))
+    assert matches, "tui-check has no cargo clippy step"
+    for match in matches:
+        args = match.group(1)
+        assert args is not None, "cargo clippy step lints no targets"
+        assert "--all-targets" in args, f"clippy step misses --all-targets: {args!r}"
+        assert "-D warnings" in args, f"clippy step misses -D warnings: {args!r}"
+
+
 class TuiImageReads(unittest.TestCase):
     """Every repo file a Rust test reads ships in the image.
 
@@ -469,12 +480,13 @@ class TuiImageGate(unittest.TestCase):
 
     def test_make_tui_check_clippy_lints_test_targets(self):
         """Clippy lints cfg(test) code, so a disabled test cannot stay green."""
-        recipe = make_recipe("tui-check")
-        invocations = re.findall(r"cargo clippy ([^&|;\n]*)", recipe)
-        self.assertTrue(invocations, "tui-check has no cargo clippy step")
-        for args in invocations:
-            self.assertIn("--all-targets", args)
-            self.assertIn("-D warnings", args)
+        clippy_steps_lint_test_targets(make_recipe("tui-check"))
+
+    def test_bare_clippy_step_fails_the_gate(self):
+        """A bare step cannot hide behind a flagged one."""
+        recipe = make_recipe("tui-check") + " && cargo clippy"
+        with self.assertRaises(AssertionError):
+            clippy_steps_lint_test_targets(recipe)
 
 
 MAKE_PRUNE_VAR = re.compile(r"\$\((TUI_PRUNE_PRE|TUI_PRUNE_POST)\)")
