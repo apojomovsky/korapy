@@ -194,6 +194,15 @@ def backfill_day_path(base=None):
     return os.path.join(base if base is not None else drive_dir(), BACKFILL_DAY_NAME)
 
 
+#: The UTC-day counter for the needs-triage self-release.
+TRIAGE_RELEASE_DAY_NAME = "triage-release-day.json"
+
+
+def triage_release_day_path(base=None):
+    """The triage-release count, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), TRIAGE_RELEASE_DAY_NAME)
+
+
 def _day_string(now):
     """The UTC calendar date of `now`, the day counter's key."""
     return datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date().isoformat()
