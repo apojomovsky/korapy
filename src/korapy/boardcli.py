@@ -176,7 +176,14 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
         return (), (), f"{repo}: {err}", "outage"
     # NOTE: the store reads below raise board.StoreError on corrupt
     # rows; sweep_root turns those into the repo's usage error.
-    claims_by_key = eligibility.claim_starts(store, cards)
+    claims_by_key = eligibility.claim_starts(
+        store,
+        [
+            card
+            for card in cards or ()
+            if getattr(card, "kind", "issue") == "issue" and card.state != "closed"
+        ],
+    )
     resolved = sync.status_pulls(
         entry_tracker,
         schema,
@@ -193,7 +200,7 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
     records = {}
     for card in normed:
         key = (card.repo, card.number)
-        if store.claim_of(card.repo, card.number) is not None:
+        if card.state != "closed" and store.claim_of(card.repo, card.number) is not None:
             claims.add(key)
         records[key] = store.status_set_of(card.repo, card.number)
     claims = boardsweep.live_claims(claims, live)
