@@ -121,8 +121,11 @@ def resolve_renotify_s(raw):
 #: the pass records them, the waiting line renders them, and the docs
 #: name them, so a rename is a user-visible change. The single home for
 #: the tuple: the drive records them, the dashboard renders them, and
-#: the classifiers below read them back.
-REFUSED_KINDS = ("share", "cap", "load", "pause", "slot")
+#: the classifiers below read them back. `disk` names a disk-pressure
+#: refusal (the launch gate refuses with exit 75 like any other
+#: capacity gate); like `slot` it maps to no watchdog cause and no
+#: waiting note, so a disk wait never promises a self-clearing slot.
+REFUSED_KINDS = ("share", "cap", "load", "pause", "disk", "slot")
 
 #: The parenthesized kind in a backoff-wait reason (`waiting for a
 #: slot (share)`), as the drive records it. The only parser for it: the
