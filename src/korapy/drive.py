@@ -1178,12 +1178,12 @@ def run_no_checks_repair(
                 slot_refused, due_repo, due_number, now=moment, max_s=refused_max
             )
             if backoff[0] == "wait":
-                _, wait_s, kind, _why = backoff
+                _, wait_s, kind, why = backoff
                 refused.append(
                     (
                         due_repo,
                         due_number,
-                        _waiting_reason(f"{due_repo}#{due_number}", kind, wait_s),
+                        _waiting_reason(f"{due_repo}#{due_number}", kind, wait_s, why),
                     )
                 )
                 quiet_wait.add((due_repo, due_number))
@@ -1239,7 +1239,10 @@ def run_no_checks_repair(
             )
             entry = slot_refused.get((due_repo, due_number), {})
             wait_s = max(0.0, entry.get("next_at", moment) - moment)
-            raise Exception(_waiting_reason(f"{due_repo}#{due_number}", kind, wait_s)) from problem
+            why = entry.get("reason", "")
+            raise Exception(
+                _waiting_reason(f"{due_repo}#{due_number}", kind, wait_s, why)
+            ) from problem
         recorded = record_worker_resume(resumes, due_repo, due_number, due_holder, now=moment)
         if worker_resume_state_path is not None:
             try:
@@ -1300,6 +1303,9 @@ def _run_answer_settlement(
     out=None,
     err=None,
     events=None,
+    refused_resumes=None,
+    refused_backoff_max_s=None,
+    refused_state_path=None,
 ):
     """Settle maintainer answers within the pass: close or resume. Thin seam.
 
@@ -1318,12 +1324,19 @@ def _run_answer_settlement(
     it as a decision again, as does a stale resume refusal that can never
     converge by retrying (an unclaimed holder, an exhausted budget, or
     no driving project); backoff waits and other launcher errors keep
-    retrying. Board repos read comments and restore the label through
+    retrying. A resume the launch path refuses for a slot (`CapFull`)
+    or a hold (`HeldError`) joins the same refused-resume backoff as
+    the claiming pass and the no-checks repair: the full reason logs
+    once per kind, retries wait longer after each refusal up to
+    `refused_backoff_max_s`, a freed slot or a new kind resets the
+    wait, and a resume that starts clears the ticket's streak. Board
+    repos read comments and restore the label through
     `labels_tracker_factory`
     (None leaves board tickets unreadable, exactly as before), while
     the close itself still goes through their own tracker and keeps
     refusing.
-    Returns `{"closed", "resumed", "refused", "worker_resumes"}`.
+    Returns `{"closed", "resumed", "refused", "worker_resumes",
+    "refused_resumes"}`.
     """
     live = set(live_units or ())
     candidates = []
@@ -1343,6 +1356,7 @@ def _run_answer_settlement(
             "resumed": [],
             "refused": [],
             "worker_resumes": dict(worker_resumes or {}),
+            "refused_resumes": dict(refused_resumes or {}),
         }
     comment_errors: dict = {}
     answer_comments_for = comments_for
@@ -1366,6 +1380,7 @@ def _run_answer_settlement(
             "resumed": [],
             "refused": [],
             "worker_resumes": dict(worker_resumes or {}),
+            "refused_resumes": dict(refused_resumes or {}),
         }
     resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
     resume_backoff = (
@@ -1377,6 +1392,32 @@ def _run_answer_settlement(
         resumes = prune_worker_resumes(load_worker_resumes(worker_resume_state_path), finished)
     else:
         resumes = dict(worker_resumes or {})
+    refused_max = (
+        refused_backoff_max_s
+        if refused_backoff_max_s is not None
+        else DEFAULT_REFUSED_BACKOFF_MAX_S
+    )
+    if refused_state_path is not None:
+        slot_refused = load_refused_resumes(refused_state_path)
+    else:
+        slot_refused = dict(refused_resumes or {})
+    by_repo = {repo: project for project, repos in (driven or {}).items() for repo in (repos or ())}
+    freed = {by_repo[repo] for (repo, _number) in (finished or {}) if repo in by_repo}
+    if freed:
+        slot_refused = reset_refusals_on_free(
+            slot_refused,
+            {key: by_repo.get(key[0]) for key in slot_refused},
+            freed,
+        )
+        if refused_state_path is not None:
+            try:
+                save_refused_resumes(refused_state_path, slot_refused)
+            except OSError as problem:
+                if err is not None:
+                    print(
+                        f"korapy drive: cannot save the refused-resume state: {problem}",
+                        file=err,
+                    )
     try:
         moment = float(now)
     except (TypeError, ValueError):
@@ -1393,6 +1434,7 @@ def _run_answer_settlement(
     refused = []
 
     def resume_one(repo, number, message):
+        nonlocal slot_refused
         key = (repo, number)
         row = table.get(key)
         if row is None:
@@ -1420,10 +1462,38 @@ def _run_answer_settlement(
         project = owners.get(key)
         if not project:
             raise RuntimeError(f"{repo}#{number}: no driving project, resume refused")
+        wait = refused_plan(slot_refused, repo, number, now=moment, max_s=refused_max)
+        if wait[0] == "wait":
+            _, wait_s, kind, why = wait
+            raise RuntimeError(_waiting_reason(f"{repo}#{number}", kind, wait_s, why))
         title = getattr(row, "title", "") or f"{repo}#{number}"
-        unit = launcher(
-            project, repo, number, "resume", holder, title, now=moment, message=message, idle=()
-        )
+        try:
+            unit = launcher(
+                project,
+                repo,
+                number,
+                "resume",
+                holder,
+                title,
+                now=moment,
+                message=message,
+                idle=(),
+            )
+        except (launch.CapFull, launch.HeldError) as problem:
+            slot_refused, kind, _logged = _note_refusal(
+                slot_refused,
+                repo,
+                number,
+                f"{problem}",
+                now=moment,
+                max_s=refused_max,
+                path=refused_state_path,
+                trouble=err,
+            )
+            entry = slot_refused.get((repo, number), {})
+            wait_s = max(0.0, entry.get("next_at", moment) - moment)
+            why = entry.get("reason", "")
+            raise RuntimeError(_waiting_reason(f"{repo}#{number}", kind, wait_s, why)) from problem
         recorded = record_worker_resume(resumes, repo, number, holder, now=moment)
         if worker_resume_state_path is not None:
             try:
@@ -1435,6 +1505,9 @@ def _run_answer_settlement(
                         file=err,
                     )
         resumes.update(recorded)
+        slot_refused = _clear_refused(
+            slot_refused, repo, number, path=refused_state_path, trouble=err
+        )
         return unit
 
     outcome = settle_answers(
@@ -1462,7 +1535,13 @@ def _run_answer_settlement(
             out=out,
             events=events,
         )
-    return {"closed": closed, "resumed": resumed, "refused": refused, "worker_resumes": resumes}
+    return {
+        "closed": closed,
+        "resumed": resumed,
+        "refused": refused,
+        "worker_resumes": resumes,
+        "refused_resumes": slot_refused,
+    }
 
 
 def _permanent_resume_refusal(reason) -> bool:
@@ -6974,13 +7053,16 @@ def refusal_kind(reason) -> str:
 
     `reason` is the `CapFull` (or other launch) text: a share refusal
     names the project's share, a cap refusal names a ceiling, a repo
-    cap, a full host, the resume reserve, quota or the day cap, a load
-    refusal names host load, saturation or pressure, and a pause
-    refusal names the pause or hold. Anything else reads `slot`, so a
-    new refusal shape still backs off instead of retrying hot.
+    cap, a full host, the resume reserve, quota or the day cap, a disk
+    refusal names the disk floor, a load refusal names host load,
+    saturation or pressure, and a pause refusal names the pause or
+    hold. Anything else reads `slot`, so a new refusal shape still
+    backs off instead of retrying hot.
     """
     text = reason if isinstance(reason, str) else str(reason or "")
     lowered = text.lower()
+    if "disk critically low" in lowered:
+        return "disk"
     if "share" in lowered:
         return "share"
     if "pause" in lowered or "held" in lowered or "hold" in lowered:
@@ -9194,8 +9276,8 @@ def _claim_and_launch(
                     continue
             planned = refused_plan(refused, gated.repo, gated.number, now=now, max_s=refused_max)
             if planned[0] == "wait":
-                _, wait_s, kind, _why = planned
-                rows.append(_backoff_skip(gated, kind, wait_s))
+                _, wait_s, kind, why = planned
+                rows.append(_backoff_skip(gated, kind, wait_s, why))
                 continue
             if holder_now:
                 try:
@@ -9279,7 +9361,9 @@ def _claim_and_launch(
                     )
                     entry = refused.get((gated.repo, gated.number), {})
                     wait_s = max(0.0, entry.get("next_at", now) - now)
-                    rows.append(_backoff_skip(gated, kind, wait_s, suffix.strip("; ")))
+                    why = entry.get("reason", "")
+                    detail = "; ".join(part for part in (why, suffix.strip("; ")) if part)
+                    rows.append(_backoff_skip(gated, kind, wait_s, detail))
                     continue
                 rows.append(
                     Gated(
@@ -9443,8 +9527,8 @@ def _claim_and_launch(
                 effective = "resume" if mode == "resume" else "fix"
             backoff = refused_plan(refused, gated.repo, gated.number, now=now, max_s=refused_max)
             if backoff[0] == "wait":
-                _, wait_s, kind, _why = backoff
-                rows.append(_backoff_skip(gated, kind, wait_s))
+                _, wait_s, kind, why = backoff
+                rows.append(_backoff_skip(gated, kind, wait_s, why))
                 continue
             key = f"{gated.repo}#{gated.number}"
             stamps = budgets.get(key, [])
@@ -9765,7 +9849,9 @@ def _claim_and_launch(
                     )
                     entry = refused.get((gated.repo, gated.number), {})
                     wait_s = max(0.0, entry.get("next_at", now) - now)
-                    rows.append(_backoff_skip(gated, kind, wait_s, suffix.strip("; ")))
+                    why = entry.get("reason", "")
+                    detail = "; ".join(part for part in (why, suffix.strip("; ")) if part)
+                    rows.append(_backoff_skip(gated, kind, wait_s, detail))
                     continue
                 rows.append(
                     Gated(
@@ -9960,8 +10046,8 @@ def _claim_and_launch(
                 continue
         backoff = refused_plan(refused, gated.repo, gated.number, now=now, max_s=refused_max)
         if backoff[0] == "wait":
-            _, wait_s, kind, _why = backoff
-            rows.append(_backoff_skip(gated, kind, wait_s))
+            _, wait_s, kind, why = backoff
+            rows.append(_backoff_skip(gated, kind, wait_s, why))
             continue
         agent, title, skipped = _fresh_claim(
             store,
@@ -10039,7 +10125,9 @@ def _claim_and_launch(
                 )
                 entry = refused.get((gated.repo, gated.number), {})
                 wait_s = max(0.0, entry.get("next_at", now) - now)
-                rows.append(_backoff_skip(gated, kind, wait_s, suffix.strip("; ")))
+                why = entry.get("reason", "")
+                detail = "; ".join(part for part in (why, suffix.strip("; ")) if part)
+                rows.append(_backoff_skip(gated, kind, wait_s, detail))
                 continue
             if not race and synthetic is not None:
                 try:
@@ -13395,6 +13483,9 @@ def _launching_pass_body(
                 out=out,
                 err=err,
                 events=journal,
+                refused_resumes=refused_resumes,
+                refused_backoff_max_s=refused_backoff_max_s,
+                refused_state_path=refused_state_path,
             )
         except iface.TrackerRateLimited as problem:
             print(f"korapy drive: answer comments rate limited ({problem}), pass stops", file=err)
@@ -13402,6 +13493,8 @@ def _launching_pass_body(
         if isinstance(_answer_outcome, dict):
             if "worker_resumes" in _answer_outcome:
                 worker_resumes = _answer_outcome["worker_resumes"]
+            if "refused_resumes" in _answer_outcome:
+                refused_resumes = _answer_outcome["refused_resumes"]
             # A close the tracker just took is not in the store yet, and a
             # resume just launched is not in the unit listing yet: without
             # the same-pass adjustment the gate below would still refuse
