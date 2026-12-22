@@ -1256,7 +1256,7 @@ class BranchChecksAdapterTest(unittest.TestCase):
                 self.assertTrue(result.complete)
                 self.assertEqual([check.check for check in result.checks], ["tests"])
 
-    def test_passed_rerun_beside_failed_attempt_reads_green(self):
+    def test_passed_rerun_beside_failed_attempt_stays_red(self):
         old = check_run_entry(
             "tests",
             conclusion="failure",
@@ -1273,7 +1273,9 @@ class BranchChecksAdapterTest(unittest.TestCase):
             with self.subTest(order=[run["id"] for run in pages[0]]):
                 result, _ = self.checks(pages)
                 self.assertTrue(result.complete)
-                self.assertEqual(list(result.checks), [])
+                (failed,) = result.checks
+                self.assertEqual(failed.run_id, 101)
+                self.assertEqual(failed.conclusion, "failure")
 
     def test_failed_rerun_beside_passed_attempt_stays_red(self):
         old = check_run_entry(
@@ -1344,6 +1346,25 @@ class BranchChecksAdapterTest(unittest.TestCase):
         result, calls = self.checks(pages)
         self.assertFalse(result.complete)
         self.assertEqual([check.check for check in result.checks], ["tests"])
+        check_calls = [call for call in calls if "check-runs" in call[1]]
+        self.assertEqual(len(check_calls), 5)
+
+    def test_red_past_the_page_bound_lists_nothing_and_reports_incomplete(self):
+        green_page = [check_run_entry(f"job-{i}", run_id=1000 + i) for i in range(100)]
+        pages = [list(green_page) for _ in range(5)]
+        pages.append(
+            [
+                check_run_entry(
+                    "tests",
+                    conclusion="failure",
+                    run_id=4242,
+                    completed_at="2026-12-01T02:00:00+00:00",
+                )
+            ]
+        )
+        result, calls = self.checks(pages)
+        self.assertFalse(result.complete)
+        self.assertEqual(list(result.checks), [])
         check_calls = [call for call in calls if "check-runs" in call[1]]
         self.assertEqual(len(check_calls), 5)
 

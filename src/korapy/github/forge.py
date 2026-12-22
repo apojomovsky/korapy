@@ -612,6 +612,51 @@ def _parse_changed_file(item, number):
     return name
 
 
+def _default_ref(run, repo):
+    """The quoted default-branch ref of ``repo`` (one resolver).
+
+    The gate and the per-job enumeration both resolve through it,
+    so their listings never diverge by resolution, only by read
+    time. Raises ``ForgeError``, never a guess.
+    """
+    if not _REPO.fullmatch(repo or ""):
+        raise forge.ForgeError(f"unusable forge repo {repo!r}")
+    owner, name = repo.split("/", 1)
+    try:
+        branch = gh.default_branch(owner, name, gh_run=run)
+    except Exception as err:
+        raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
+    if not branch:
+        raise forge.ForgeError(f"unusable default branch for {repo}")
+    return quote(branch, safe="")
+
+
+def _check_runs_payload(get, repo, ref, page):
+    """One validated check-runs page for the default-branch head.
+
+    The one shared page-reader the gate verdict and the per-job
+    enumeration both page through (doc 35, section 8, T1): fetching
+    and shape-checking live here, so a malformed page fails both
+    readers the same way. Returns the payload dict; the red verdict
+    (any completed non-green run) and the per-key failed rows derive
+    from it separately, and agree on a complete listing by design.
+    """
+    try:
+        payload = json.loads(
+            get(f"repos/{repo}/commits/{ref}/check-runs?per_page={PER_PAGE}&page={page}")
+        )
+    except forge.ForgeError:
+        raise
+    except Exception as err:
+        raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
+    if not isinstance(payload, dict):
+        raise _shape(f"check runs on {repo} are not an object")
+    runs = payload.get("check_runs")
+    if not isinstance(runs, list):
+        raise _shape(f"check runs on {repo} are not a list")
+    return payload
+
+
 class GithubForge:
     """``korapy.forge.Forge`` over ``gh api`` REST calls."""
 
@@ -1011,16 +1056,7 @@ class GithubForge:
         unknown state or an unusable page is ``ForgeError``, never a
         guess.
         """
-        if not _REPO.fullmatch(repo or ""):
-            raise forge.ForgeError(f"unusable forge repo {repo!r}")
-        owner, name = repo.split("/", 1)
-        try:
-            branch = gh.default_branch(owner, name, gh_run=self._run)
-        except Exception as err:
-            raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
-        if not branch:
-            raise forge.ForgeError(f"unusable default branch for {repo}")
-        ref = quote(branch, safe="")
+        ref = _default_ref(self._run, repo)
         try:
             payload = json.loads(self._get(f"repos/{repo}/commits/{ref}/status"))
         except forge.ForgeError:
@@ -1053,16 +1089,7 @@ class GithubForge:
         seen = 0
         running = False
         while True:
-            try:
-                payload = json.loads(
-                    self._get(
-                        f"repos/{repo}/commits/{ref}/check-runs?per_page={PER_PAGE}&page={page}"
-                    )
-                )
-            except forge.ForgeError:
-                raise
-            except Exception as err:
-                raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
+            payload = _check_runs_payload(self._get, repo, ref, page)
             verdict = _check_runs_green(payload, repo)
             if verdict is False:
                 return False
@@ -1079,52 +1106,32 @@ class GithubForge:
         """The failed checks on the default-branch head, deduped per job.
 
         Resolves the default branch through the repo object (one read
-        per call), then pages the head's check-runs listing to a short
-        page (past ``BRANCH_CHECK_RUNS_MAX_PAGES`` full pages it stops
-        with ``complete`` False). Every entry is validated before any
+        per call), then pages the head's check-runs listing through
+        the shared page-reader to a short page (past
+        ``BRANCH_CHECK_RUNS_MAX_PAGES`` full pages it stops with
+        ``complete`` False). Every entry is validated before any
         red verdict, so the reading never depends on entry order;
-        entries dedupe by ``(workflow, check)`` with the greatest
-        ``completed_at`` winning (tie-break the greater run id, null
-        below any timestamp), so a passed rerun beside its older
-        failed attempt reads green while a failed attempt beside its
-        in-flight rerun still reads red, matching
-        ``default_branch_green``. Only completed failures list; a
-        malformed page is ``ForgeError``, never a guess.
+        entries dedupe by ``(workflow, check)`` with any completed
+        failure beating green and running entries (latest failure
+        wins by greatest ``completed_at``, tie-break the greater run
+        id), so the enumeration agrees with ``default_branch_green``
+        on a complete listing: empty with ``complete`` True means no
+        completed failure, and a red verdict then is a status-red
+        head. Only completed failures list; a malformed page is
+        ``ForgeError``, never a guess.
         """
-        if not _REPO.fullmatch(repo or ""):
-            raise forge.ForgeError(f"unusable forge repo {repo!r}")
-        owner, name = repo.split("/", 1)
-        try:
-            branch = gh.default_branch(owner, name, gh_run=self._run)
-        except Exception as err:
-            raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
-        if not branch:
-            raise forge.ForgeError(f"unusable default branch for {repo}")
-        ref = quote(branch, safe="")
+        ref = _default_ref(self._run, repo)
         best: dict[tuple[str, str], tuple[tuple[bool, float, int], forge.BranchCheck, bool]] = {}
         complete = True
         page = 1
         while True:
-            try:
-                payload = json.loads(
-                    self._get(
-                        f"repos/{repo}/commits/{ref}/check-runs?per_page={PER_PAGE}&page={page}"
-                    )
-                )
-            except forge.ForgeError:
-                raise
-            except Exception as err:
-                raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
-            if not isinstance(payload, dict):
-                raise _shape(f"check runs on {repo} are not an object")
-            runs = payload.get("check_runs")
-            if not isinstance(runs, list):
-                raise _shape(f"check runs on {repo} are not a list")
-            for run in runs:
+            payload = _check_runs_payload(self._get, repo, ref, page)
+            for run in payload["check_runs"]:
                 key, order, entry, red = _parse_branch_check(run, repo, repo)
-                if key not in best or order > best[key][0]:
+                prev = best.get(key)
+                if prev is None or (red, order) > (prev[2], prev[0]):
                     best[key] = (order, entry, red)
-            if len(runs) < PER_PAGE:
+            if len(payload["check_runs"]) < PER_PAGE:
                 break
             if page >= BRANCH_CHECK_RUNS_MAX_PAGES:
                 complete = False

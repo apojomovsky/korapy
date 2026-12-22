@@ -1256,6 +1256,23 @@ class RemoteReadersTest(unittest.TestCase):
         verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
         self.assertEqual(verdict["state"], "awake")
 
+    def test_a_truncated_branch_listing_with_no_rows_seen_still_falls_back(self):
+        checks = self._branch_checks([], complete=False)
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, checks),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        (row,) = partial["branch_jobs"]
+        self.assertEqual(row["ref"], "example/demo")
+        self.assertTrue([row for row in partial["unreadable"] if "truncated" in row["detail"]])
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+        self.assertEqual(verdict["triggers"][0]["kind"], "branch-red")
+
     def test_a_failed_branch_enumeration_keeps_the_proven_red_row(self):
         from korapy.forge import ForgeError
 

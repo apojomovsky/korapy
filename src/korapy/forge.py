@@ -116,14 +116,16 @@ class BranchCheck(NamedTuple):
 class BranchChecks(NamedTuple):
     """The failed checks of one default-branch head, as plain data.
 
-    `checks` holds one entry per failed check (deduped by
-    `(workflow, check)` with the latest entry winning, so a passed
-    rerun beside its older failed attempt reads green and lists
-    nothing, while a failed attempt beside its in-flight rerun still
-    reads red); `complete` reports whether every page was read (a
-    truncated listing reports its red keys seen so far with `complete`
-    False, the same fail-closed shape as `pulls_index.complete`, so a
-    prefix never reads as settled).
+    `checks` holds one entry per failed check: entries dedupe by
+    `(workflow, check)` with any completed failure winning, so the
+    rows agree with `default_branch_green` on what read red (a
+    failed attempt lists beside its in-flight rerun and beside its
+    passed rerun alike); an empty `checks` on a complete listing
+    means no completed failure, so a red verdict then is a
+    status-red head. `complete` reports whether every page was read
+    (a truncated listing reports its red keys seen so far with
+    `complete` False, the same fail-closed shape as
+    `pulls_index.complete`, so a prefix never reads as settled).
     """
 
     checks: tuple[BranchCheck, ...]
@@ -275,14 +277,13 @@ class Forge(Protocol):
         The per-job identity behind ``default_branch_green``'s red:
         one entry per failed check with its workflow or app name,
         check name, head SHA, run URL and conclusion, deduped by
-        ``(workflow, check)`` with the latest entry winning (a passed
-        rerun beside its older failed attempt reads green and lists
-        nothing; a failed attempt beside its in-flight rerun still
-        reads red, matching the green verdict). ``complete`` is False
-        past the page bound, with the red keys seen so far, so a
-        prefix never reads as settled. Raises ``ForgeError`` when the
-        forge is unreachable or answers something unusable. Only the
-        adapters know provider shapes."""
+        ``(workflow, check)`` with any completed failure winning, so
+        the rows agree with the red verdict on a complete listing (an
+        empty complete listing means the red came from the combined
+        status). ``complete`` is False past the page bound, with the
+        red keys seen so far, so a prefix never reads as settled.
+        Raises ``ForgeError`` when the forge is unreachable or answers
+        something unusable. Only the adapters know provider shapes."""
         ...
 
     def merge(self, repo: str, number: int, *, head_sha: str, method: str) -> str:
