@@ -368,6 +368,76 @@ def approves(record):
 #: loop opens a fix round only for findings at or above its threshold.
 SEVERITIES = ("high", "normal", "low")
 
+#: The finding verdict naming work the worker cannot do: a measurement
+#: to confirm later, an action only the maintainer can take. The
+#: reviewer records it on the finding (`verdict` key); the loop files
+#: such findings as follow-ups instead of sending the ticket back.
+UNFIXABLE = "unfixable"
+
+
+def is_unfixable(entry) -> bool:
+    """Whether a finding is marked as work the worker cannot do. Pure.
+
+    Only an explicit `unfixable` verdict reads as unfixable: anything
+    else (a missing, blank or unknown verdict, a bare string finding)
+    reads as fixable, so the loop never silently files a finding it
+    cannot grade.
+    """
+    if not isinstance(entry, dict):
+        return False
+    return str(entry.get("verdict") or "").strip().lower() == UNFIXABLE
+
+
+def fixable_findings(findings) -> list:
+    """The findings the worker can fix, in order. Pure.
+
+    Every finding without the `unfixable` verdict, including bare
+    string findings that carry no verdict at all.
+    """
+    return [entry for entry in findings or () if not is_unfixable(entry)]
+
+
+def unfixable_findings(findings) -> list:
+    """The findings the worker cannot fix, in order. Pure.
+
+    The follow-up set: the loop files these instead of sending the
+    ticket back.
+    """
+    return [entry for entry in findings or () if is_unfixable(entry)]
+
+
+def _finding_key(entry):
+    """One finding's normalized identity for repeat comparison. Pure.
+
+    Dicts key on their lowercased severity plus their stripped
+    location and text; anything else keys on its stripped text, so a
+    bare string finding still compares.
+    """
+    if isinstance(entry, dict):
+        severity = entry.get("severity")
+        severity = str(severity).strip().lower() if isinstance(severity, str) else ""
+        location = entry.get("location")
+        location = str(location).strip() if isinstance(location, str) else ""
+        text = entry.get("text")
+        text = str(text).strip() if isinstance(text, str) else ""
+        return (severity, location, text)
+    return ("", "", str(entry).strip())
+
+
+def same_fixable_findings(previous, current) -> bool:
+    """Whether two finding lists ask the worker for the same fix. Pure.
+
+    Compares the sorted normalized keys of the fixable findings on
+    both sides, so a reorder or a newly filed unfixable finding reads
+    as the same ask while any changed, added or dropped fixable
+    finding reads as a new one. Needs a fixable ask on both sides:
+    two empty asks read as no repeat, never a match.
+    """
+    before = sorted(_finding_key(entry) for entry in fixable_findings(previous))
+    after = sorted(_finding_key(entry) for entry in fixable_findings(current))
+    return bool(after) and before == after
+
+
 #: The default fix-round threshold: findings at or above `normal` open a
 #: fix round, so approving reviews with only lows are merge-ready. One
 #: constant on purpose: the settings default, the gate default and the
@@ -403,15 +473,17 @@ def check_threshold(value) -> str:
 
 
 def meets_threshold(findings, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
-    """Whether any finding reaches `threshold`. Pure.
+    """Whether any fixable finding reaches `threshold`. Pure.
 
     An unknown threshold raises ValueError; an unknown severity reads
-    as above every threshold, so ungraded findings always meet it. No
-    findings never meet any threshold.
+    as above every threshold, so ungraded findings always meet it. A
+    finding with the `unfixable` verdict never meets any threshold:
+    the loop files it as a follow-up instead of sending the ticket
+    back. No findings never meet any threshold.
     """
     want = check_threshold(threshold)
     bar = severity_rank(want)
-    for entry in findings or ():
+    for entry in fixable_findings(findings):
         severity = entry.get("severity") if isinstance(entry, dict) else ""
         if severity_rank(severity) >= bar:
             return True
@@ -425,8 +497,10 @@ def fix_wanted(record, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
     (`block`, a self-review, a record naming no reviewer or author)
     always wants one, even with no findings. An approving verdict
     (`approve` or `approve-with-findings`) wants one only when a
-    finding meets the threshold: lows alone are merge-ready and stay
-    in the record for the coordinator to file as issues.
+    fixable finding meets the threshold: lows alone are merge-ready
+    and stay in the record for the coordinator to file as issues, and
+    unfixable-only findings are merge-ready with the unfixable set
+    filed as follow-ups instead of a fix round.
     """
     if record is None:
         return False

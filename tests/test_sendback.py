@@ -481,5 +481,142 @@ class SendbackFixRoundTest(unittest.TestCase):
         self.assertEqual(result.stamps, stamps)
 
 
+def mixed_record(commit=SHA_A):
+    return {
+        "verdict": "block",
+        "reviewer": "reviewer-1",
+        "author": "worker-1",
+        "commit": commit,
+        "findings": [
+            {"severity": "normal", "text": "missing test for the empty row"},
+            {
+                "severity": "normal",
+                "text": "confirm the p99 later",
+                "verdict": "unfixable",
+            },
+        ],
+    }
+
+
+def unfixable_record(commit=SHA_A, verdict="approve-with-findings"):
+    return {
+        "verdict": verdict,
+        "reviewer": "reviewer-1",
+        "author": "worker-1",
+        "commit": commit,
+        "findings": [
+            {
+                "severity": "normal",
+                "text": "confirm the p99 later",
+                "verdict": "unfixable",
+            },
+        ],
+    }
+
+
+class UnfixableSendbackTest(unittest.TestCase):
+    def test_an_unfixable_finding_is_filed_not_sent_back(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback("in_review", "record_block", resume, launcher, record=mixed_record())
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        _repo, _number, message = resume.calls[0]
+        self.assertIn("missing test for the empty row", message)
+        self.assertNotIn("confirm the p99 later", message)
+        self.assertEqual(
+            result.followups,
+            (
+                {
+                    "severity": "normal",
+                    "text": "confirm the p99 later",
+                    "verdict": "unfixable",
+                },
+            ),
+        )
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_only_unfixable_findings_ship_without_a_round(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback("in_review", "record_block", resume, launcher, record=unfixable_record())
+        self.assertEqual(result.outcome, "noop")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.rounds, 0)
+        self.assertEqual(len(result.followups), 1)
+
+    def test_a_block_with_only_unfixable_findings_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback(
+            "in_review",
+            "record_block",
+            resume,
+            launcher,
+            record=unfixable_record(verdict="block"),
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.rounds, 0)
+        self.assertIn("attention", result.reason)
+        self.assertEqual(len(result.followups), 1)
+
+    def test_a_repeated_unchanged_finding_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        previous = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the empty row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=previous,
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.rounds, 0)
+        self.assertIn("attention", result.reason)
+
+    def test_changed_findings_after_a_sendback_resume_again(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        previous = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the merged row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=previous,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual(result.rounds, 1)
+
+    def test_a_normal_finding_still_takes_a_round(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        record = {
+            "verdict": "approve-with-findings",
+            "reviewer": "reviewer-1",
+            "author": "worker-1",
+            "commit": SHA_A,
+            "findings": [{"severity": "normal", "text": "missing test for the empty row"}],
+        }
+        result = sendback("in_review", "record_block", resume, launcher, record=record)
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        _repo, _number, message = resume.calls[0]
+        self.assertIn("missing test for the empty row", message)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+        self.assertEqual(result.followups, ())
+
+
 if __name__ == "__main__":
     unittest.main()

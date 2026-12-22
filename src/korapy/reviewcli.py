@@ -119,6 +119,22 @@ def _session_repo(verb, repo):
     return resolved
 
 
+def _parse_finding(raw, verdict):
+    """One `severity:text` finding entry, optionally with the verdict. Pure.
+
+    The one parser behind `--finding` and `--unfixable-finding`, so
+    the two flags never drift apart: a missing colon reads as a note
+    with the whole text, like the record gate grades it.
+    """
+    severity, sep, text = str(raw).partition(":")
+    if not sep:
+        severity, text = "", severity
+    entry = {"severity": severity.strip() or "note", "text": text.strip()}
+    if verdict:
+        entry["verdict"] = verdict
+    return entry
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     from korapy import reviewrecord
 
@@ -138,12 +154,11 @@ def cmd_record(args: argparse.Namespace) -> int:
             "reviewed checkout"
         )
         return USAGE
-    findings = []
-    for raw in args.finding:
-        severity, sep, text = str(raw).partition(":")
-        if not sep:
-            severity, text = "", severity
-        findings.append({"severity": severity.strip() or "note", "text": text.strip()})
+    findings = [_parse_finding(raw, None) for raw in args.finding]
+    findings.extend(
+        _parse_finding(raw, reviewrecord.UNFIXABLE)
+        for raw in getattr(args, "unfixable_finding", None) or ()
+    )
     try:
         path = reviewrecord.write_record(
             repo,
@@ -224,7 +239,8 @@ def cmd_show(args: argparse.Namespace, forge=None) -> int:
     )
     print(f"{record['verdict']} by {record['reviewer']} on {record['commit']}{inherited}")
     for finding in record.get("findings") or []:
-        print(f"- {finding.get('severity', 'note')}: {finding.get('text', '')}")
+        marker = " [unfixable]" if reviewrecord.is_unfixable(finding) else ""
+        print(f"- {finding.get('severity', 'note')}{marker}: {finding.get('text', '')}")
     return OK if reviewrecord.approves(record) else NO
 
 
@@ -254,6 +270,12 @@ def add_parser(sub) -> None:
     )
     p.add_argument("--verdict", required=True, choices=reviewrecord.VERDICTS, help="the verdict")
     p.add_argument("--finding", action="append", default=[], help="severity:text (repeatable)")
+    p.add_argument(
+        "--unfixable-finding",
+        action="append",
+        default=[],
+        help="severity:text the worker cannot fix, filed as a follow-up (repeatable)",
+    )
     p.add_argument("--reviewer", default=None, help=f"the reviewer's agent id (or {AGENT_ID_ENV})")
     p.add_argument(
         "--author", required=True, help="the change's author; refused as its own reviewer"
