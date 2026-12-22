@@ -12,6 +12,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 
 from korapy import lane
@@ -312,6 +313,45 @@ class AppendJournalTrim(unittest.TestCase):
         rows = lane.read_journal(self.env)
         self.assertEqual(len(rows), 2)
         self.assertNotIn("at", rows[0])
+
+
+class AppendJournalRace(unittest.TestCase):
+    """Finishes on distinct slots share one journal: no append loses a row.
+
+    The slot locks serialize same-slot successors, but cross-slot
+    finishes append concurrently, so the journal read, trim and rewrite
+    must hold the one journal lock shared across slots.
+    """
+
+    def test_the_journal_lock_lives_beside_the_journal(self):
+        env = {"KORAPY_STATE": "/tmp/state-x"}
+        self.assertEqual(lane.journal_lock_path(env), "/tmp/state-x/lanes/journal.lock")
+
+    def test_concurrent_appends_on_distinct_slots_lose_no_row(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-journal-race-")
+        self.addCleanup(tmp.cleanup)
+        env = {"KORAPY_STATE": tmp.name}
+        now = 1700000000.0
+        errors = []
+
+        def append_many(worker):
+            try:
+                for index in range(25):
+                    lane.append_journal({"at": now, "name": f"worker-{worker}-{index}"}, env)
+            except Exception as err:  # noqa: BLE001 - collected and re-raised below
+                errors.append(err)
+
+        threads = [threading.Thread(target=append_many, args=(worker,)) for worker in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        names = sorted(row["name"] for row in lane.read_journal(env) if isinstance(row, dict))
+        self.assertEqual(
+            names,
+            sorted(f"worker-{worker}-{index}" for worker in range(4) for index in range(25)),
+        )
 
 
 class LaneDirModes(unittest.TestCase):

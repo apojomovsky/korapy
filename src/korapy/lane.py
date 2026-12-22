@@ -25,6 +25,7 @@ Pure core, thin seams: `run_in_lane` takes `run` (start the command),
 default to the live ones. Tests inject fakes for all of them.
 """
 
+import contextlib
 import fcntl
 import json
 import math
@@ -45,6 +46,9 @@ LANES_DIR = "lanes"
 
 #: The journal file: one JSON row per completed run, for the readiness row.
 JOURNAL_NAME = "runs.jsonl"
+
+#: The journal lock: one file shared across slots, held while appending.
+JOURNAL_LOCK_NAME = "journal.lock"
 
 #: Slots a lane holds when nothing configures it. Three test suites fit
 #: a six-core host beside the agents waiting on the model; the operator
@@ -187,6 +191,30 @@ def journal_path(env=None):
     return os.path.join(lane_dir(env), JOURNAL_NAME)
 
 
+def journal_lock_path(env=None):
+    """The journal lock: `<state>/lanes/journal.lock`, resolved here only."""
+    return os.path.join(lane_dir(env), JOURNAL_LOCK_NAME)
+
+
+@contextlib.contextmanager
+def _journal_locked(env=None):
+    """Hold the journal lock: the exclusive flock shared across slots.
+
+    The slot locks serialize same-slot successors, but finishes on
+    distinct slots hold different locks, so the journal read, trim and
+    rewrite runs under this one lock instead. Blocking: the critical
+    section is one small read and rewrite, and a dead holder's lock
+    dies with its process.
+    """
+    paths.ensure_dir(lane_dir(env))
+    with open(journal_lock_path(env), "a+") as handle:  # noqa: PTH123 - the lock needs a real fd
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def resolve_lane(name, resolved):
     """`(slots, wait_s)` for `name` from the resolved settings.
 
@@ -262,28 +290,30 @@ def _journal_recent(text, now):
 def append_journal(row, env=None):
     """Append one journal row, dropping rows older than the read window.
 
-    Creates the lane dir on first use. Only the last day feeds
-    `day_stats`, so rows older than that are unread evidence:
-    trimming them on append keeps the journal bounded no matter how
-    long the host lives, and the doctor stops re-parsing ancient rows
-    on every run. The lane dir lives under the state dir, so it is
-    created through `paths.ensure_dir` and stays owner-only whatever
-    the umask is.
+    Holds the journal lock shared across slots: finishes on distinct
+    slots hold different slot locks, so without it the read, trim and
+    rewrite race and the second write silently drops the first row.
+    Only the last day feeds `day_stats`, so rows older than that are
+    unread evidence: trimming them on append keeps the journal bounded
+    no matter how long the host lives, and the doctor stops re-parsing
+    ancient rows on every run. The lane dir lives under the state dir,
+    so it is created through `paths.ensure_dir` and stays owner-only
+    whatever the umask is.
     """
-    paths.ensure_dir(lane_dir(env))
-    path = journal_path(env)
-    try:
-        with open(path, encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-    except OSError:
-        lines = []
-    try:
-        now = float(row.get("at"))
-    except (TypeError, ValueError, AttributeError):
-        now = None
-    kept = [text for text in lines if _journal_recent(text, now)]
-    kept.append(json.dumps(row, sort_keys=True))
-    paths.atomic_write_text(path, "".join(text + "\n" for text in kept))
+    with _journal_locked(env):
+        path = journal_path(env)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+        except OSError:
+            lines = []
+        try:
+            now = float(row.get("at"))
+        except (TypeError, ValueError, AttributeError):
+            now = None
+        kept = [text for text in lines if _journal_recent(text, now)]
+        kept.append(json.dumps(row, sort_keys=True))
+        paths.atomic_write_text(path, "".join(text + "\n" for text in kept))
 
 
 def read_journal(env=None, read=None):
@@ -345,9 +375,9 @@ def run_in_lane(
     append. A journal write that fails warns on stderr and still
     returns the RunResult, so a full state dir never masks the
     command's own exit. Returns the RunResult with the command's exit
-    unchanged. Two runs finishing at once on different slots each hold
-    a different lock, so their journal appends can still race and drop
-    a row: the proof is unaffected, only the readiness stats skew.
+    unchanged. The live append holds the journal lock shared across
+    slots, so finishes on different slots serialize their rows instead
+    of racing and dropping one.
     """
     append = journal if journal is not None else (lambda row: append_journal(row, env))
     lock_paths = [slot_path(name, index, env) for index in range(slots)]
