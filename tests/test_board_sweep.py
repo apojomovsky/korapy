@@ -541,7 +541,17 @@ class SharedPullsAccessorTest(SweepCase):
         seen = []
         real = sync.status_pulls
 
-        def spy(reader, field_schema, repo, cards, *, pulls_max_calls, uncapped=False):
+        def spy(
+            reader,
+            field_schema,
+            repo,
+            cards,
+            *,
+            pulls_max_calls,
+            uncapped=False,
+            claims_by_key=None,
+            now=None,
+        ):
             seen.append((reader, repo, uncapped))
             return real(
                 reader,
@@ -550,6 +560,8 @@ class SharedPullsAccessorTest(SweepCase):
                 cards,
                 pulls_max_calls=pulls_max_calls,
                 uncapped=uncapped,
+                claims_by_key=claims_by_key,
+                now=now,
             )
 
         store = self.open_store()
@@ -593,6 +605,35 @@ class SharedPullsAccessorTest(SweepCase):
         self.assertEqual(code, 1)
         self.assertIn(f"{REPO}#7: state open, set Status to 'In review'", self.out.getvalue())
         self.assertEqual(len(tracker.pulls_calls), 1)
+
+    def test_plan_with_a_merged_pull_lists_done(self):
+        self.seed(7)
+        tracker = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Done'", self.out.getvalue())
+        self.assertEqual(len(tracker.pulls_calls), 1)
+
+    def test_plan_and_apply_share_the_merged_derivation(self):
+        self.seed(7)
+        planned = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        code = self.sweep([entry()], [planned], plan=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Done'", self.out.getvalue())
+        applied = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        code = self.sweep([entry()], [applied], plan=False)
+        self.assertEqual(code, 0)
+        self.assertIn("set Status on example/demo#7", self.out.getvalue())
+        self.assertEqual(applied.writes, [(REPO, 7, "opt-d")])
 
     def test_plan_stale_claimed_card_lists_available_with_no_live_agent(self):
         self.seed(7)

@@ -929,26 +929,33 @@ display name through the schema's option ids against the configured
 ones. A project that maps none of them keeps today's
 read-only behavior; a partial map syncs only what it names.
 
-Derived state, in order: a closed issue means done; a live claim
-means claimed; an open linked pull request means in review; otherwise
-available. A claim counts as live only while its ticket has a live
-agent (a live unit, or a live or stale registry entry for the
-ticket): a dead agent's claim is proof enough to move on, so a stale
-Claimed card with no open pull falls back to Available within one
-loop pass, and with an open pull to In review. A live claim beats an
-open pull, so a card reads Claimed again while a worker fixes review
-findings or a red check, and In review once the worker is gone. Writes
+Derived state, in order: a closed issue means done; an in-scope
+merged linked pull request means done; a live claim means claimed; an
+open linked pull request means in review; otherwise available. A claim
+counts as live only while its ticket has a live agent (a live unit, or
+a live or stale registry entry for the ticket): a dead agent's claim
+is proof enough to move on, so a stale Claimed card with an in-scope
+merged pull moves to Done within one loop pass, with an open pull to
+In review, and with neither to Available. A merged pull beats a live
+claim, so a card reads Done once its pull merges even while the worker
+is still around. A live claim beats an open pull, so a card reads
+Claimed again while a worker fixes review findings or a red check, and
+In review once the worker is gone. A merge counts only when it is in
+scope against the ticket's current claim start (landed during this
+round; a ticket with no claim counts any merge), the same scope the
+dispatch gate withdraws on. Writes
 land only when the live Status differs from the derived one, one write
 per changed card, through the same paced mutation path as the adopt,
 at most `board.status_per_pass` per repo per pass (default `20`); the
 rest carries to the next pass, so a one-time catch-up of a stale board
 spreads itself across passes. A rate limit stops the step with the rest
 left for the next pass; a failed write is logged with the issue number
-and retried, and neither fails the sync. Open pulls resolve through one
+and retried, and neither fails the sync. Pulls resolve through one
 listing per repo per pass under the same `drive.pulls_max_calls`
-budget as the dispatch gate; an unreadable or capped listing leaves
-the open cards alone (closed cards still reach Done, which needs no
-pulls) until the next pass.
+budget as the dispatch gate, paging the open pulls plus the merged
+pulls updated since the gate's bound; an unreadable or capped listing
+leaves the open cards alone (closed cards still reach Done, which needs
+no pulls) until the next pass.
 
 A person's manual move wins until the derived state changes: korapy
 records the Status it last set per card in the board store, and a
@@ -973,18 +980,19 @@ or stale registry tickets through the same resolver the pass uses).
 | Claimed | In review | a pull request opens linking the ticket, worker gone | board step (open pull, no live agent) |
 | In review | Claimed | a worker resumes on the ticket (red check, findings) | board step (live claim beats the open pull) |
 | In review | Done | the issue closes | board step (closed wins) |
-| Claimed | Available | the claim's agent is gone and no pull is open | board step (dead claim reads as no claim) |
+| In review | Done | an in-scope linked pull merges, issue stays open | board step (merged wins) |
+| Claimed | Done | an in-scope linked pull merges, worker still around | board step (merged beats the live claim) |
+| Claimed | Available | the claim's agent is gone and no pull is open or merged | board step (dead claim reads as no claim) |
 | Claimed | In review | the claim's agent is gone and a pull is open | board step (dead claim reads as no claim) |
 | Any | Done | the issue closes | board step (closed wins) |
 
 A pull request that merges without closing its ticket (a `Refs`
-link, not a close keyword) leaves the card out of Done until the
-issue itself closes: the Status listing reads open pulls only, so a
-merged pull never counts as in review either, and the card falls
-back to Available once its worker is gone. Promoting such cards to
-Done from the merge itself is follow-up work, tracked in #2061: it
-needs the merged listing the step skips today, scoped the way the
-dispatch gate scopes it, and it changes what the sweep plans.
+link, not a close keyword) promotes the card to Done from the merge
+itself: the Status listing pages the merged pulls beside the open
+ones, scoped the way the dispatch gate scopes them, so a merged pull
+counts as done even while the issue stays open, and the card no longer
+falls back to Available once its worker is gone. The sweep plans and
+applies the same move under the same derivation.
 
 On a label-only repo there is no `Status` column and nothing writes
 one: claiming, labels and the mirror carry the lifecycle instead (the

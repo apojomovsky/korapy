@@ -162,6 +162,7 @@ class StatusMovesHeldTest(unittest.TestCase):
             claims={(REPO, 7)},
             records={},
             pulls=set(),
+            merged=set(),
             now=NOW,
             held={(REPO, 7)},
         )
@@ -179,6 +180,7 @@ class StatusMovesHeldTest(unittest.TestCase):
             claims={(REPO, 7)},
             records={},
             pulls=set(),
+            merged=set(),
             now=NOW,
         )
         (move,) = moves
