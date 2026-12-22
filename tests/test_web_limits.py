@@ -1312,6 +1312,32 @@ class LimitsViewSource(unittest.TestCase):
             self.assertEqual(js_waiting_note(missing, js_format_span), WAITING_BASE, repr(missing))
             self.assertIsNone(js_loop_chip_text(missing), repr(missing))
 
+    def test_waiting_card_takes_no_clock(self):
+        from tests.test_web_next import function_body
+
+        app = next_text("app.js")
+        self.assertIn("function renderWaitingCard(drive, plan) {", app)
+        body = function_body(app, "renderWaitingCard")
+        self.assertNotIn("nowMs", body)
+        self.assertIn("renderWaitingCard(doc.drive, doc.plan)", app)
+        self.assertNotIn("renderWaitingCard(doc.drive, doc.plan, nowMs)", app)
+
+    def test_sibling_cards_take_no_dead_clock(self):
+        from tests.test_web_next import function_body
+
+        app = next_text("app.js")
+        self.assertIn("function renderGithubCard(github, limitsGithub) {", app)
+        self.assertIn("function renderSlotsCard(capacity, drive, resources, limitsSlots) {", app)
+        for name in ("renderGithubCard", "renderSlotsCard"):
+            self.assertNotIn("nowMs", function_body(app, name), name)
+        self.assertIn("renderGithubCard(doc.github, limits.github)", app)
+        self.assertIn("renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots)", app)
+        self.assertNotIn("renderGithubCard(doc.github, limits.github, nowMs)", app)
+        self.assertNotIn(
+            "renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots, nowMs)",
+            app,
+        )
+
     def test_budget_big_number_tolerates_a_missing_limit(self):
         from tests.test_web_next import function_body
 
