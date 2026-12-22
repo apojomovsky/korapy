@@ -4908,7 +4908,9 @@ def _gate_all(
     for the pass. The map is built
     lazily: a pulls-less eligibility run first finds which tickets any
     project wants, then only the fetchable ones (open, unheld or
-    managed-held, and in a repository the pass drives) trigger one
+    managed-held, and in a repository the pass drives) plus every open
+    managed-claimed row the pass drives (for the stale-claim recovery,
+    so a dead claim no policy wants still lists its pulls) trigger one
     listing per repository; with none to check the tracker is never
     contacted. A pass that hits the cap
     prints "pulls lookup limited" and refuses the unchecked starts,
@@ -5077,6 +5079,18 @@ def _gate_all(
                         continue
                     if eligibility.area_paths(area_row.labels, prefix=prefix):
                         fetch_keys.add(key)
+        if claims_by_key:
+            for key, start in claims_by_key.items():
+                if start is None or key[0] not in union:
+                    continue
+                stale_row = pre_by_key.get(key)
+                if stale_row is None:
+                    continue
+                if stale_row.state != "open" or stale_row.external:
+                    continue
+                if not is_managed_agent(getattr(stale_row, "agent", "")):
+                    continue
+                fetch_keys.add(key)
         if fetch_keys:
             if pulls_max_calls is None:
                 try:
@@ -6761,9 +6775,14 @@ def release_stale_claims(
     repo, like the orphan and stuck paths: their rows are unverified
     this pass. A finished research row awaiting settlement is never
     released here, whatever its age: its Findings comment settles it,
-    like the orphan scan. A failed comment or a lost release race
-    keeps the row for a later pass. Returns the released count.
+    like the orphan scan. A row whose repo its owning project no
+    longer drives prints one line and is kept, like the stuck path.
+    A failed comment, a lost release race, or a store failure
+    releasing one row keeps that row for a later pass and continues
+    with the rest. Returns the released count.
     """
+    if driven is None:
+        driven = {}
     window = boardsweep.claimed_window_or_default(max_age_s)
     pulls_map = pulls_by_key if isinstance(pulls_by_key, Mapping) else {}
     candidates = []
@@ -6808,9 +6827,14 @@ def release_stale_claims(
             pull_keys.add(key)
             continue
         owner = stuck_project(item.repo, item.number) if stuck_project is not None else None
-        if owner is not None and driven is not None:
+        if owner is not None:
             allowed = driven.get(owner)
             if allowed is None or item.repo not in allowed:
+                print(
+                    f"{item.repo}#{item.number}: repository {item.repo!r} "
+                    f"is not driven by project {owner!r}, left held",
+                    file=out,
+                )
                 continue
         if owner is not None and owner in (hold_disagreements or {}):
             print(
@@ -6876,16 +6900,22 @@ def release_stale_claims(
                 tracker = tracker_factory(item.repo)
             except KeyError:
                 tracker = None
-        release_stale_claim(
-            store,
-            claim,
-            tracker,
-            age_s=found.age_s,
-            last_event=found.last_event,
-            now=now,
-            out=out,
-            events=events,
-        )
+        try:
+            release_stale_claim(
+                store,
+                claim,
+                tracker,
+                age_s=found.age_s,
+                last_event=found.last_event,
+                now=now,
+                out=out,
+                events=events,
+            )
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(
+                f"{key[0]}#{key[1]}: stale-claim release refused ({problem}), left held", file=out
+            )
+            continue
         try:
             kept = store.claim_of(item.repo, item.number)
         except (board.StoreError, sqlite3.Error):
