@@ -15,6 +15,7 @@ import argparse
 import functools
 import getpass
 import json
+import math
 import os
 import re
 import subprocess
@@ -30,6 +31,7 @@ from korapy import (
     admission,
     backfill,
     boarddoctor,
+    boardsweep,
     dashboardapi,
     deps,
     disk,
@@ -1791,7 +1793,7 @@ def _is_managed_holder(holder) -> bool:
 
 
 def check_worker_stalled(
-    open_store, registry_rows, *, max_age_s, now, repo_maps=None
+    open_store, registry_rows, *, max_age_s, now, repo_maps=None, pulls=None, hold_label=None
 ) -> list[Check]:
     """The `worker-stalled` attention row: claimed work with no live agent. Pure reads.
 
@@ -1806,7 +1808,14 @@ def check_worker_stalled(
     nothing qualifies. `repo_maps` is the per-project short-to-tracker
     maps the store join reads through (None reads the raw spelling, as
     before): a registry ticket the maps do not know never matches a
-    store row. Liveness reads from the registry: a dead unit stops
+    store row. `pulls` holds the ``(repo, number)`` keys with an open
+    pull request (None lists the card anyway, the way the row reads
+    today): a card with an open pull is In review, never stalled.
+    `hold_label` names the label that holds a ticket for the maintainer
+    (None keeps the row as today): a held card is never stalled.
+    An unreadable `max_age_s` reads as the worker default, so the
+    row keeps its own window instead of inheriting the release
+    window. Liveness reads from the registry: a dead unit stops
     heartbeating, so its entry leaves `live` and the row fires.
     Warn-only, so the row never flips the exit code on its own.
     """
@@ -1818,9 +1827,12 @@ def check_worker_stalled(
             return ticket
         return repomaps.project_tracker_key(project, ticket, repo_maps)
 
-    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
-        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
-    if max_age_s <= 0:
+    if (
+        isinstance(max_age_s, bool)
+        or not isinstance(max_age_s, (int, float))
+        or not math.isfinite(max_age_s)
+        or max_age_s <= 0
+    ):
         max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
     if open_store is None:
         return []
@@ -1832,7 +1844,15 @@ def check_worker_stalled(
                 claim = handle.claim_of(item.repo, item.number)
                 if claim is None or not claim.agent:
                     continue
-                claimed_rows.append((item.repo, item.number, claim.agent, claim.claimed_at))
+                claimed_rows.append(
+                    (
+                        item.repo,
+                        item.number,
+                        claim.agent,
+                        claim.claimed_at,
+                        list(item.labels or ()),
+                    )
+                )
     except Exception as err:
         return [Check("worker-stalled", "fail", f"cannot read the board store: {err}", fail)]
     live = set()
@@ -1852,29 +1872,44 @@ def check_worker_stalled(
         prior = newest.get(key)
         if prior is None or end > prior[0]:
             newest[key] = (end, entry.get("role") or "", entry.get("outcome"))
-    stalled = []
-    for repo, number, holder, claimed_at in claimed_rows:
-        if not _is_managed_holder(holder):
-            continue
-        key = (repo, number)
-        if key in live:
-            continue
-        if (
-            isinstance(claimed_at, bool)
-            or not isinstance(claimed_at, (int, float))
-            or now - claimed_at < max_age_s
-        ):
-            continue
-        info = newest.get(key)
+    rows = []
+    for repo, number, holder, claimed_at, labels in claimed_rows:
+        info = newest.get((repo, number))
         if info is None:
-            terminal = "no registry entry"
+            terminal: str | None = "no registry entry"
+            review_round = False
         elif info[1] == reviewrecord.REVIEWER_ROLE:
-            continue
+            terminal = None
+            review_round = True
         elif info[2]:
             terminal = f"last run {info[2]}"
+            review_round = False
         else:
             terminal = "no finished run"
-        stalled.append((key, now - claimed_at, terminal))
+            review_round = False
+        rows.append(
+            {
+                "repo": repo,
+                "number": number,
+                "claimed_at": claimed_at,
+                "agent": holder,
+                "labels": labels,
+                "last_event": terminal or "",
+                "review_round": review_round,
+            }
+        )
+    stalled = [
+        ((item.repo, item.number), item.age_s, item.last_event)
+        for item in boardsweep.stale_claimed(
+            rows,
+            live=live,
+            pulls=pulls,
+            hold_label=hold_label,
+            managed_prefix=MANAGED_AGENT_PREFIX,
+            now=now,
+            max_age_s=max_age_s,
+        )
+    ]
     if not stalled:
         return [
             Check(
@@ -3065,6 +3100,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             max_age_s=env.worker_stalled_max_age_s,
             now=moment,
             repo_maps=env.repo_maps,
+            hold_label=env.held_label,
         ),
         *check_backfill_duplicates(
             env.board_open_store,

@@ -448,6 +448,7 @@ what it means. Do not edit this table by hand.
 | `agents.reviewer_max_time` | `'3h'` | wall-clock limit for reviewer runs, like 30m; when unset it follows agents.max_time |
 | `agents.unit_prefix` | `'korapy-agent-'` | prefix of transient agent unit names |
 | `board.add_per_pass` | `20` | missing board issues added per repo per pass (default: 20; 0 or less adopts nothing) |
+| `board.claimed_max_age_s` | `86400` | seconds a claimed card may sit with no live agent and no open pull request before it counts as stale |
 | `board.drift_max_age_s` | `600` | seconds a card may stay out of step with its issue before the doctor fails the repo |
 | `board.hold_label` | `'hold'` | label that holds a ticket for the maintainer |
 | `board.hold_max_age_s` | `1209600` | seconds a held ticket may sit unchanged before the attention rows name it |

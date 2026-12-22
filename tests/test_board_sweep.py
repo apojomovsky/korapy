@@ -602,6 +602,29 @@ class SharedPullsAccessorTest(SweepCase):
         self.assertEqual(code, 1)
         self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
 
+    def test_plan_held_card_lists_available_despite_a_live_claim(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Claimed", labels=["hold"])])
+        code = self.sweep([entry()], [tracker], plan=True, live={(REPO, 7)})
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_plan_custom_hold_label_derives_available(self):
+        with open(os.path.join(self.tmp.name, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\n[repo.tracker]\nrepo = "example/demo"\n'
+                '[repo.clone]\npath = "app"\n'
+                '[repo.board]\nproject_owner = "example"\nproject_number = 7\n'
+                'hold_label = "paused"\n'
+            )
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Claimed", labels=["paused"])])
+        code = self.sweep([entry()], [tracker], plan=True, live={(REPO, 7)})
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
     def test_plan_live_claim_with_an_open_pull_lists_claimed(self):
         self.seed(7)
         self.claim(7)

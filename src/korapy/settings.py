@@ -121,6 +121,7 @@ def register(key, type_, default, help_, check=None):
 PROVIDERS = (
     "korapy.admission",
     "korapy.backfill",
+    "korapy.boardsweep",
     "korapy.budget",
     "korapy.dashboardapi",
     "korapy.detect",
