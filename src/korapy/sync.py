@@ -502,41 +502,19 @@ def _resolve_status_pulls(reader, repo, *, max_calls, merged_since=None):
     return open_numbers, merged_by_issue, ""
 
 
-def _claim_starts(store, cards):
-    """``{(repo, number): claim start}`` for the open issue cards. Pure read.
-
-    The one place the Status path resolves claim starts for the merged
-    scope: the stored claim behind each open card, whatever its
-    liveness. A card with no stored claim reads as unclaimed, so any
-    merged pull counts, the way the dispatch gate withdraws unclaimed
-    tickets on any merged link.
-    """
-    starts = {}
-    for card in cards or ():
-        if getattr(card, "kind", "issue") != "issue":
-            continue
-        if card.state == "closed":
-            continue
-        claim = store.claim_of(card.repo, card.number)
-        if claim is not None:
-            starts[(card.repo, card.number)] = claim.claimed_at
-    return starts
-
-
 def _in_scope_merged(merged_by_issue, claims_by_key, repo):
     """The issue numbers with an in-scope merged pull. Pure.
 
-    The one place the Status path scopes merges against claim starts,
-    mirroring the dispatch gate's merged scope: a pull merged since
-    the ticket's current claim start means the work landed during this
-    round, so the card reads Done; a ticket with no claim reads the
-    same way. A pull merged before the claim start reads as
+    The board Status path's per-issue aggregation over the one
+    merged-scope rule in `eligibility.merged_in_scope`, which the
+    dispatch gate shares: a pull merged since the ticket's current
+    claim start means the work landed during this round, so the card
+    reads Done; a ticket with no claim reads the same way. A pull
+    merged before the claim start reads as
     landed-before-this-round (a reopened ticket picked up again), so
-    it never promotes. A merge at exactly the claim start, or with no
-    readable time, promotes, failing closed without an ordering proof,
-    the way the gate withdraws. ``claims_by_key`` maps
-    ``(repo, number)`` to the claim start, or None when the caller has
-    none (every row reads as unclaimed).
+    it never promotes. ``claims_by_key`` maps ``(repo, number)`` to
+    the claim start from `eligibility.claim_starts`, or None when the
+    caller has none (every row reads as unclaimed).
     """
     in_scope = set()
     for number, linked in (merged_by_issue or {}).items():
@@ -544,15 +522,7 @@ def _in_scope_merged(merged_by_issue, claims_by_key, repo):
         if claims_by_key is not None:
             claimed_at = claims_by_key.get((repo, number))
         for pull in linked:
-            if getattr(pull, "state", "") != "merged":
-                continue
-            if claimed_at is None:
-                in_scope.add(number)
-                break
-            merged_at = getattr(pull, "merged_at", 0.0)
-            if not isinstance(merged_at, (int, float)) or merged_at <= 0:
-                merged_at = getattr(pull, "updated_at", 0.0)
-            if not isinstance(merged_at, (int, float)) or merged_at >= claimed_at:
+            if eligibility.merged_in_scope(pull, claimed_at):
                 in_scope.add(number)
                 break
     return in_scope
@@ -834,7 +804,7 @@ def _sync_board_status(
     twice; a halted listing resolves to unknown, and the recording
     rests the open cards too.
     """
-    claims_by_key = _claim_starts(store, cards)
+    claims_by_key = eligibility.claim_starts(store, cards)
     resolved = status_pulls(
         reader,
         schema,

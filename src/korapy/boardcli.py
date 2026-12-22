@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 
-from korapy import board, boardsweep, boardstatus, settings, sync
+from korapy import board, boardsweep, boardstatus, eligibility, settings, sync
 from korapy import tracker as iface
 from korapy import trackers
 from korapy import syncli
@@ -176,7 +176,7 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
         return (), (), f"{repo}: {err}", "outage"
     # NOTE: the store reads below raise board.StoreError on corrupt
     # rows; sweep_root turns those into the repo's usage error.
-    claims_by_key = sync._claim_starts(store, cards)
+    claims_by_key = eligibility.claim_starts(store, cards)
     resolved = sync.status_pulls(
         entry_tracker,
         schema,

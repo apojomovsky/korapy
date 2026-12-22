@@ -954,6 +954,33 @@ class BoardStepStatusTest(unittest.TestCase):
         self.assertEqual(merged_since, drive.merged_since_for(REPO, [7], None, now=T0))
         self.assertIs(drive.merged_since_for, eligibility.merged_since_for)
 
+    def test_board_and_gate_share_the_claim_start_builder(self):
+        from korapy import drive, eligibility
+
+        self.assertIs(drive.claim_starts, eligibility.claim_starts)
+        self.assertFalse(hasattr(sync, "_claim_starts"))
+
+    def test_board_merged_scope_matches_the_gate(self):
+        from korapy import eligibility
+
+        old = reading(repo=REPO, number=4, kind="pr", state="merged", updated_at=T0 - 300)
+        new = reading(repo=REPO, number=9, kind="pr", state="merged", updated_at=T0 - 100)
+        claimed_at = T0 - 200
+        self.assertEqual(
+            sync._in_scope_merged({7: [old, new]}, {(REPO, 7): claimed_at}, REPO),
+            {7},
+        )
+        for pull in (old, new):
+            row = eligibility.TicketRow(repo=REPO, number=7, claimed_at=claimed_at, pulls=(pull,))
+            self.assertEqual(
+                (eligibility.merged_pull(row) is pull),
+                eligibility.merged_in_scope(pull, claimed_at),
+            )
+        stale = reading(repo=REPO, number=4, kind="pr", state="merged", updated_at=T0 - 300)
+        self.assertEqual(sync._in_scope_merged({7: [stale]}, {(REPO, 7): T0 - 200}, REPO), set())
+        row = eligibility.TicketRow(repo=REPO, number=7, claimed_at=T0 - 200, pulls=(stale,))
+        self.assertIsNone(eligibility.merged_pull(row))
+
     def test_one_pass_reconciles_every_column_with_a_merged_open_card(self):
         for number in (9, 10):
             self.store.upsert_item(
