@@ -308,11 +308,14 @@ class WaitingKindAgreementTest(unittest.TestCase):
                     f"waiting for a slot ({kind})", dashboard.describe_ticket(ticket) or ""
                 )
 
-    def test_docstring_names_every_refused_kind(self):
+    def test_docstring_names_verbatim_kinds_and_slot_fallback(self):
         from korapy import starve
 
         doc = dashboard.describe_ticket.__doc__ or ""
-        self.assertIn("(" + ", ".join(starve.REFUSED_KINDS) + ")", doc)
+        verbatim = tuple(kind for kind in starve.REFUSED_KINDS if kind != "slot")
+        self.assertIn("(" + ", ".join(verbatim) + ")", doc)
+        self.assertNotIn("(" + ", ".join(starve.REFUSED_KINDS) + ")", doc)
+        self.assertIn("`slot` reads the generic", doc)
 
     def test_disk_marker_wins_over_share_and_load_markers(self):
         self.assertEqual(
