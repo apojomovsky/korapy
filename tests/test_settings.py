@@ -103,6 +103,16 @@ class Errors(unittest.TestCase):
         with self.assertRaisesRegex(S.SettingsError, r"korapy.toml: unknown setting 'agents.cpa'"):
             resolve(project={"agents": {"cpa": 2}})
 
+    def test_a_removed_doctor_window_names_its_replacement(self):
+        with self.assertRaisesRegex(S.SettingsError, r"was replaced by board\.claimed_max_age_s"):
+            resolve(host={"doctor": {"worker_stalled_after_s": 1800}})
+
+    def test_a_removed_doctor_window_in_the_env_names_its_replacement(self):
+        with self.assertRaisesRegex(
+            S.SettingsError, r"KORAPY_DOCTOR_WORKER_STALLED_AFTER_S.*board\.claimed_max_age_s"
+        ):
+            resolve(env={"KORAPY_DOCTOR_WORKER_STALLED_AFTER_S": "1800"})
+
     def test_a_wrong_type_is_an_error(self):
         for value in ("2", True, 2.0):
             with self.subTest(value=value), self.assertRaises(S.SettingsError):
