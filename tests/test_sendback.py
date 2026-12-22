@@ -985,6 +985,118 @@ class SendbackSettlementTest(unittest.TestCase):
         self.assertEqual(result.followups, ())
         self.assertEqual(events, [])
 
+    def test_a_red_checks_record_with_unfixables_files_before_it_resumes(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, events = self.settle(
+            "checks_red",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            failing_checks=("lint",),
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(
+            filed.calls,
+            [
+                (
+                    REPO,
+                    NUMBER,
+                    SHA_A,
+                    {
+                        "severity": "normal",
+                        "text": "confirm the p99 later",
+                        "verdict": "unfixable",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual(result.followups, ())
+        self.assertEqual(events, [])
+
+    def test_a_red_checks_filing_failure_refuses_before_any_resume(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history = {}
+        filed = FakeFollowups(error=RuntimeError("boom"))
+        tracker = FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, err, events = self.settle(
+            "checks_red",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            failing_checks=("lint",),
+        )
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual((result.stage, result.action), ("verdict_ready", "none"))
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(
+            (row["stage"], row["fix_rounds"], row["updated_at"]),
+            ("verdict_ready", 0, 1000.0),
+        )
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(history, {})
+        self.assertEqual(events, [])
+        self.assertIn("follow-up filing failed", err)
+
+    def test_a_wait_with_an_unfixable_record_files_nothing(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, events = self.settle(None, record, history, filed, tracker, resume, launcher)
+        self.assertEqual(result.outcome, "noop")
+        self.assertEqual(filed.calls, [])
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        self.assertEqual(events, [])
+
+    def test_a_red_checks_notice_pass_files_before_it_resumes(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, _ = self.settle(
+            "checks_red",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            failing_checks=("lint",),
+            local_ahead=2,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertTrue(result.notice)
+        self.assertEqual(len(filed.calls), 1)
+        self.assertEqual(filed.calls[0][:3], (REPO, NUMBER, SHA_A))
+        self.assertEqual(result.followups, ())
+
     def test_a_notice_pass_defers_filing_to_the_findings_pass(self):
         self.seed("sent_back", rounds=1)
         resume, launcher = FakeResume(), FakeLaunch()

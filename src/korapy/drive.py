@@ -1108,15 +1108,17 @@ def pipeline_sendback_step(
 
     Reads the stored pipeline row for the stage and `fix_rounds`,
     threads the last two delivered asks from `ask_history` into the
-    dispatch, then settles the `Sendback`. A `record_block` whose
-    record carries unfixable findings files them through
-    `file_followup` before dispatching (one call per finding, keyed
-    by ticket and head), so a filing failure refuses the step with
-    the stage kept before any resume fires; a free push-notice pass
+    dispatch, then settles the `Sendback`. Any event whose record
+    carries unfixable findings files them through `file_followup`
+    before dispatching (one call per finding, keyed by ticket and
+    head), so a filing failure refuses the step with the stage kept
+    before any resume fires; a free push-notice `record_block` pass
     files nothing, and the findings pass that follows files instead,
     so one unfixable set is never filed twice across the two passes.
-    Every other non-refused outcome files `result.followups` after
-    dispatch as before. An `attention` outcome moves the row to
+    A wait (event None) files nothing, since no round is ordered.
+    `result.followups` still ride the outcome for the caller's
+    record, but the step never files the same set twice. An
+    `attention` outcome moves the row to
     `stuck` with the `needs-decision` label for the maintainer, and
     any other executed outcome persists its stage and count. A
     delivered finding ask (a resumed or launched `record_block` that
@@ -1169,17 +1171,18 @@ def pipeline_sendback_step(
     earlier = asks.get("earlier", ())
     prefiled: list = []
     prefiled_set = False
-    if event == "record_block" and isinstance(record, dict):
+    if event is not None and isinstance(record, dict):
         pending = tuple(reviewrecord.unfixable_findings(record.get("findings")))
-        fixable = reviewrecord.fixable_findings(record.get("findings"))
-        repeat = (
-            bool(previous)
-            and bool(earlier)
-            and reviewrecord.same_fixable_findings(previous, fixable)
-            and reviewrecord.same_fixable_findings(earlier, fixable)
-        )
-        if pending and fixable and not repeat and needs_push_notice(local_ahead, last_reason):
-            pending = ()
+        if event == "record_block":
+            fixable = reviewrecord.fixable_findings(record.get("findings"))
+            repeat = (
+                bool(previous)
+                and bool(earlier)
+                and reviewrecord.same_fixable_findings(previous, fixable)
+                and reviewrecord.same_fixable_findings(earlier, fixable)
+            )
+            if pending and fixable and not repeat and needs_push_notice(local_ahead, last_reason):
+                pending = ()
         if pending:
             try:
                 prefiled = [
