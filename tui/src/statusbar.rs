@@ -926,6 +926,15 @@ mod tests {
     }
 
     #[test]
+    fn branch_segment_omits_when_only_whitespace_repos_read() {
+        let app = branch_app(serde_json::json!({"": "red", "   ": "red"}));
+        assert!(
+            branch_segment(&app).is_none(),
+            "only empty or whitespace repo names still omit the segment"
+        );
+    }
+
+    #[test]
     fn branch_segment_reads_an_unexpected_word_as_unreadable() {
         let app = branch_app(serde_json::json!({"repo-a": "bogus"}));
         let segment = branch_segment(&app).expect("a word still reads");
