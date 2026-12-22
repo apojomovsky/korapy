@@ -6728,6 +6728,7 @@ def release_stale_claims(
     pulls_by_key=None,
     hold_label=hold.HOLD_LABEL,
     hold_labels=None,
+    hold_disagreements=None,
     stuck_project=None,
     driven=None,
     finished=None,
@@ -6747,7 +6748,12 @@ def release_stale_claims(
     no live agent, no open pull request, no hold label and no review
     round behind it: the board would no longer show it as Claimed, so
     the loop releases it and records why in the ticket instead of
-    restarting it. Rows in
+    restarting it. A row whose owning project disagrees on
+    ``board.hold_label`` (``hold_disagreements``, resolved once per
+    pass beside the labels) keeps its claim with a logbook line, like
+    the stuck path: the hold check cannot name the owning entry's
+    label, so it refuses to judge instead of releasing under the wrong
+    one. Rows in
     ``sync_failed_repos`` are refused with one line per claim-holding
     repo, like the orphan and stuck paths: their rows are unverified
     this pass. A finished research row awaiting settlement is never
@@ -6803,6 +6809,13 @@ def release_stale_claims(
             allowed = driven.get(owner)
             if allowed is None or item.repo not in allowed:
                 continue
+        if owner is not None and owner in (hold_disagreements or {}):
+            print(
+                f"{item.repo}#{item.number}: project {owner!r} has conflicting"
+                " board.hold_label entries, left held",
+                file=out,
+            )
+            continue
         label = (hold_labels or {}).get(owner, hold_label) if owner else hold_label
         if hold.labels_held(getattr(item, "labels", None) or (), label):
             continue
@@ -13982,6 +13995,7 @@ def _launching_pass_body(
                 pulls_by_key=pulls_by_key,
                 hold_label=hold_label,
                 hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
                 stuck_project=stuck_project,
                 driven=driven,
                 finished=finished,

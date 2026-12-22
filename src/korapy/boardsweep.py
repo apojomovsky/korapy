@@ -189,7 +189,9 @@ def claimed_max_age_limit(root=None) -> int:
     reads as the default window through ``claimed_window_or_default``,
     so a misconfigured window names long-stale cards past the default
     instead of stalling the sweep. The one resolver every stale-claim
-    reader shares.
+    reader shares, now including the doctor: the window stays
+    host-wide on purpose, one age for every project, while hold labels
+    still resolve per project.
     """
     return claimed_window_or_default(settings.load(root=root)["board.claimed_max_age_s"])
 
@@ -291,15 +293,6 @@ def stale_claimed(
         found.append(StaleClaim(repo, number, age, last_event))
     found.sort()
     return tuple(found)
-
-
-def format_stale(stale: StaleClaim) -> str:
-    """One attention line for a stale claimed card. Pure."""
-    age = quotacli.format_age(stale.age_s)
-    return (
-        f"{stale.repo}#{stale.number}: claimed {age} with no live agent"
-        f" and no open pull ({stale.last_event})"
-    )
 
 
 def live_claims(claims, live) -> set:

@@ -473,7 +473,6 @@ what it means. Do not edit this table by hand.
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
-| `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
 | `drive.answered_max_age_s` | `86400` | seconds an answered ticket may sit without a close or resume before it counts as needing attention |
 | `drive.area_cap` | `1` | workers that may run at once in one label area (1 keeps the single lane) |

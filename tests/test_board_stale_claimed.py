@@ -125,16 +125,6 @@ class StaleClaimedTest(unittest.TestCase):
         self.assertEqual([item.number for item in found], [7, 9])
 
 
-class FormatStaleTest(unittest.TestCase):
-    def test_line_names_age_and_last_event(self):
-        stale = boardsweep.StaleClaim(REPO, 7, 3 * DAY, "last run failed")
-        line = boardsweep.format_stale(stale)
-        self.assertIn(f"{REPO}#7", line)
-        self.assertIn("no live agent", line)
-        self.assertIn("no open pull", line)
-        self.assertIn("last run failed", line)
-
-
 class DeriveHeldTest(unittest.TestCase):
     def test_a_held_live_claim_is_never_claimed(self):
         self.assertEqual(
@@ -297,11 +287,12 @@ class DoctorStaleTest(unittest.TestCase):
             )
         self.assertEqual(row.status, "warn")
 
-    def test_an_unreadable_window_reads_as_the_worker_default(self):
+    def test_an_unreadable_window_reads_as_the_claimed_default(self):
         import tempfile
 
-        from korapy import doctor
+        from korapy import boardsweep, doctor
 
+        self.assertEqual(boardsweep.DEFAULT_CLAIMED_MAX_AGE_S, 86400)
         with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
             self.seed(directory, 7, "drive-aaa-7", 3600)
             (row,) = doctor.check_worker_stalled(
@@ -310,7 +301,7 @@ class DoctorStaleTest(unittest.TestCase):
                 max_age_s="many",
                 now=NOW,
             )
-        self.assertEqual(row.status, "warn")
+        self.assertEqual(row.status, "ok")
 
     def test_a_newer_reviewer_entry_is_never_stalled(self):
         import tempfile
@@ -393,6 +384,7 @@ class DriveReleaseTest(unittest.TestCase):
             pulls_by_key=over.get("pulls_by_key", {("app", 7): ()}),
             hold_label=over.get("hold_label", "hold"),
             hold_labels=over.get("hold_labels"),
+            hold_disagreements=over.get("hold_disagreements"),
             stuck_project=over.get("stuck_project"),
             driven=over.get("driven"),
             finished=over.get("finished"),
@@ -746,6 +738,38 @@ class DriveReleaseTest(unittest.TestCase):
                 handle.close()
         self.assertEqual(count, 1)
         self.assertEqual(len(events), 1)
+
+    def test_a_disagreed_hold_label_keeps_the_claim(self):
+        import tempfile
+
+        bodies = []
+
+        def owners(repo, number):
+            return "blue"
+
+        class FakeTracker:
+            def comment(self, repo, number, body):
+                bodies.append((repo, number, body))
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            handle = self.seed(directory, 7, "drive-aaa-7", 3 * DAY, labels=["paused"])
+            try:
+                count, text, events = self.release(
+                    handle,
+                    tracker_factory=lambda repo: FakeTracker(),
+                    stuck_project=owners,
+                    driven={"blue": ["app"]},
+                    hold_labels={"blue": "paused"},
+                    hold_disagreements={"blue": ["paused", "stopped"]},
+                )
+                kept = handle.claim_of("app", 7).agent
+            finally:
+                handle.close()
+        self.assertEqual(count, 0)
+        self.assertEqual(events, [])
+        self.assertEqual(bodies, [])
+        self.assertIn("left held", text)
+        self.assertTrue(kept)
 
 
 if __name__ == "__main__":

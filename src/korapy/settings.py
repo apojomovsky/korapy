@@ -126,7 +126,6 @@ PROVIDERS = (
     "korapy.dashboardapi",
     "korapy.detect",
     "korapy.disk",
-    "korapy.doctor",
     "korapy.drive",
     "korapy.drivestate",
     "korapy.freeze",

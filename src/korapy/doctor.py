@@ -15,7 +15,6 @@ import argparse
 import functools
 import getpass
 import json
-import math
 import os
 import re
 import subprocess
@@ -68,6 +67,7 @@ from korapy import (
     serve,
     settings,
     starve,
+    sync,
     syncli,
     ticketlint,
     tracker,
@@ -80,17 +80,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 SCHEMA_VERSION = 1
 
 
-#: Seconds a claimed ticket in the worker stage may sit with no live
-#: agent entry before the attention row names it.
-DEFAULT_WORKER_STALLED_AFTER_S = 1800
-
-settings.register(
-    "doctor.worker_stalled_after_s",
-    int,
-    DEFAULT_WORKER_STALLED_AFTER_S,
-    "seconds a claimed ticket in the worker stage may sit with no live "
-    "agent entry before the doctor names it",
-)
+#: The stale-claim window lives in `boardsweep` (`board.claimed_max_age_s`,
+#: host-wide): this module reads it through
+#: `boardsweep.claimed_max_age_limit`, never a setting of its own, so
+#: the doctor and the loop share one window.
 
 
 class Check(NamedTuple):
@@ -438,10 +431,10 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
-    #: Seconds a claimed ticket in the worker stage may sit with no
-    #: live agent entry before the `worker-stalled` row names it,
-    #: resolved once by production.
-    worker_stalled_max_age_s: int = DEFAULT_WORKER_STALLED_AFTER_S
+    #: Seconds a claimed card may sit with no live agent and no open
+    #: pull request before the `worker-stalled` row names it, resolved
+    #: once by production through `boardsweep.claimed_max_age_limit`.
+    worker_stalled_max_age_s: int = boardsweep.DEFAULT_CLAIMED_MAX_AGE_S
     #: Why the hygiene rules are unusable, or None. Set means the
     #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
     #: None means no reading and no row.
@@ -474,6 +467,11 @@ class Env(NamedTuple):
     #: caller has no reading, and then known short spellings never match
     #: their tracker rows.
     repo_maps: Mapping[str, object] | None = None
+    #: The ``(repo, number)`` ticket keys holding an open linked pull
+    #: for the `worker-stalled` row, read once by production through
+    #: `load_worker_stalled_pulls`. None means the listing is unknown,
+    #: and then the row lists every card, as today.
+    worker_stalled_pulls: frozenset | None = None
     #: The TUI saved-copy check failure, resolved once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `tui-saved-copy` row.
@@ -1792,6 +1790,72 @@ def _is_managed_holder(holder) -> bool:
     return isinstance(holder, str) and holder.startswith(MANAGED_AGENT_PREFIX)
 
 
+def load_worker_stalled_pulls(
+    open_store, tracker_factory, *, max_age_s, now, pulls_max_calls=None
+) -> frozenset | None:
+    """Ticket keys holding an open linked pull, or None when unknown.
+
+    One open-only ``pulls_index`` listing per repo holding an open
+    managed claim past ``max_age_s`` (through
+    ``boardsweep.claimed_window_or_default``), filed by linked ticket,
+    so the `worker-stalled` row skips the cards that read In review.
+    A missing seam reads as unknown, like every production gathering
+    that degrades to report data. Any store, tracker or listing
+    failure reads the whole listing as unknown (None), so the row
+    lists every card, as today; a repo no tracker knows reads as
+    holding no pulls, the way the pass treats it. Only production
+    calls this; tests inject `Env.worker_stalled_pulls` directly.
+    """
+    window = boardsweep.claimed_window_or_default(max_age_s)
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    if open_store is None or tracker_factory is None:
+        return None
+    if pulls_max_calls is None:
+        try:
+            pulls_max_calls = settings.load(root=None)["drive.pulls_max_calls"]
+        except settings.SettingsError:
+            pulls_max_calls = sync.DEFAULT_PULLS_MAX_CALLS
+    try:
+        with open_store() as handle:
+            repos = set()
+            for item in handle.items(state="open"):
+                claim = handle.claim_of(item.repo, item.number)
+                if claim is None or not _is_managed_holder(claim.agent):
+                    continue
+                claimed_at = claim.claimed_at
+                if (
+                    isinstance(claimed_at, bool)
+                    or not isinstance(claimed_at, (int, float))
+                    or now - claimed_at <= window
+                ):
+                    continue
+                repos.add(item.repo)
+    except Exception:
+        return None
+    found = set()
+    for repo in sorted(repos):
+        try:
+            tracker = tracker_factory(repo)
+        except KeyError:
+            continue
+        except Exception:
+            return None
+        try:
+            index = tracker.pulls_index(repo, pulls_max_calls)
+        except Exception:
+            return None
+        if not getattr(index, "complete", False):
+            return None
+        for number, linked in (getattr(index, "by_issue", None) or {}).items():
+            if any(
+                getattr(pull, "kind", "pr") == "pr" and getattr(pull, "state", "") == "open"
+                for pull in linked or ()
+            ):
+                found.add((repo, number))
+    return frozenset(found)
+
+
 def check_worker_stalled(
     open_store, registry_rows, *, max_age_s, now, repo_maps=None, pulls=None, hold_label=None
 ) -> list[Check]:
@@ -1808,14 +1872,17 @@ def check_worker_stalled(
     nothing qualifies. `repo_maps` is the per-project short-to-tracker
     maps the store join reads through (None reads the raw spelling, as
     before): a registry ticket the maps do not know never matches a
-    store row. `pulls` holds the ``(repo, number)`` keys with an open
-    pull request (None lists the card anyway, the way the row reads
-    today): a card with an open pull is In review, never stalled.
-    `hold_label` names the label that holds a ticket for the maintainer
-    (None keeps the row as today): a held card is never stalled.
-    An unreadable `max_age_s` reads as the worker default, so the
-    row keeps its own window instead of inheriting the release
-    window. Liveness reads from the registry: a dead unit stops
+    store row. `pulls` holds the ``(repo, number)`` ticket keys with
+    an open pull request, or None when the listing is unknown:
+    unknown lists the card anyway, the way callers without a pulls
+    listing read today. A card with an open pull is In review, never
+    stalled. `hold_label` names the label that holds a ticket for the
+    maintainer (None keeps the row as today): a held card is never
+    stalled.
+    An unreadable `max_age_s` reads as the claimed default through
+    `boardsweep.claimed_window_or_default`, the one normalization
+    every stale-claim reader shares. Liveness reads from the registry:
+    a dead unit stops
     heartbeating, so its entry leaves `live` and the row fires.
     Warn-only, so the row never flips the exit code on its own.
     """
@@ -1827,13 +1894,7 @@ def check_worker_stalled(
             return ticket
         return repomaps.project_tracker_key(project, ticket, repo_maps)
 
-    if (
-        isinstance(max_age_s, bool)
-        or not isinstance(max_age_s, (int, float))
-        or not math.isfinite(max_age_s)
-        or max_age_s <= 0
-    ):
-        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    max_age_s = boardsweep.claimed_window_or_default(max_age_s)
     if open_store is None:
         return []
     fail = "make the state dir usable, then run `korapy doctor` again"
@@ -3100,6 +3161,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             max_age_s=env.worker_stalled_max_age_s,
             now=moment,
             repo_maps=env.repo_maps,
+            pulls=env.worker_stalled_pulls,
             hold_label=env.held_label,
         ),
         *check_backfill_duplicates(
@@ -5154,13 +5216,9 @@ def production_env() -> Env:
     except KeyError:
         held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
     try:
-        worker_stalled_max_age_s = (
-            resolved["doctor.worker_stalled_after_s"]
-            if resolved is not None
-            else DEFAULT_WORKER_STALLED_AFTER_S
-        )
-    except KeyError:
-        worker_stalled_max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+        worker_stalled_max_age_s = boardsweep.claimed_max_age_limit()
+    except settings.SettingsError:
+        worker_stalled_max_age_s = boardsweep.DEFAULT_CLAIMED_MAX_AGE_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
@@ -5186,6 +5244,12 @@ def production_env() -> Env:
     except Exception:
         pacer_charged_view = None
         github_budget_view = None
+    worker_stalled_pulls = load_worker_stalled_pulls(
+        store.open_store,
+        production_tracker_factory,
+        max_age_s=worker_stalled_max_age_s,
+        now=time.time(),
+    )
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -5235,6 +5299,7 @@ def production_env() -> Env:
         held_label=held_label,
         held_max_age_s=held_max_age_s,
         worker_stalled_max_age_s=worker_stalled_max_age_s,
+        worker_stalled_pulls=worker_stalled_pulls,
         journal_tail=load_journal_tail(),
         repo_maps=repo_maps,
         backfill_view=load_backfill_view(roots=registered_roots),
