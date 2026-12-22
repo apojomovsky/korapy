@@ -198,6 +198,14 @@ class PickTest(unittest.TestCase):
         self.assertEqual(found.picked, ())
         self.assertIn("day count unreadable", found.skipped[0][1])
 
+    def test_day_known_helper_agrees_with_pick_and_summaries(self):
+        for bad in ("x", -1, True, None, 1.5):
+            with self.subTest(used_today=bad):
+                self.assertFalse(triagerelease._day_known(bad))
+        for good in (0, 1, 10):
+            with self.subTest(used_today=good):
+                self.assertTrue(triagerelease._day_known(good))
+
     def test_releases_stop_when_room_fills(self):
         rows = [ticket(1), ticket(2), ticket(3)]
         found = triagerelease.pick(
