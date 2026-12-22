@@ -14,6 +14,7 @@ loopback, no real state dirs.
 import copy
 import http.client
 import json
+import math
 import re
 import sys
 import unittest
@@ -1167,6 +1168,28 @@ def next_text(name):
     return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
 
 
+WAITING_BASE = "A ticket that waits shows here with the limit that stopped it."
+
+
+def js_waiting_note(next_in, format_span):
+    """The `renderWaitingCard` empty-state note in `next/app.js`, transliterated.
+
+    Only finite numbers earn the next-pass prefix, exactly like the
+    shipped body: a wait at or past zero reads the due-now word the
+    home loop chip reads, anything later the pane's span through the
+    passed resolver. `test_waiting_note_matches_the_loop_chip` pins
+    the shipped branch's gate, key and wording, which is the signal
+    to update this mirror and re-check the matrix.
+    """
+    if isinstance(next_in, bool) or not isinstance(next_in, (int, float)):
+        return WAITING_BASE
+    if not math.isfinite(next_in):
+        return WAITING_BASE
+    if next_in <= 0:
+        return "Next pass due now. " + WAITING_BASE
+    return "Next pass in " + format_span(next_in) + ". " + WAITING_BASE
+
+
 class LimitsViewSource(unittest.TestCase):
     """The shipped view draws the six cards and decides nothing."""
 
@@ -1255,6 +1278,39 @@ class LimitsViewSource(unittest.TestCase):
         self.assertIn("formatSpan(nextIn)", body)
         self.assertNotIn("formatCountdown(nextIn", body)
         self.assertIn("Next pass due now", body)
+
+    def test_waiting_note_matches_the_loop_chip(self):
+        from tests.test_web_home import js_format_span, js_loop_chip_text
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderWaitingCard")
+        # The shipped prefix reads through the pane's formatSpan with
+        # the chip's due-now gate: pin the literals so a rewording on
+        # either side fails here instead of passing green beside a
+        # split Limits and Home.
+        for token in ('"Next pass due now. "', '"Next pass in "', "formatSpan(nextIn)"):
+            self.assertIn(token, body, token)
+        # Pin the gate and the key literally: `nextIn < 0` or a wrong
+        # key keeps every wording token yet splits the note from the
+        # chip (at zero, or everywhere).
+        self.assertIn("nextIn <= 0", body, "nextIn <= 0")
+        self.assertIn("plan.next_pass_in_s", body, "plan.next_pass_in_s")
+        # The ticket's own examples, in both wordings: the wait inside
+        # the notetip equals the wait inside the chip, and a missing
+        # plan earns no next-pass wording on either side.
+        for seconds, prefix, chip in (
+            (90, "Next pass in 1 min. ", "Loop running, next pass in 1 min"),
+            (30, "Next pass in 30 s. ", "Loop running, next pass in 30 s"),
+            (0, "Next pass due now. ", "Loop running, next pass due now"),
+            (-30, "Next pass due now. ", "Loop running, next pass due now"),
+        ):
+            self.assertEqual(
+                js_waiting_note(seconds, js_format_span), prefix + WAITING_BASE, seconds
+            )
+            self.assertEqual(js_loop_chip_text(seconds), chip, seconds)
+        for missing in (None, "90", float("inf"), float("nan"), True):
+            self.assertEqual(js_waiting_note(missing, js_format_span), WAITING_BASE, repr(missing))
+            self.assertIsNone(js_loop_chip_text(missing), repr(missing))
 
     def test_budget_big_number_tolerates_a_missing_limit(self):
         from tests.test_web_next import function_body
