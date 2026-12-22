@@ -171,6 +171,33 @@ class PickTest(unittest.TestCase):
         )
         self.assertEqual(found.picked, ())
 
+    def test_unreadable_day_count_releases_nothing(self):
+        for bad in ("x", -1, True, None, 1.5):
+            with self.subTest(used_today=bad):
+                found = triagerelease.pick(
+                    [ticket(1), ticket(2)],
+                    config=config(),
+                    live_total=1,
+                    total_cap=4,
+                    used_today=bad,
+                )
+                self.assertEqual(found.picked, ())
+                self.assertEqual(len(found.skipped), 2)
+                for _, reason in found.skipped:
+                    self.assertIn("day count unreadable", reason)
+                self.assertEqual(triagerelease.skip_category(found.skipped[0][1]), "day-unknown")
+
+    def test_unreadable_day_count_blocks_even_with_daily_cap_off(self):
+        found = triagerelease.pick(
+            [ticket(1)],
+            config=config(max_per_day=0),
+            live_total=1,
+            total_cap=4,
+            used_today="x",
+        )
+        self.assertEqual(found.picked, ())
+        self.assertIn("day count unreadable", found.skipped[0][1])
+
     def test_releases_stop_when_room_fills(self):
         rows = [ticket(1), ticket(2), ticket(3)]
         found = triagerelease.pick(
@@ -309,6 +336,7 @@ class CategoryTest(unittest.TestCase):
             "fleet at 3 live agents, triage-release acts below 3",
             "host at its agent cap (4 of 4), triage-release waits for room",
             "daily bound exhausted (used 2 of 2)",
+            "day count unreadable, triage-release waits",
             "per-pass bound is zero, triage-release releases nothing",
             "per-pass bound reached (2)",
             "not awaiting triage (no needs-triage label)",
@@ -334,6 +362,26 @@ class CategoryTest(unittest.TestCase):
 
 
 class SummaryTest(unittest.TestCase):
+    def test_unreadable_day_count_summary_names_unknown_daily(self):
+        found = triagerelease.pick(
+            [ticket(1)], config=config(), live_total=1, total_cap=4, used_today="x"
+        )
+        line = triagerelease.summary_line(
+            found, live_total=1, total_cap=4, config=config(), used_today="x"
+        )
+        self.assertIn("day-unknown", line)
+        self.assertIn("daily=-/10", line)
+        event = triagerelease.summary_event(
+            found,
+            live_total=1,
+            total_cap=4,
+            config=config(),
+            used_today="x",
+            released=0,
+            at=1700000000.0,
+        )
+        self.assertEqual(event["used"], -1)
+
     def test_summary_line_names_live_below_and_daily(self):
         found = triagerelease.pick([ticket(1)], config=config(), **base())
         line = triagerelease.summary_line(
