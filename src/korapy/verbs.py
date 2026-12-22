@@ -31,7 +31,7 @@ stamp. An adapter that must never write treats those two as
 ``write``.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 17, coord brief 2, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 18, coord brief 2, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
@@ -694,6 +694,18 @@ VERBS: tuple[Verb, ...] = (
         "exit_codes": [0, 1, 3, 4],
     },
     {
+        "name": "review ui-record",
+        "summary": "record a passed UI review for one head",
+        "args": ["repo", "number"],
+        "flags": ["--forge-repo", "--head", "--pr"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 3, 4],
+    },
+    {
         "name": "merge",
         "summary": "merge one PR after proving it mergeable, one merger per repo",
         "args": ["repo", "number"],
@@ -1036,7 +1048,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 17,
+        "json_schema": 18,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],

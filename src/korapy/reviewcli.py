@@ -15,14 +15,25 @@ PR's `head_sha` (`--head` pins it explicitly and must match). With no
 authoritative base (no `--pr`, an unreachable forge, or a base sha
 absent from the clone) the verb fails closed.
 
+`ui-record` is run by the coordinator after the visual pass: it
+records a passed UI review for one ticket and head as one `.ok`
+file named for both (see `uireview`), replacing the hand-made
+file the pipeline used to wait on. The head must equal the PR's
+current head (a stale head is refused), and an approving review
+record must cover exactly that head (the UI review waits on the
+code review); both read before anything is written.
+
 Exit codes: 0 the commit has an approving record (`approve` or
 `approve-with-findings`), 1 no record, a `block`, or no authoritative
 base, 3 the forge is unreachable, 4 usage (a bad verdict, a missing
 author, a self-review, a commit that does not resolve, a commit
-already reviewed, a bad `--forge-repo`). Exit 0 reports the verdict
-alone: the merge and takeoff gates additionally require a proving
-leaf behind the record (see `reviewrecord.proving_leaf`), so `show`
-passing never means the gates will.
+already reviewed, a bad `--forge-repo`). `ui-record` exits 0 once
+the head is recorded (or already was), 1 when the head is stale or
+no approving review record covers it, else the same 3 and 4. Exit 0
+reports the verdict alone: the merge and takeoff gates additionally
+require a proving leaf behind the record (see
+`reviewrecord.proving_leaf`), so `show` passing never means the
+gates will.
 """
 
 import argparse
@@ -244,6 +255,65 @@ def cmd_show(args: argparse.Namespace, forge=None) -> int:
     return OK if reviewrecord.approves(record) else NO
 
 
+def cmd_ui_record(args: argparse.Namespace, forge=None) -> int:
+    from korapy import forge as iface, uireview
+
+    repo = _session_repo("ui-record", args.repo)
+    if repo is None:
+        return USAGE
+    forge_repo = args.forge_repo or _origin_forge_repo()
+    if forge_repo is None:
+        _err("review ui-record needs --forge-repo owner/name: no forge repo in the origin remote")
+        return NO
+    from korapy.github import forge as ghforge
+
+    if not ghforge.is_repo_name(forge_repo):
+        _err(f"review ui-record needs --forge-repo as owner/name, got {forge_repo!r}")
+        return USAGE
+    adapter = forge if forge is not None else _production_forge()
+    try:
+        pr = adapter.pull_request(forge_repo, args.pr)
+    except iface.ForgeError as err:
+        _err(f"review ui-record: forge unreachable: {err}")
+        return UNREACHABLE
+    commit = _commit(args.head, os.getcwd())
+    if commit is None:
+        _err(
+            f"review ui-record refused: --head {args.head!r} does not resolve to one "
+            "commit here; pass the full sha (git rev-parse HEAD)"
+        )
+        return USAGE
+    if commit != str(getattr(pr, "head_sha", "") or "").strip().lower():
+        _err(
+            f"review ui-record refused: --head {commit} is not the current head "
+            f"{getattr(pr, 'head_sha', '')} of {forge_repo}#{args.pr}"
+        )
+        return NO
+    from korapy import reviewrecord
+
+    record = reviewrecord.read_record(repo, args.number, commit)
+    if record is None or not reviewrecord.approves(record):
+        _err(
+            f"review ui-record refused: no approving review record for {repo} {args.number} "
+            f"commit {reviewrecord.commit_id(commit)} (the UI review waits on the code review)"
+        )
+        return NO
+    try:
+        path = uireview.write_record(repo, args.number, commit)
+    except ValueError as err:
+        _err(f"review ui-record refused: {err}")
+        return USAGE
+    print(path)
+    return OK
+
+
+def _origin_forge_repo():
+    """The clone's origin remote as `owner/name`, or None."""
+    from korapy.github import forge as ghforge
+
+    return ghforge.origin_repo(os.getcwd(), _git)
+
+
 def ticket_parser() -> argparse.ArgumentParser:
     """The shared ticket positionals: `REPO NUMBER`.
 
@@ -309,3 +379,19 @@ def add_parser(sub) -> None:
     )
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_show)
+    p = verbs.add_parser(
+        "ui-record", parents=[ticket], help="record a passed UI review for one head"
+    )
+    p.add_argument(
+        "--pr",
+        type=int,
+        required=True,
+        help="the PR number: the recorded head must equal its head_sha from the forge",
+    )
+    p.add_argument("--head", required=True, help="the reviewed head sha (must equal the PR head)")
+    p.add_argument(
+        "--forge-repo",
+        default=None,
+        help="owner/name for the forge lookup (default: the clone's origin remote)",
+    )
+    p.set_defaults(func=cmd_ui_record)
