@@ -470,11 +470,11 @@ class TuiImageGate(unittest.TestCase):
     def test_make_tui_check_clippy_lints_test_targets(self):
         """Clippy lints cfg(test) code, so a disabled test cannot stay green."""
         recipe = make_recipe("tui-check")
-        match = re.search(r"cargo clippy ([^&|;\n]*)", recipe)
-        self.assertIsNotNone(match, "tui-check has no cargo clippy step")
-        assert match is not None
-        self.assertIn("--all-targets", match.group(1))
-        self.assertIn("-D warnings", match.group(1))
+        invocations = re.findall(r"cargo clippy ([^&|;\n]*)", recipe)
+        self.assertTrue(invocations, "tui-check has no cargo clippy step")
+        for args in invocations:
+            self.assertIn("--all-targets", args)
+            self.assertIn("-D warnings", args)
 
 
 MAKE_PRUNE_VAR = re.compile(r"\$\((TUI_PRUNE_PRE|TUI_PRUNE_POST)\)")
