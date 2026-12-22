@@ -1143,6 +1143,15 @@ def pipeline_sendback_step(
     raises `ValueError`, like the merge step. `store` writes other
     than the label go through `store.pipeline_set`; anything
     store-shaped propagates to the caller, like the other sweeps.
+    The calling loop derives the event per docs/22 section 1 from
+    reads it already made (the review-record grade at the threshold
+    for the observed head) and owns the pipeline row lifecycle,
+    the persisted `ask_history`, the `file_followup` implementation,
+    and the tracker. No in-tree pass applies pipeline stages yet:
+    the coordinator flow still owns the mechanical send-back until
+    the docs/22 section 6 migration retires it, so this step is the
+    loop-owned settlement that migration calls, pinned by the
+    settlement tests in `tests/test_sendback.py`.
     """
     if file_followup is None:
         raise TypeError("pipeline_sendback_step needs a follow-up seam")
