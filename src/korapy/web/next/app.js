@@ -2373,7 +2373,7 @@ function renderLimits(holder) {
   grid.appendChild(renderProviderCard(doc.quota, limits.provider, nowMs));
   grid.appendChild(renderGithubCard(doc.github, limits.github));
   grid.appendChild(renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots));
-  grid.appendChild(renderDiskCard(doc.disk, limits.disk, nowMs));
+  grid.appendChild(renderDiskCard(doc.disk, limits.disk));
   grid.appendChild(renderHeldCard(doc.holds, doc.drive, nowMs));
   grid.appendChild(renderWaitingCard(doc.drive, doc.plan));
   holder.appendChild(grid);

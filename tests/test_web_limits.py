@@ -1328,15 +1328,21 @@ class LimitsViewSource(unittest.TestCase):
         app = next_text("app.js")
         self.assertIn("function renderGithubCard(github, limitsGithub) {", app)
         self.assertIn("function renderSlotsCard(capacity, drive, resources, limitsSlots) {", app)
-        for name in ("renderGithubCard", "renderSlotsCard"):
+        self.assertIn("function renderDiskCard(disk, limitsDisk) {", app)
+        for name in ("renderGithubCard", "renderSlotsCard", "renderDiskCard"):
             self.assertNotIn("nowMs", function_body(app, name), name)
-        self.assertIn("renderGithubCard(doc.github, limits.github)", app)
-        self.assertIn("renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots)", app)
+        self.assertIn("grid.appendChild(renderGithubCard(doc.github, limits.github));", app)
+        self.assertIn(
+            "grid.appendChild(renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots));",
+            app,
+        )
+        self.assertIn("grid.appendChild(renderDiskCard(doc.disk, limits.disk));", app)
         self.assertNotIn("renderGithubCard(doc.github, limits.github, nowMs)", app)
         self.assertNotIn(
             "renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots, nowMs)",
             app,
         )
+        self.assertNotIn("renderDiskCard(doc.disk, limits.disk, nowMs)", app)
 
     def test_budget_big_number_tolerates_a_missing_limit(self):
         from tests.test_web_next import function_body
