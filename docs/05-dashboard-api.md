@@ -145,7 +145,8 @@ is missing, empty when nothing waits), plus `pipeline_gave_up`: one
 row per `fixing` or `shipping` ticket the pipeline gave up on (past
 four pipeline fix rounds while the pipeline row still reads `stuck`),
 each naming its ticket, pull request and reason (a re-picked-up ticket
-clears)) and `plan` (the next starts with their named
+clears; `unknown` when the pipeline reading has none, empty when nothing
+gave up)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one
