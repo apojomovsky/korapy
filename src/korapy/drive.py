@@ -1295,7 +1295,8 @@ def run_no_checks_repair(
 def clean_pr_review_holdup(row, pr, *, operators, record) -> str | None:
     """Why a read pull request gets no reviewer, or None when due. Pure.
 
-    The one resolver for clean-review readiness: `clean_pr_review_due`
+    The reason string behind `clean_pr_review_due`: the pass decides
+    through that wrapper and calls this only for the skip line, and it
     is true exactly when this returns None, so the skip lines and the
     review decision never disagree. Each reason names the blocking fact
     (the holder, the fork, the outside author, the failing checks, the
@@ -1588,7 +1589,8 @@ def run_clean_pr_reviews(
                 )
             continue
         if len(opened) != 1:
-            if opened and err is not None:
+            stuck = iface.NEEDS_DECISION in (getattr(row, "labels", None) or ())
+            if (opened or stuck) and err is not None:
                 print(
                     f"korapy drive: clean review {repo}#{number}: "
                     f"{len(opened)} open linked pulls, need exactly one",
@@ -1628,8 +1630,8 @@ def run_clean_pr_reviews(
             continue
         ops = list(mirror._ops_for(operators, repo))
         record = (reviews or {}).get(key)
-        holdup = clean_pr_review_holdup(row, pr, operators=ops, record=record)
-        if holdup is not None:
+        if not clean_pr_review_due(row, pr, operators=ops, record=record):
+            holdup = clean_pr_review_holdup(row, pr, operators=ops, record=record)
             if err is not None:
                 line = f"korapy drive: clean review {repo}#{number}: {holdup}"
                 if iface.NEEDS_DECISION in (getattr(row, "labels", None) or ()):

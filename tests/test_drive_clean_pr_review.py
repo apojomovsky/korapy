@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from korapy import drive, units
 from tests.test_drive import project_named, stored
@@ -831,6 +832,44 @@ class CleanPrReviewUnitTest(unittest.TestCase):
         self.assertFalse(outcome["blocked"])
         self.assertEqual(store.releases, [])
         self.assertIn("race lost", err)
+
+    def test_the_pass_decides_through_clean_pr_review_due(self):
+        with mock.patch.object(
+            drive, "clean_pr_review_due", wraps=drive.clean_pr_review_due
+        ) as due:
+            outcome, launcher, _, forge, _, _ = self.run_unit(
+                clean_row(),
+                [make_pr(repo=REPO, number=9, author="alice")],
+            )
+        self.assertEqual(outcome["started"], [(REPO, 7)])
+        self.assertTrue(due.call_count, "run_clean_pr_reviews never consulted clean_pr_review_due")
+
+    def test_due_agrees_with_holdup(self):
+        pr = make_pr(repo=REPO, number=9, author="alice")
+        rows = [
+            clean_row(),
+            clean_row(labels=["needs-decision"]),
+            clean_row(agent="drive-host-1-x"),
+            clean_row(labels=["research"]),
+            clean_row(pr_numbers=(9, 10)),
+            clean_row(pr_numbers=()),
+        ]
+        for row in rows:
+            with self.subTest(labels=row.labels, pulls=len(row.pulls)):
+                due = drive.clean_pr_review_due(row, pr, operators=["alice"], record=None)
+                holdup = drive.clean_pr_review_holdup(row, pr, operators=["alice"], record=None)
+                self.assertEqual(due, holdup is None)
+
+    def test_a_stuck_row_with_no_open_pull_names_the_shape(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(pr_numbers=(), labels=["needs-decision"]),
+            [make_pr(repo=REPO, number=9, author="alice")],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(outcome["forge_calls"], 0)
+        self.assertEqual(forge.requested, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("0 open linked pulls", err)
 
 
 if __name__ == "__main__":
