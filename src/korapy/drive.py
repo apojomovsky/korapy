@@ -1292,11 +1292,12 @@ def clean_pr_review_due(row, pr, *, operators, record) -> bool:
     for the repo, and `record` the ticket's latest proven review record
     (or None). True when the row is open and unclaimed, carries exactly
     one open linked pull matching `pr`, the forge pull is open at a
-    passing head from a maintainer-owned branch, and no proven record
-    names that head. A fork, an outside author, a missing or failing
-    head, a research row, or a record already naming the head reads as
-    not due, so the loop never reviews forks, outside work, red heads,
-    research tickets, or reviewed heads again.
+    passing head from a maintainer-owned branch with a commit on it,
+    and no proven record names that head. A fork, an outside author, a
+    missing or failing head, an empty diff, a research row, or a record
+    already naming the head reads as not due, so the loop never reviews
+    forks, outside work, red or empty heads, research tickets, or
+    reviewed heads again.
     """
     if row is None or pr is None:
         return False
@@ -1331,6 +1332,9 @@ def clean_pr_review_due(row, pr, *, operators, record) -> bool:
         return False
     head = str(getattr(pr, "head_sha", "") or "").strip().lower()
     if not head:
+        return False
+    base = str(getattr(pr, "base_sha", "") or "").strip().lower()
+    if not base or base == head:
         return False
     if isinstance(record, dict):
         commit = str(record.get("commit") or "").strip().lower()
@@ -1418,8 +1422,11 @@ def run_clean_pr_reviews(
     forge_max_calls=None,
     read_labels=None,
     hold_label=None,
+    hold_labels=None,
+    hold_disagreements=None,
     quota_for=None,
     ledger=None,
+    held_worktrees=None,
 ):
     """Review clean pull requests the loop did not start. Never raises.
 
@@ -1427,8 +1434,8 @@ def run_clean_pr_reviews(
     pulls; `projects_for` maps each key to its owning project;
     `operators` maps tracker repos to maintainer logins (or carries the
     shared list, through the mirror helper); `forge` reads one pull
-    request per ticket; `launcher` starts reviewers through the
-    existing launch path; `reviews` maps each key to its latest proven
+    request per ticket; `launcher` starts reviewers through the shared
+    launch wrapper; `reviews` maps each key to its latest proven
     record; `finished` maps each key to its newest finished entry, but
     only reviewer-role entries skip this path: a finished reviewer
     owns the normal review (the review-missing suppression and the
@@ -1441,20 +1448,28 @@ def run_clean_pr_reviews(
     `skip_keys` holds pairs this pass already launched, so a ticket the
     claim path started is never reviewed twice. `forge_max_calls`
     caps the pull reads (None spends uncapped); past the cap the rest
-    stays unchecked and `limited` reads True. `read_labels` and
-    `hold_label` refuse held tickets through the same hold helper the
-    gate uses (without the seam only the ticket's own labels judge);
-    a `needs-decision` label refuses the same way, and `quota_for` with
-    `ledger` refuses projects whose quota gate is shut, so this path
-    never launches past the refusals a normal review takeover meets.
-    Each due ticket claims a fresh reviewer id and launches a review
-    with the pull author as its author. A failed claim or launch
-    releases the fresh claim and skips the ticket. Returns
-    `{"started", "forge_calls", "limited"}`.
+    stays unchecked and `limited` reads True. `read_labels`,
+    `hold_label`, `hold_labels` and `hold_disagreements` refuse held
+    tickets exactly as the gate does: each ticket judges against its
+    own project's label from the one `hold_labels_for` resolver, a
+    project whose entries disagree is skipped loudly, and without the
+    seam only the ticket's own labels judge; a `needs-decision` label
+    refuses the same way, and `quota_for` with `ledger` refuses
+    projects whose quota gate is shut, so this path never launches past
+    the refusals a normal review takeover meets. `held_worktrees` maps
+    `(repo, number)` to the live unit holding the worktree, resolved
+    exactly as the gate resolves it; a held row is skipped like the
+    gate skips it. Each due ticket claims a fresh reviewer id and
+    launches a review with the pull author as its author through the
+    shared wrapper, so an unreachable service manager reports
+    `blocked` and a lost race keeps the fresh claim. Any other failed
+    launch releases the fresh claim and skips the ticket. Returns
+    `{"started", "forge_calls", "limited", "blocked"}`.
     """
     started: list = []
     calls = 0
     limited = False
+    blocked = False
     table = rows_by_key or {}
     owners = projects_for or {}
     skip = set(skip_keys or ())
@@ -1463,13 +1478,16 @@ def run_clean_pr_reviews(
         for key, entry in (finished or {}).items()
         if _finished_role(entry) == reviewrecord.REVIEWER_ROLE
     }
-    label = hold_label if hold_label is not None else hold.HOLD_LABEL
+    shared_label = hold_label if hold_label is not None else hold.HOLD_LABEL
+    labels = hold_labels if isinstance(hold_labels, dict) else {}
+    disagreed = hold_disagreements if isinstance(hold_disagreements, dict) else {}
+    held = held_worktrees if isinstance(held_worktrees, dict) else {}
     if forge is None or launcher is None or store is None:
-        return {"started": started, "forge_calls": calls, "limited": limited}
+        return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
     try:
         moment = float(now)
     except (TypeError, ValueError):
-        return {"started": started, "forge_calls": calls, "limited": limited}
+        return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
     shut_projects = _clean_quota_shut(owners, quota_for, ledger, moment)
     if forge_max_calls is None:
         cap = None
@@ -1499,10 +1517,28 @@ def run_clean_pr_reviews(
                     file=err,
                 )
             continue
-        held = _clean_hold_refusal(read_labels, row, label=label)
-        if held is not None:
+        if project in disagreed:
             if err is not None:
-                print(f"korapy drive: clean review {repo}#{number}: {held}", file=err)
+                print(
+                    f"korapy drive: clean review {repo}#{number}: project {project} "
+                    "has conflicting board.hold_label entries, no review",
+                    file=err,
+                )
+            continue
+        project_label = labels.get(project, shared_label)
+        refusal = _clean_hold_refusal(read_labels, row, label=project_label)
+        if refusal is not None:
+            if err is not None:
+                print(f"korapy drive: clean review {repo}#{number}: {refusal}", file=err)
+            continue
+        holder = held.get(key)
+        if holder is not None:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: claimed by a foreign "
+                    f"launcher, unit `{holder}` holds the worktree, start refused",
+                    file=err,
+                )
             continue
         if project in shut_projects:
             if err is not None:
@@ -1553,30 +1589,33 @@ def run_clean_pr_reviews(
                 )
             continue
         title = getattr(row, "title", "") or f"{repo}#{number}"
-        try:
-            unit = launcher(
-                project,
-                repo,
-                number,
-                "review",
-                claimed.agent,
-                title,
-                now=moment,
-                author=str(getattr(pr, "author", "") or ""),
-                idle=idle,
-            )
-        except Exception as problem:
-            try:
-                store.release(repo, number, claimed.agent, claimed.epoch, now=moment)
-            except Exception:
-                pass
+        exc_box: list = []
+        unit, note, _code, unreachable, race = _start_unit(
+            launcher,
+            project=project,
+            repo=repo,
+            number=number,
+            kind="review",
+            agent=claimed.agent,
+            title=title,
+            now=moment,
+            author=str(getattr(pr, "author", "") or ""),
+            idle=idle,
+            exc_box=exc_box,
+        )
+        blocked = blocked or unreachable
+        if unit is None:
+            if not race:
+                try:
+                    store.release(repo, number, claimed.agent, claimed.epoch, now=moment)
+                except Exception:
+                    pass
             if err is not None:
                 print(
-                    f"korapy drive: clean review {repo}#{number}: review refused ({problem})",
+                    f"korapy drive: clean review {repo}#{number}: review refused ({note})",
                     file=err,
                 )
             continue
-        _ = unit
         started.append(key)
         if events is not None:
             events.append(
@@ -1594,7 +1633,7 @@ def run_clean_pr_reviews(
                 f"korapy drive: clean review {repo}#{number}: reviewer started for pull #{pr_number}",
                 file=out,
             )
-    return {"started": started, "forge_calls": calls, "limited": limited}
+    return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
 
 
 def _run_answer_settlement(
@@ -14536,10 +14575,14 @@ def _launching_pass_body(
             forge_max_calls=clean_budget,
             read_labels=read_labels,
             hold_label=hold_label,
+            hold_labels=hold_labels,
+            hold_disagreements=hold_disagreements,
             quota_for=quota_for,
             ledger=ledger_data,
+            held_worktrees=held_worktrees,
         )
         started += len(clean_outcome["started"])
+        blocked = blocked or clean_outcome.get("blocked", False)
         pulls_calls += clean_outcome["forge_calls"]
         if clean_outcome["limited"]:
             pulls_limited = True

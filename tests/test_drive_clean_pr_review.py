@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from korapy import drive
+from korapy import drive, units
 from tests.test_drive import project_named, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_forge import FakeForge, make_pr
@@ -622,6 +622,93 @@ class CleanPrReviewUnitTest(unittest.TestCase):
         self.assertEqual(outcome["forge_calls"], 0)
         self.assertEqual(forge.requested, [])
         self.assertIn("needs-decision", err)
+
+    def test_an_empty_diff_gets_no_review(self):
+        outcome, launcher, _, _, _, _ = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice", head_sha=HEAD, base_sha=HEAD)],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(launcher.calls, [])
+
+    def test_a_missing_base_gets_no_review(self):
+        outcome, launcher, _, _, _, _ = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice", head_sha=HEAD, base_sha="")],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(launcher.calls, [])
+
+    def test_a_per_project_hold_label_refuses(self):
+        prs = [make_pr(repo=REPO, number=9, author="alice")]
+        read = lambda kind, repo, number: ["frozen"] if kind == "pr" else []
+        outcome, launcher, _, _, _, err = self.run_unit(
+            clean_row(),
+            prs,
+            read_labels=read,
+            hold_label="hold",
+            hold_labels={"blue": "frozen"},
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("frozen", err)
+        outcome, launcher, _, _, _, _ = self.run_unit(
+            clean_row(),
+            prs,
+            read_labels=read,
+            hold_label="hold",
+        )
+        self.assertEqual(outcome["started"], [(REPO, 7)])
+
+    def test_a_hold_disagreement_project_gets_no_review(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice")],
+            hold_disagreements={"blue": ["hold-a", "hold-b"]},
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(outcome["forge_calls"], 0)
+        self.assertEqual(forge.requested, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("conflicting", err)
+
+    def test_a_held_worktree_gets_no_review(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice")],
+            held_worktrees={(REPO, 7): "other-launcher-unit"},
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(outcome["forge_calls"], 0)
+        self.assertEqual(forge.requested, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("holds the worktree", err)
+
+    def test_an_unreachable_launch_reports_blocked(self):
+        launcher = FakeLauncher()
+        launcher.errors[(REPO, 7)] = units.Unreachable("manager down")
+        outcome, launcher, store, _, _, err = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice")],
+            launcher=launcher,
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertTrue(outcome["blocked"])
+        self.assertEqual(len(store.releases), 1)
+        self.assertIn("review refused", err)
+
+    def test_a_lost_race_keeps_the_fresh_claim(self):
+        launcher = FakeLauncher()
+        launcher.errors[(REPO, 7)] = units.UnitExists("already live")
+        outcome, launcher, store, _, _, err = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice")],
+            launcher=launcher,
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertFalse(outcome["blocked"])
+        self.assertEqual(store.releases, [])
+        self.assertIn("race lost", err)
 
 
 if __name__ == "__main__":
