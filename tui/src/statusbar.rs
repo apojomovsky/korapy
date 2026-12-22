@@ -341,13 +341,13 @@ fn branch_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
             "green" | "red" | "running" | "unknown" | "unreadable" => word,
             _ => "unreadable",
         };
+        if word == "red" || word == "unreadable" {
+            error = true;
+        }
         let repo = crate::render::clean(repo);
         let repo = repo.trim();
         if repo.is_empty() {
             continue;
-        }
-        if word == "red" || word == "unreadable" {
-            error = true;
         }
         parts.push(format!("{repo} {word}"));
     }
@@ -903,16 +903,34 @@ mod tests {
     }
 
     #[test]
-    fn branch_segment_skips_an_empty_repo_without_its_error() {
-        let app = branch_app(serde_json::json!({"": "red", "repo-a": "green"}));
+    fn branch_segment_skips_an_empty_repo_but_keeps_its_error() {
+        let app = branch_app(serde_json::json!({"": "red", "   ": "red", "repo-a": "green"}));
         let segment = branch_segment(&app).expect("the named repo still reads");
         assert_eq!(
             segment.text, "default branch: repo-a green",
             "the empty repo name is skipped, got {segment:?}"
         );
         assert!(
-            !segment.error,
-            "a skipped entry never paints the error tone, got {segment:?}"
+            segment.error,
+            "a skipped red entry still paints the error tone, got {segment:?}"
+        );
+    }
+
+    #[test]
+    fn branch_segment_omits_when_only_empty_repos_read() {
+        let app = branch_app(serde_json::json!({"": "red"}));
+        assert!(
+            branch_segment(&app).is_none(),
+            "only empty repo names still omit the segment"
+        );
+    }
+
+    #[test]
+    fn branch_segment_omits_when_only_whitespace_repos_read() {
+        let app = branch_app(serde_json::json!({"": "red", "   ": "red"}));
+        assert!(
+            branch_segment(&app).is_none(),
+            "only empty or whitespace repo names still omit the segment"
         );
     }
 
