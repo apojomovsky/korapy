@@ -1108,11 +1108,17 @@ def pipeline_sendback_step(
 
     Reads the stored pipeline row for the stage and `fix_rounds`,
     threads the last two delivered asks from `ask_history` into the
-    dispatch, then settles the `Sendback`: every non-refused outcome
-    files `followups` through `file_followup` (one call per finding,
-    keyed by ticket and head), an `attention` outcome moves the row
-    to `stuck` with the `needs-decision` label for the maintainer,
-    and any other executed outcome persists its stage and count. A
+    dispatch, then settles the `Sendback`. A `record_block` whose
+    record carries unfixable findings files them through
+    `file_followup` before dispatching (one call per finding, keyed
+    by ticket and head), so a filing failure refuses the step with
+    the stage kept before any resume fires; a free push-notice pass
+    files nothing, and the findings pass that follows files instead,
+    so one unfixable set is never filed twice across the two passes.
+    Every other non-refused outcome files `result.followups` after
+    dispatch as before. An `attention` outcome moves the row to
+    `stuck` with the `needs-decision` label for the maintainer, and
+    any other executed outcome persists its stage and count. A
     delivered finding ask (a resumed or launched `record_block` that
     carried findings, never the free push notice) shifts into the
     history as the new `previous` ask behind the old one, so the
@@ -1123,14 +1129,20 @@ def pipeline_sendback_step(
     "earlier": [...]}` and is updated in place; `file_followup(repo,
     number, head, finding)` files one follow-up and returns its id
     (both are required, so a missing seam fails instead of silently
-    dropping work). With no tracker, or when the label write fails,
-    an attention keeps its stage for the next pass, like the merge
-    step; a filing failure likewise keeps the stage so the next pass
-    retries. A refusal writes nothing anywhere. A missing pipeline
-    row is a caller bug and raises `ValueError`, like the merge step.
-    `store` writes other than the label go through
-    `store.pipeline_set`; anything store-shaped propagates to the
-    caller, like the other sweeps.
+    dropping work). The filing seam must be idempotent on its key
+    (the ticket, the head, and the finding's severity, location and
+    text): a kept stage retries the same key on the next pass, so a
+    second identical pass must not open a second follow-up. The
+    history is process-local: a restart resets the repeat count, so
+    the early stop may spend rounds after a restart rather than skip
+    one. With no tracker, or when the label write fails, an
+    attention keeps its stage for the next pass, like the merge
+    step; a pre-dispatch filing failure refuses the step instead, so
+    the next pass retries before any resume fires. A refusal writes
+    nothing anywhere. A missing pipeline row is a caller bug and
+    raises `ValueError`, like the merge step. `store` writes other
+    than the label go through `store.pipeline_set`; anything
+    store-shaped propagates to the caller, like the other sweeps.
     """
     if file_followup is None:
         raise TypeError("pipeline_sendback_step needs a follow-up seam")
@@ -1146,6 +1158,41 @@ def pipeline_sendback_step(
     asks = ask_history.get(key) or {}
     previous = asks.get("previous", ())
     earlier = asks.get("earlier", ())
+    prefiled: list = []
+    prefiled_set = False
+    if event == "record_block" and isinstance(record, dict):
+        pending = tuple(reviewrecord.unfixable_findings(record.get("findings")))
+        fixable = reviewrecord.fixable_findings(record.get("findings"))
+        repeat = (
+            bool(previous)
+            and bool(earlier)
+            and reviewrecord.same_fixable_findings(previous, fixable)
+            and reviewrecord.same_fixable_findings(earlier, fixable)
+        )
+        if pending and fixable and not repeat and needs_push_notice(local_ahead, last_reason):
+            pending = ()
+        if pending:
+            try:
+                prefiled = [
+                    file_followup(repo, number, observed_head, finding) for finding in pending
+                ]
+            except Exception as problem:
+                if err is not None:
+                    print(f"{ref}: follow-up filing failed ({problem}); stage kept", file=err)
+                return Sendback(
+                    repo=repo,
+                    number=number,
+                    stage=stage,
+                    action="none",
+                    head=stored_head,
+                    rounds=stored_rounds,
+                    limit_fired=False,
+                    outcome="refused",
+                    stamps=tuple(stamps or ()),
+                    message="",
+                    reason=_refusal_reason(problem),
+                )
+            prefiled_set = True
     result = sendback_fix_round(
         repo,
         number,
@@ -1170,14 +1217,21 @@ def pipeline_sendback_step(
         earlier_findings=earlier,
     )
     if result.outcome != "refused":
-        try:
-            filed = [
-                file_followup(repo, number, result.head, finding) for finding in result.followups
-            ]
-        except Exception as problem:
-            if err is not None:
-                print(f"{ref}: follow-up filing failed ({problem}); stage kept", file=err)
-            return result
+        if prefiled_set:
+            result = replace(result, followups=())
+            filed = list(prefiled)
+        elif result.notice and event == "record_block":
+            filed = []
+        else:
+            try:
+                filed = [
+                    file_followup(repo, number, result.head, finding)
+                    for finding in result.followups
+                ]
+            except Exception as problem:
+                if err is not None:
+                    print(f"{ref}: follow-up filing failed ({problem}); stage kept", file=err)
+                return result
     else:
         filed = []
     if result.outcome == "attention":

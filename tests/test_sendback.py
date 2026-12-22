@@ -702,8 +702,9 @@ class SendbackSettlementTest(unittest.TestCase):
     """The loop's caller for send-back outcomes (docs/22, section 2).
 
     `drive.pipeline_sendback_step` reads the stored pipeline row,
-    threads the last two delivered asks into the dispatch, files every
-    non-refused follow-up keyed by ticket and head, routes an
+    threads the last two delivered asks into the dispatch, files a
+    `record_block`'s unfixable findings before dispatching (a free
+    push-notice pass files nothing until the findings pass), routes an
     `attention` outcome to `stuck` with the `needs-decision` label,
     and persists any other executed outcome. Fakes only: a temporary
     board store, an in-memory tracker, recording resume, launch and
@@ -923,7 +924,7 @@ class SendbackSettlementTest(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertIn("no tracker", err)
 
-    def test_a_filing_failure_keeps_the_stage_for_a_retry(self):
+    def test_a_filing_failure_refuses_before_any_resume(self):
         self.seed("in_review")
         resume, launcher = FakeResume(), FakeLaunch()
         history = {}
@@ -936,8 +937,9 @@ class SendbackSettlementTest(unittest.TestCase):
         result, _, err, events = self.settle(
             "record_block", record, history, filed, tracker, resume, launcher
         )
-        self.assertEqual(result.outcome, "resumed")
-        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
         row = self.store.pipeline_get(REPO, NUMBER)
         self.assertIsNotNone(row)
         assert row is not None
@@ -948,6 +950,105 @@ class SendbackSettlementTest(unittest.TestCase):
         self.assertEqual(history, {})
         self.assertEqual(events, [])
         self.assertIn("follow-up filing failed", err)
+
+    def test_a_mixed_record_files_before_it_resumes(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, events = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(
+            filed.calls,
+            [
+                (
+                    REPO,
+                    NUMBER,
+                    SHA_A,
+                    {
+                        "severity": "normal",
+                        "text": "confirm the p99 later",
+                        "verdict": "unfixable",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(len(resume.calls), 1)
+        _repo, _number, message = resume.calls[0]
+        self.assertIn("missing test for the empty row", message)
+        self.assertNotIn("confirm the p99 later", message)
+        self.assertEqual(result.followups, ())
+        self.assertEqual(events, [])
+
+    def test_a_notice_pass_defers_filing_to_the_findings_pass(self):
+        self.seed("sent_back", rounds=1)
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        noticed, _, _, _ = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher, local_ahead=2
+        )
+        self.assertEqual(noticed.outcome, "resumed")
+        self.assertTrue(noticed.notice)
+        self.assertEqual(filed.calls, [])
+        self.assertEqual(history, {})
+        result, _, _, _ = self.settle(
+            "record_block",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            last_reason=drive.UNPUSHED_NOTICE,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertFalse(result.notice)
+        self.assertEqual(len(filed.calls), 1)
+        self.assertEqual(filed.calls[0][:3], (REPO, NUMBER, SHA_A))
+        self.assertEqual(
+            history,
+            {
+                (REPO, NUMBER): {
+                    "previous": [{"severity": "normal", "text": "missing test for the empty row"}],
+                    "earlier": [],
+                }
+            },
+        )
+
+    def test_a_repeated_attention_pass_reuses_the_same_filing_key(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed = {}, FakeFollowups()
+        first, _, _, _ = self.settle(
+            "record_block",
+            unfixable_record(verdict="block"),
+            history,
+            filed,
+            None,
+            resume,
+            launcher,
+        )
+        second, _, _, _ = self.settle(
+            "record_block",
+            unfixable_record(verdict="block"),
+            history,
+            filed,
+            None,
+            resume,
+            launcher,
+        )
+        self.assertEqual((first.outcome, second.outcome), ("attention", "attention"))
+        self.assertEqual(len(filed.calls), 2)
+        self.assertEqual(filed.calls[0], filed.calls[1])
 
     def test_missing_seams_and_a_missing_row_fail_closed(self):
         self.seed("in_review")
