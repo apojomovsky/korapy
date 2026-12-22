@@ -804,7 +804,14 @@ def _sync_board_status(
     twice; a halted listing resolves to unknown, and the recording
     rests the open cards too.
     """
-    claims_by_key = eligibility.claim_starts(store, cards)
+    claims_by_key = eligibility.claim_starts(
+        store,
+        [
+            card
+            for card in cards or ()
+            if getattr(card, "kind", "issue") == "issue" and card.state != "closed"
+        ],
+    )
     resolved = status_pulls(
         reader,
         schema,
