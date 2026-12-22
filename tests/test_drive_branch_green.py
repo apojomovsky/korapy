@@ -759,6 +759,43 @@ class BranchReadingsStatusTest(unittest.TestCase):
         )
         self.assertEqual(self.status()["branch_readings"], {})
 
+    def test_status_drops_readings_from_an_earlier_pass(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "red"},
+                    "at": 1001.0,
+                },
+                {"event": "pass_end", "at": 1002.0, "exit": 0},
+                {"event": "pass_start", "at": 2000.0},
+                {"event": "pass_end", "at": 2001.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {})
+
+    def test_status_prefers_the_current_pass_readings(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "red"},
+                    "at": 1001.0,
+                },
+                {"event": "pass_end", "at": 1002.0, "exit": 0},
+                {"event": "pass_start", "at": 2000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "green"},
+                    "at": 2001.0,
+                },
+                {"event": "pass_end", "at": 2002.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {REPO: "green"})
+
 
 class BranchWordsAgreementTest(unittest.TestCase):
     """The TUI renders the server's reading words verbatim.
