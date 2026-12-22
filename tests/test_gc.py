@@ -1001,6 +1001,169 @@ class BuildCacheTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(stays))
         self.assertFalse(os.path.exists(gone))
 
+    def test_file_shaped_cache_is_kept_as_not_a_directory(self):
+        self._branch("fix/1106-f", subject="file work")
+        target = os.path.join(self.build_root, "build-1106-f")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("flat\n")
+        plan = self._plan({"fix/1106-f": "merged"}, set())
+        rows = {c.path: c for c in plan.caches}
+        self.assertIn(target, rows)
+        self.assertFalse(rows[target].planned)
+        self.assertIn("not a directory", rows[target].reason)
+
+    def test_symlink_cache_is_kept(self):
+        self._branch("fix/1107-s", subject="link work")
+        real = self._cache("real-1107", size=128)
+        link = os.path.join(self.build_root, "build-1107-s")
+        os.symlink(real, link)
+        plan = self._plan({"fix/1107-s": "merged"}, set())
+        rows = {c.path: c for c in plan.caches}
+        self.assertIn(link, rows)
+        self.assertFalse(rows[link].planned)
+        self.assertIn("symlink", rows[link].reason)
+
+    def test_escaping_symlink_is_refused(self):
+        self._branch("fix/1108-e", subject="escape work")
+        outside = tempfile.mkdtemp(prefix="korapy-gc-cache-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        link = os.path.join(self.build_root, "build-1108-e")
+        os.symlink(outside, link)
+        plan = self._plan({"fix/1108-e": "merged"}, set())
+        self.assertIn(link, plan.refused)
+        self.assertNotIn(link, {c.path for c in plan.caches})
+        self.assertTrue(os.path.isdir(outside))
+
+    def test_hygiene_managed_cache_is_kept(self):
+        self._branch("fix/1109-h", subject="managed work")
+        target = self._cache("build-1109-h", size=64)
+        plan = gc.plan(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1109-h": "merged"},
+            root=".worktrees/",
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=set(),
+            managed=(os.path.realpath(self.build_root),),
+        )
+        rows = {c.path: c for c in plan.caches}
+        self.assertIn(target, rows)
+        self.assertFalse(rows[target].planned)
+        self.assertIn("hygiene-managed", rows[target].reason)
+
+    def test_unreadable_live_listing_keeps_everything(self):
+        self._branch("fix/1110-u", subject="unknown live work")
+        target = self._cache("build-1110-u", size=64)
+        plan = self._plan({"fix/1110-u": "merged"}, None)
+        rows = {c.path: c for c in plan.caches}
+        self.assertIn(target, rows)
+        self.assertFalse(rows[target].planned)
+        self.assertIn("live listing unreadable", rows[target].reason)
+
+    def test_shared_names_stay_silent(self):
+        self._branch("fix/1111-a", subject="shared work")
+        target = self._cache("build-1111-a", size=64)
+        shared = os.path.join(self.build_root, "scratch")
+        os.makedirs(shared, exist_ok=True)
+        stray = os.path.join(self.build_root, "build-notanumber")
+        os.makedirs(stray, exist_ok=True)
+        plan = self._plan({"fix/1111-a": "merged"}, set())
+        paths = {c.path for c in plan.caches}
+        self.assertIn(target, paths)
+        self.assertNotIn(shared, paths)
+        self.assertNotIn(stray, paths)
+
+    def test_apply_relists_live_before_removal(self):
+        self._branch("fix/1112-r", subject="relayed work")
+        target = self._cache("build-1112-r", size=128)
+        preview = self._plan({"fix/1112-r": "merged"}, set())
+        self.assertTrue({c.path: c for c in preview.caches}[target].planned)
+        removed = []
+        _, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1112-r": "merged"},
+            root=".worktrees/",
+            remove=removed.append,
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=set(),
+            live_source=lambda: {("acme", 1112)},
+        )
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.isdir(target))
+        self.assertIn("live unit", dict(result.kept)[target])
+
+    def test_apply_source_failure_keeps_everything(self):
+        self._branch("fix/1113-w", subject="wobbly work")
+        target = self._cache("build-1113-w", size=128)
+        removed = []
+
+        def failing():
+            raise OSError("listing down")
+
+        _, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1113-w": "merged"},
+            root=".worktrees/",
+            remove=removed.append,
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=set(),
+            live_source=failing,
+        )
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.isdir(target))
+        self.assertIn(target, dict(result.kept))
+
+    def test_apply_report_names_bytes_for_removed_caches(self):
+        self._branch("fix/1114-r", subject="report work")
+        target = self._cache("build-1114-r", size=512)
+        args = argparse.Namespace(repo=self.repo.path, json=False, apply=True)
+        removed = []
+
+        def fake_factory(repo, root_real, cache_root=None):
+            def remove(path):
+                removed.append(path)
+                shutil.rmtree(path, ignore_errors=True)
+
+            return remove
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            with mock.patch.dict(os.environ, {"BASE_REF": BASE}):
+                with mock.patch.object(
+                    gccli.settings, "load", return_value={"git.worktrees": ".worktrees/"}
+                ):
+                    with mock.patch.object(
+                        gccli.settings, "find_root", return_value=self.repo.path
+                    ):
+                        with mock.patch.object(
+                            gccli.settings, "covering_repo", return_value="acme"
+                        ):
+                            with mock.patch.object(
+                                gccli.paths,
+                                "worktree_build_cache_root",
+                                return_value=self.build_root,
+                            ):
+                                with mock.patch.object(
+                                    gccli, "production_remove", new=fake_factory
+                                ):
+                                    with mock.patch.object(
+                                        gccli,
+                                        "live_pr_index",
+                                        return_value=({"fix/1114-r": "merged"}, None),
+                                    ):
+                                        with mock.patch.object(
+                                            gccli, "production_live", return_value=set()
+                                        ):
+                                            code = gccli.cmd_gc(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(removed, [target])
+        self.assertIn("512 bytes", out.getvalue())
+
 
 class ProductionForgeCallerTest(unittest.TestCase):
     """The gc forge tags its calls `gc`.

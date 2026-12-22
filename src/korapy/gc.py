@@ -452,7 +452,7 @@ def _cache_row(cache_real, name, *, repo_name, categories, pr_index, live, walk,
     if is_link:
         return CacheRow(path, ticket, 0, False, "is a symlink")
     if not os.path.isdir(path):
-        return None
+        return CacheRow(path, ticket, 0, False, "not a directory")
     if _managed(real, managed_roots):
         return CacheRow(path, ticket, 0, False, "hygiene-managed: see korapy disk")
     if repo_name is None:
@@ -742,6 +742,7 @@ def apply(
     live=None,
     walk=None,
     list_dir=None,
+    live_source=None,
 ):
     """Plan, then perform only the safe bookkeeping: prune and removals.
 
@@ -752,8 +753,13 @@ def apply(
     root, clean tree, no commits outside the base, and for a registered
     worktree a `landed` or `merged-pr` branch. A build cache is
     re-verified the same way: still inside the cache root, still
-    merged, still with no live unit. A removal that fails is kept
-    with its reason; nothing is escalated. Returns `(plan, result)`.
+    merged against the plan-time index and categories, with its live
+    proof re-listed just before removal through `live_source` when
+    given (a callable returning the current `(repo, number)` live
+    set, or None when unreadable, which keeps everything). Without
+    `live_source` the live proof is the single plan-time snapshot.
+    A removal that fails is kept with its reason; nothing is
+    escalated. Returns `(plan, result)`.
     """
     managed_roots = tuple(managed)
     checked = plan(
@@ -781,7 +787,7 @@ def apply(
         if not row.planned:
             continue
         if not worktrees.inside(os.path.realpath(row.path), checked.root):
-            result.kept.append((row.path, "escapes the worktree root"))
+            result.kept.append((row.path, "escapes its declared root"))
             continue
         if _managed(os.path.realpath(row.path), managed_roots):
             result.kept.append((row.path, "hygiene-managed: see korapy disk"))
@@ -807,7 +813,7 @@ def apply(
         if not row.planned:
             continue
         if not worktrees.inside(os.path.realpath(row.path), checked.root):
-            result.kept.append((row.path, "escapes the worktree root"))
+            result.kept.append((row.path, "escapes its declared root"))
             continue
         if _managed(os.path.realpath(row.path), managed_roots):
             result.kept.append((row.path, "hygiene-managed: see korapy disk"))
@@ -836,13 +842,20 @@ def apply(
         if _managed(os.path.realpath(row.path), managed_roots):
             result.kept.append((row.path, "hygiene-managed: see korapy disk"))
             continue
+        if live_source is not None:
+            try:
+                fresh_live = live_source()
+            except Exception:  # noqa: BLE001 - an unreadable listing keeps everything
+                fresh_live = None
+        else:
+            fresh_live = live
         fresh = _cache_row(
             checked.cache_root,
             os.path.basename(row.path),
             repo_name=repo_name,
             categories={a.branch.name: a.category for a in checked.audits},
             pr_index=pr_index,
-            live=live,
+            live=fresh_live,
             walk=disk.measure if walk is None else walk,
             managed_roots=managed_roots,
         )

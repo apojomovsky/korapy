@@ -210,6 +210,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 build_cache_root=cache_root,
                 repo_name=repo_name,
                 live=live,
+                live_source=production_live,
             )
         else:
             plan = gc.plan(
@@ -245,8 +246,12 @@ def cmd_gc(args: argparse.Namespace) -> int:
             print("applied: pruned stale worktree entries", file=report)
         elif result.prune_error is not None:
             print(f"kept: prune failed ({result.prune_error})", file=report)
+        cache_bytes = {c.path: c.bytes for c in plan.caches}
         for path in result.removed:
-            print(f"applied: removed {path}", file=report)
+            if path in cache_bytes:
+                print(f"applied: removed {path} ({cache_bytes[path]} bytes)", file=report)
+            else:
+                print(f"applied: removed {path}", file=report)
         for path, reason in result.kept:
             print(f"kept: {path} ({reason})", file=report)
     return OK
