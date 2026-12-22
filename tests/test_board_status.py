@@ -65,6 +65,42 @@ class DeriveTest(unittest.TestCase):
             boardstatus.AVAILABLE,
         )
 
+    def test_merged_open_issue_means_done(self):
+        self.assertEqual(
+            boardstatus.derive(
+                state="open", has_open_pull=False, claimed=False, has_merged_pull=True
+            ),
+            boardstatus.DONE,
+        )
+
+    def test_merged_pull_beats_a_live_claim(self):
+        self.assertEqual(
+            boardstatus.derive(
+                state="open", has_open_pull=False, claimed=True, has_merged_pull=True
+            ),
+            boardstatus.DONE,
+        )
+
+    def test_merged_pull_beats_an_open_pull(self):
+        self.assertEqual(
+            boardstatus.derive(
+                state="open", has_open_pull=True, claimed=False, has_merged_pull=True
+            ),
+            boardstatus.DONE,
+        )
+
+    def test_merged_open_issue_with_a_hold_still_means_done(self):
+        self.assertEqual(
+            boardstatus.derive(
+                state="open",
+                has_open_pull=False,
+                claimed=True,
+                held=True,
+                has_merged_pull=True,
+            ),
+            boardstatus.DONE,
+        )
+
 
 IDS = {
     boardstatus.AVAILABLE: "opt-a",
@@ -215,9 +251,11 @@ class FakeStatusReader:
         self.incomplete = incomplete
         self.writes = []
         self.index_calls = []
+        self.merged_since_calls = []
 
     def pulls_index(self, repo, max_calls, *, merged_since=None):
         self.index_calls.append((repo, max_calls))
+        self.merged_since_calls.append((repo, max_calls, merged_since))
         if self.index_error is not None:
             raise self.index_error
         by_issue = {}
@@ -269,8 +307,8 @@ class StatusStepTest(unittest.TestCase):
         self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
         self.addCleanup(self.store.close)
 
-    def sync_cards(self, cards, reader=None, *, pulls=frozenset(), **over):
-        params = {"now": T0, "pulls": pulls}
+    def sync_cards(self, cards, reader=None, *, pulls=frozenset(), merged=frozenset(), **over):
+        params = {"now": T0, "pulls": pulls, "merged": merged}
         params.update(over)
         return sync.sync_board_status(
             self.store, reader or FakeStatusReader(), schema(), REPO, list(cards), **params
@@ -624,6 +662,52 @@ class StatusStepTest(unittest.TestCase):
         self.assertEqual(outcome.errors, ())
         self.assertIsNone(self.store.status_set_of(REPO, 7))
 
+    def test_merged_open_card_writes_done(self):
+        reader = FakeStatusReader()
+        outcome = self.sync_cards([card(7, status="Available")], reader=reader, merged={7})
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
+        self.assertEqual(
+            self.store.status_set_of(REPO, 7),
+            boardstatus.StatusRecord(option_id="opt-d", derived=boardstatus.DONE),
+        )
+
+    def test_merged_pull_beats_a_live_claim(self):
+        self.seed(7, agent="agent-1")
+        reader = FakeStatusReader()
+        outcome = self.sync_cards(
+            [card(7, status="Claimed")],
+            reader=reader,
+            pulls={7},
+            merged={7},
+            live={(REPO, 7)},
+        )
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+
+    def test_merged_pull_beats_an_open_pull(self):
+        reader = FakeStatusReader()
+        outcome = self.sync_cards(
+            [card(7, status="In review")], reader=reader, pulls={7}, merged={7}
+        )
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+
+    def test_unknown_merged_rests_the_open_card_with_the_cause(self):
+        reader = FakeStatusReader()
+        outcome = self.sync_cards(
+            [card(7, status="Available")],
+            reader=reader,
+            pulls=set(),
+            merged=None,
+            pulls_error="board unreachable: gone",
+        )
+        self.assertEqual(outcome.written, ())
+        self.assertEqual(reader.writes, [])
+        self.assertEqual(len(outcome.status_errors), 1)
+        self.assertIn(f"{REPO}#7", outcome.status_errors[0])
+        self.assertIsNone(self.store.status_set_of(REPO, 7))
+
     def test_unresolvable_current_status_writes_derived(self):
         reader = FakeStatusReader()
         self.sync_cards([card(7, status="Renamed")], reader=reader)
@@ -662,6 +746,7 @@ class StatusStepTest(unittest.TestCase):
             [card(7, status="Available")],
             now=T0,
             pulls=set(),
+            merged=set(),
         )
         self.assertEqual(reader.writes, [(REPO, 7, "opt-a")])
         self.assertEqual(outcome.written, (f"{REPO}#7",))
@@ -771,18 +856,201 @@ class BoardStepStatusTest(unittest.TestCase):
         self.assertEqual(reader.writes, [(REPO, 7, "opt-a")])
         self.assertEqual(result.status_errors, ())
 
-    def test_board_step_merged_pull_is_not_in_review(self):
+    def test_board_step_merged_pull_promotes_an_open_card_to_done(self):
         reader = BoardStepReader(
             [card(7, status="Available")],
             pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
         )
         result = self.repo_sync(reader)
-        self.assertEqual(reader.writes, [])
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
         self.assertEqual(result.status_errors, ())
         self.assertEqual(
             self.store.status_set_of(REPO, 7),
-            boardstatus.StatusRecord(option_id="opt-a", derived=boardstatus.AVAILABLE),
+            boardstatus.StatusRecord(option_id="opt-d", derived=boardstatus.DONE),
         )
+
+    def test_board_step_merge_older_than_the_claim_start_does_not_promote(self):
+        self.store.upsert_item(
+            board.Item(
+                repo=REPO,
+                number=7,
+                title="Title",
+                body="Body",
+                state="open",
+                author="alice",
+                url="https://example.com/acme/app",
+                tracker_updated_at=T0,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        self.store.claim(REPO, 7, "agent-1", "host-1", now=T0)
+        reader = BoardStepReader(
+            [card(7, status="Available")],
+            pulls={
+                (REPO, 7): [
+                    reading(
+                        repo=REPO,
+                        number=9,
+                        kind="pr",
+                        state="merged",
+                        merged_at=T0 - 100,
+                        updated_at=T0 - 100,
+                    )
+                ]
+            },
+        )
+        result = self.repo_sync(reader, live={(REPO, 7)})
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-c")])
+        self.assertEqual(result.status_errors, ())
+
+    def test_board_step_merge_newer_than_the_claim_start_promotes(self):
+        self.store.upsert_item(
+            board.Item(
+                repo=REPO,
+                number=7,
+                title="Title",
+                body="Body",
+                state="open",
+                author="alice",
+                url="https://example.com/acme/app",
+                tracker_updated_at=T0,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        self.store.claim(REPO, 7, "agent-1", "host-1", now=T0 - 200)
+        reader = BoardStepReader(
+            [card(7, status="Claimed")],
+            pulls={
+                (REPO, 7): [
+                    reading(
+                        repo=REPO,
+                        number=9,
+                        kind="pr",
+                        state="merged",
+                        merged_at=T0 - 100,
+                        updated_at=T0 - 100,
+                    )
+                ]
+            },
+        )
+        result = self.repo_sync(reader, live={(REPO, 7)})
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
+        self.assertEqual(result.status_errors, ())
+
+    def test_board_step_merged_listing_is_bounded_like_the_dispatch_gate(self):
+        from korapy import drive, eligibility
+
+        reader = BoardStepReader(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        result = self.repo_sync(reader)
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-d")])
+        self.assertEqual(result.status_errors, ())
+        ((repo, _, merged_since),) = reader.merged_since_calls
+        self.assertEqual(repo, REPO)
+        self.assertEqual(merged_since, drive.merged_since_for(REPO, [7], None, now=T0))
+        self.assertIs(drive.merged_since_for, eligibility.merged_since_for)
+
+    def test_one_pass_reconciles_every_column_with_a_merged_open_card(self):
+        for number in (9, 10):
+            self.store.upsert_item(
+                board.Item(
+                    repo=REPO,
+                    number=number,
+                    title="Title",
+                    body="Body",
+                    state="open",
+                    author="alice",
+                    url="https://example.com/acme/app",
+                    tracker_updated_at=T0,
+                ),
+                operators=["alice"],
+                now=T0,
+            )
+        self.store.upsert_item(
+            board.Item(
+                repo=REPO,
+                number=11,
+                title="Title",
+                body="Body",
+                state="open",
+                author="alice",
+                url="https://example.com/acme/app",
+                tracker_updated_at=T0,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        self.store.upsert_item(
+            board.Item(
+                repo=REPO,
+                number=12,
+                title="Title",
+                body="Body",
+                state="open",
+                author="alice",
+                url="https://example.com/acme/app",
+                tracker_updated_at=T0,
+            ),
+            operators=["alice"],
+            now=T0,
+        )
+        self.store.claim(REPO, 9, "agent-9", "host-1", now=T0 - 50)
+        self.store.claim(REPO, 10, "agent-10", "host-1", now=T0 - 50)
+        self.store.claim(REPO, 11, "agent-11", "host-1", now=T0 - 50)
+        self.store.claim(REPO, 12, "agent-12", "host-1", now=T0 - 50)
+        reader = BoardStepReader(
+            [
+                card(7, state="closed", status="Available"),
+                card(8, status="Available"),
+                card(9, status="In review"),
+                card(10, status="Claimed"),
+                card(11, status="Claimed"),
+                card(12, status="Claimed"),
+            ],
+            pulls={
+                (REPO, 8): [reading(repo=REPO, number=20, kind="pr", state="open")],
+                (REPO, 9): [reading(repo=REPO, number=21, kind="pr", state="open")],
+                (REPO, 10): [
+                    reading(
+                        repo=REPO,
+                        number=22,
+                        kind="pr",
+                        state="merged",
+                        merged_at=T0,
+                        updated_at=T0,
+                    )
+                ],
+            },
+        )
+        result = self.repo_sync(reader, live={(REPO, 9)})
+        self.assertEqual(
+            reader.writes,
+            [
+                (REPO, 7, "opt-d"),
+                (REPO, 8, "opt-r"),
+                (REPO, 9, "opt-c"),
+                (REPO, 10, "opt-d"),
+                (REPO, 11, "opt-a"),
+                (REPO, 12, "opt-a"),
+            ],
+        )
+        self.assertEqual(result.status_errors, ())
+        for number, option_id, derived in (
+            (7, "opt-d", boardstatus.DONE),
+            (8, "opt-r", boardstatus.REVIEW),
+            (9, "opt-c", boardstatus.CLAIMED),
+            (10, "opt-d", boardstatus.DONE),
+            (11, "opt-a", boardstatus.AVAILABLE),
+            (12, "opt-a", boardstatus.AVAILABLE),
+        ):
+            self.assertEqual(
+                self.store.status_set_of(REPO, number),
+                boardstatus.StatusRecord(option_id=option_id, derived=derived),
+            )
 
     def test_board_step_closed_unmerged_pull_is_not_in_review(self):
         reader = BoardStepReader(
@@ -976,6 +1244,7 @@ class RealTrackerStatusTest(unittest.TestCase):
     """
 
     PULLS_PATH = f"repos/{REPO}/pulls?state=open&sort=updated&direction=asc&per_page=100"
+    CLOSED_PULLS_PATH = f"repos/{REPO}/pulls?state=closed&sort=updated&direction=desc&per_page=100"
     FEED_PATH = f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100"
     WRITE_MARKER = "BoardWriteSelect"
 
@@ -994,8 +1263,9 @@ class RealTrackerStatusTest(unittest.TestCase):
         rest_issue(run, 7, repo=REPO)
         return run
 
-    def script_pulls(self, run, pulls):
+    def script_pulls(self, run, pulls, closed=()):
         run.add_rest(self.PULLS_PATH, pulls)
+        run.add_rest(self.CLOSED_PULLS_PATH, list(closed))
         return run
 
     def script_mutation(self, run):
@@ -1038,6 +1308,45 @@ class RealTrackerStatusTest(unittest.TestCase):
         found = run.graphql_variables(self.WRITE_MARKER)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["option"], "opt-r")
+
+    def test_board_step_merged_pull_promotes_through_pulls_index(self):
+        run = BoardFakeRun()
+        self.script_schema(run)
+        self.script_poll(run, pages=2)
+        self.script_pulls(
+            run,
+            [],
+            closed=[
+                pr_payload(
+                    9,
+                    "Partial win.\n\nRefs #7",
+                    state="closed",
+                    merged_at="2027-01-14T08:01:40Z",
+                    updated_at="2027-01-14T08:01:40Z",
+                )
+            ],
+        )
+        self.script_mutation(run)
+        tracker = self.backed_tracker(run)
+        result = sync.sync_board_repo(
+            self.store,
+            tracker,
+            tracker.board_schema(),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            max_pages=5,
+            pulls_max_calls=20,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.status_errors, ())
+        self.assertEqual(
+            self.store.status_set_of(REPO, 7),
+            boardstatus.StatusRecord(option_id="opt-d", derived=boardstatus.DONE),
+        )
+        found = run.graphql_variables(self.WRITE_MARKER)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["option"], "opt-d")
 
     def test_board_step_closed_card_lists_no_pulls(self):
         run = BoardFakeRun()
