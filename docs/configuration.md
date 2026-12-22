@@ -395,7 +395,10 @@ than the pass, the reader is the one that is off.
   project and the driven projects must agree; `drive --plan` and
   `doctor` read the same layers through the same resolver. A
   `[[repo]]` entry setting one of these keys is a configuration
-  error (exit 4): the pass never reads the repo layer there.
+  error (exit 4): the pass never reads the repo layer there. Within
+  one priority, oldest first orders by the last tracker update: the
+  store carries no creation stamp, so a recently commented old ticket
+  sorts behind a newer untouched one.
 - Per project (host, then the project's ops root, which wins):
   `drive.sync_order`, `drive.area_prefix`,
   `drive.area_hold_until_merged`, `drive.area_fail_open`,
