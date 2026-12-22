@@ -286,6 +286,17 @@ def live_counts(live_total, total_cap) -> tuple:
     return live_total, total_cap
 
 
+def _day_known(used_today) -> bool:
+    """Whether this UTC day's release count reads usable. Pure.
+
+    The one day-count predicate: `pick`, `summary_line` and
+    `summary_event` read through it, so the three never disagree
+    about a bad count the way `live_counts` centralizes the fleet
+    reading.
+    """
+    return isinstance(used_today, int) and not isinstance(used_today, bool) and used_today >= 0
+
+
 def held_label_for(ticket, hold_label=None) -> str:
     """The hold label one ticket is held under. Pure.
 
@@ -392,7 +403,7 @@ def pick(
     `config.max_per_pass` releases (zero releases nothing).
     """
     live, cap = live_counts(live_total, total_cap)
-    day_unknown = isinstance(used_today, bool) or not isinstance(used_today, int) or used_today < 0
+    day_unknown = not _day_known(used_today)
     if config.max_per_day > 0 and not day_unknown:
         remaining = max(0, config.max_per_day - used_today)
     else:
@@ -539,7 +550,7 @@ def summary_line(found, *, live_total, total_cap, config, used_today, preview=Fa
     live, cap = live_counts(live_total, total_cap)
     live_text = "-" if live is None else str(live)
     cap_text = "-" if cap is None else str(cap)
-    day_ok = isinstance(used_today, int) and not isinstance(used_today, bool) and used_today >= 0
+    day_ok = _day_known(used_today)
     used_text = str(used_today) if day_ok else "-"
     if config.max_per_day > 0:
         daily = f"daily={used_text}/{config.max_per_day}"
@@ -564,7 +575,7 @@ def summary_event(found, *, live_total, total_cap, config, used_today, released,
     live, cap = live_counts(live_total, total_cap)
     counts = skip_counts(found)
     waiting = len(found.picked or ()) + len(found.skipped or ())
-    day_ok = isinstance(used_today, int) and not isinstance(used_today, bool) and used_today >= 0
+    day_ok = _day_known(used_today)
     return {
         "event": SUMMARY_EVENT,
         "at": at,
