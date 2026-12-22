@@ -128,6 +128,40 @@ class RecordFileTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             uireview.load_all()
 
+    def test_a_wrong_shaped_record_fails_closed(self):
+        from korapy import uireview
+
+        target = uireview.record_path("lib", 1, HEAD_A)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"repo": "lib", "number": 1}) + "\n")
+        with self.assertRaises(ValueError):
+            uireview.load_all()
+
+    def test_rerecord_keeps_the_first_write(self):
+        from korapy import uireview
+
+        first = uireview.write_record("lib", 1, HEAD_A, now=1.0)
+        with open(first, encoding="utf-8") as handle:
+            before = json.load(handle)
+        second = uireview.write_record("lib", 1, HEAD_A, now=2.0)
+        self.assertEqual(first, second)
+        with open(first, encoding="utf-8") as handle:
+            after = json.load(handle)
+        self.assertEqual(after["at"], before["at"])
+        self.assertEqual(after["at"], 1.0)
+
+    def test_racing_write_keeps_the_first_write(self):
+        from korapy import uireview
+
+        first = uireview.write_record("lib", 1, HEAD_A, now=1.0)
+        with mock.patch.object(uireview.os.path, "exists", return_value=False):
+            second = uireview.write_record("lib", 1, HEAD_A, now=2.0)
+        self.assertEqual(first, second)
+        with open(first, encoding="utf-8") as handle:
+            after = json.load(handle)
+        self.assertEqual(after["at"], 1.0)
+
 
 class ApprovingHeadsTest(unittest.TestCase):
     def record(self, commit, verdict="approve"):
@@ -298,6 +332,15 @@ class CollectWaitingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             uireview.collect_waiting(None, pairs=[("lib", "acme/lib")])
 
+    def test_merged_row_never_waits(self):
+        from korapy import uireview
+
+        self.approve("lib", 1, HEAD_A)
+        tickets_view = [
+            {"repo": "acme/lib", "number": 1, "title": "feat(tui): x", "stage": "merged"}
+        ]
+        self.assertEqual(uireview.collect_waiting(tickets_view, pairs=[("lib", "acme/lib")]), [])
+
 
 class UiRecordVerbTest(unittest.TestCase):
     def setUp(self):
@@ -418,6 +461,26 @@ class UiRecordVerbTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = reviewcli.cmd_ui_record(self.args(), forge=Broken())
         self.assertEqual(code, 3)
+
+    def test_unresolvable_repo_is_usage(self):
+        code, _, err = self.record(self.args(repo="bad repo!"), self.forge())
+        self.assertEqual(code, 4)
+        self.assertIn("review ui-record", err)
+
+    def test_bad_forge_repo_is_usage(self):
+        code, _, err = self.record(self.args(forge_repo="not-a-repo"), self.forge())
+        self.assertEqual(code, 4)
+        self.assertIn("owner/name", err)
+
+    def test_unresolvable_head_is_usage(self):
+        code, _, err = self.record(self.args(head="nope"), self.forge())
+        self.assertEqual(code, 4)
+        self.assertIn("does not resolve", err)
+
+    def test_missing_origin_remote_is_exit_1(self):
+        code, _, err = self.record(self.args(forge_repo=None), self.forge())
+        self.assertEqual(code, 1)
+        self.assertIn("no forge repo", err)
 
 
 class AttentionWiringTest(unittest.TestCase):
