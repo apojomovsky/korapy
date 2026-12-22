@@ -34,7 +34,7 @@ BASE = "master"
 _REAL_PRODUCTION_REMOVE = gccli.production_remove
 
 
-def _forbidden_remove(repo: str, root_real: str) -> Callable[[str], None]:
+def _forbidden_remove(repo: str, root_real: str, cache_root=None) -> Callable[[str], None]:
     def remove(path: str) -> None:
         raise AssertionError("tests must not reach the real removal seam")
 
@@ -474,7 +474,7 @@ class GcTest(unittest.TestCase):
             removed = []
         root = os.path.realpath(self.repo.worktrees_root())
 
-        def fake_factory(repo, root_real):
+        def fake_factory(repo, root_real, cache_root=None):
             def remove(path):
                 real = os.path.realpath(path)
                 assert real != root and real.startswith(root + os.sep), (
@@ -604,6 +604,33 @@ class GcTest(unittest.TestCase):
             handle.write("gitdir: /nonexistent/admin/worktrees/gone\n")
         remove(target)
         self.assertFalse(os.path.exists(target))
+
+    def test_real_production_remove_handles_the_build_cache_root(self):
+        wt_root = worktrees.root(self.repo.path, ".worktrees/")
+        os.makedirs(wt_root, exist_ok=True)
+        cache = tempfile.mkdtemp(prefix="korapy-gc-real-cache-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        cache_root = os.path.join(cache, "builds")
+        os.makedirs(cache_root)
+        remove = _REAL_PRODUCTION_REMOVE(self.repo.path, wt_root, cache_root)
+        target = os.path.join(cache_root, "build-1102-slug")
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "w", encoding="utf-8") as handle:
+            handle.write("bytes\n")
+        remove(target)
+        self.assertFalse(os.path.exists(target))
+        with self.assertRaises(gc.GcError):
+            remove(cache_root)
+        outside = tempfile.mkdtemp(prefix="korapy-gc-real-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        with self.assertRaises(gc.GcError):
+            remove(outside)
+        link = os.path.join(cache_root, "build-1103-other")
+        os.symlink(outside, link)
+        with self.assertRaises(gc.GcError):
+            remove(link)
+        self.assertTrue(os.path.islink(link))
+        self.assertTrue(os.path.isdir(outside))
 
     def test_candidate_equal_to_root_is_kept(self):
         plan = gc.plan(self.repo.path, base=BASE, pr_index={}, root=".worktrees/")
@@ -842,6 +869,137 @@ class ProductionForgePriorityTest(unittest.TestCase):
                 with mock.patch.object(gh, "_default_budget_s", return_value=0):
                     self.assertTrue(gccli._production_forge().repo_exists("acme/app"))
         self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+
+class BuildCacheTest(unittest.TestCase):
+    """A merged ticket's per-worktree build cache is reclaimed by gc.
+
+    Fake filesystem only: a real temp git repo plus real temp cache
+    dirs under a temp root (local only, nothing outside the temp
+    dirs). Covers a merged ticket (planned and removed with its size
+    reported), a running ticket (kept for its live unit), an
+    unremovable cache (kept and named, nothing raised), and two
+    caches keying on one ticket number where only the merged
+    worktree's cache goes.
+    """
+
+    def setUp(self):
+        _scrub_git_env(self)
+        self.repo = Repo(self)
+        tmp = tempfile.mkdtemp(prefix="korapy-gc-cache-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.build_root = os.path.join(tmp, "builds")
+        os.makedirs(self.build_root)
+
+    def _branch(self, branch, subject="work"):
+        self.repo.checkout(branch, new=True)
+        self.repo.write(f"{subject}.txt", f"{subject}\n")
+        self.repo.git("add", "-A")
+        self.repo.commit(subject)
+        self.repo.checkout(BASE)
+
+    def _cache(self, name, size=2048):
+        path = os.path.join(self.build_root, name)
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "out.bin"), "wb") as handle:
+            handle.write(b"z" * size)
+        return path
+
+    def _plan(self, pr_index, live):
+        return gc.plan(
+            self.repo.path,
+            base=BASE,
+            pr_index=pr_index,
+            root=".worktrees/",
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=live,
+        )
+
+    def test_merged_ticket_cache_is_planned_with_its_size(self):
+        self._branch("fix/1102-slug", subject="merged work")
+        target = self._cache("build-1102-slug", size=2048)
+        plan = self._plan({"fix/1102-slug": "merged"}, set())
+        rows = {c.path: c for c in plan.caches}
+        self.assertIn(target, rows)
+        self.assertTrue(rows[target].planned)
+        self.assertEqual(rows[target].bytes, 2048)
+        self.assertIn("1102", rows[target].ticket)
+        self.assertTrue(gc.actionable(plan))
+        self.assertIn("build-1102-slug", gc.format_plan(plan))
+        self.assertIn("2048", gc.format_plan(plan))
+
+    def test_running_ticket_cache_is_kept_for_its_live_unit(self):
+        self._branch("fix/1103-other", subject="running work")
+        target = self._cache("build-1103-other", size=1024)
+        plan = self._plan({"fix/1103-other": "merged"}, {("acme", 1103)})
+        rows = {c.path: c for c in plan.caches}
+        self.assertIn(target, rows)
+        self.assertFalse(rows[target].planned)
+        self.assertIn("live unit", rows[target].reason)
+        removed = []
+        _, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1103-other": "merged"},
+            root=".worktrees/",
+            remove=removed.append,
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live={("acme", 1103)},
+        )
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.isdir(target))
+        self.assertEqual(result.removed, [])
+        self.assertIn("live unit", gc.format_plan(plan))
+
+    def test_unremovable_cache_is_kept_and_named(self):
+        self._branch("fix/1104-stuck", subject="stuck work")
+        target = self._cache("build-1104-stuck", size=512)
+
+        def refusing(path):
+            raise OSError("owned by another user")
+
+        _, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1104-stuck": "merged"},
+            root=".worktrees/",
+            remove=refusing,
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=set(),
+        )
+        kept = dict(result.kept)
+        self.assertIn(target, kept)
+        self.assertIn("another user", kept[target])
+        self.assertTrue(os.path.isdir(target))
+
+    def test_two_caches_for_one_ticket_only_the_merged_one_goes(self):
+        self._branch("fix/1105-a", subject="merged a")
+        self._branch("fix/1105-b", subject="open b")
+        gone = self._cache("build-1105-a", size=256)
+        stays = self._cache("build-1105-b", size=256)
+        preview = self._plan({"fix/1105-a": "merged"}, set())
+        by_path = {c.path: c for c in preview.caches}
+        self.assertTrue(by_path[gone].planned)
+        self.assertFalse(by_path[stays].planned)
+        self.assertIn("no merge proof", by_path[stays].reason)
+        removed = []
+        plan, result = gc.apply(
+            self.repo.path,
+            base=BASE,
+            pr_index={"fix/1105-a": "merged"},
+            root=".worktrees/",
+            remove=lambda path: (removed.append(path), shutil.rmtree(path)),
+            build_cache_root=self.build_root,
+            repo_name="acme",
+            live=set(),
+        )
+        self.assertIn(gone, removed)
+        self.assertNotIn(stays, removed)
+        self.assertTrue(os.path.isdir(stays))
+        self.assertFalse(os.path.exists(gone))
 
 
 class ProductionForgeCallerTest(unittest.TestCase):

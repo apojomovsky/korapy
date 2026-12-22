@@ -649,7 +649,7 @@ VERBS: tuple[Verb, ...] = (
     {
         "name": "gc",
         "summary": (
-            "plan-only hygiene audit: landed, superseded and merged branches, worktree cleanup"
+            "plan-only hygiene audit: landed, superseded and merged branches, worktree and build-cache cleanup"
         ),
         "args": [],
         "flags": ["--apply", "--json", "--repo"],

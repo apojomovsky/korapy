@@ -23,6 +23,18 @@ that escapes the root (after resolving symlinks) is refused, never
 touched. `git worktree prune` is planned when git reports stale
 entries.
 
+A merged ticket's per-worktree build cache under the repo's
+`builds` cache root is planned the same way: the entry
+`build-<n>-<slug>` goes when its worktree's branch is `landed` or
+`merged-pr` (or the forge index still names it merged), no live
+agent holds the ticket, and the entry sits strictly inside the
+declared cache root. A cache owned by a live agent, one with no
+merge proof, or one that cannot be removed stays kept with its
+reason; nothing is escalated. Entries that match no ticket shape
+are shared caches and stay out silently. `apply` re-verifies each
+proof just before deleting and reports the bytes reclaimed per
+ticket.
+
 Everything that deletes runs behind the required `remove` seam of
 `apply` (no default); everything that reads git runs behind the
 injectable `run` seam. The forge index is a required argument: the
@@ -35,7 +47,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field
 
-from korapy import diffscope, disk, worktrees
+from korapy import diffscope, disk, paths, worktrees
 from korapy.gitenv import clean_env
 
 #: Branch verdicts, ordered from "provably resolved" to "do not touch".
@@ -97,6 +109,17 @@ class DanglingRow:
 
 
 @dataclass
+class CacheRow:
+    """One per-worktree build-cache entry: what, whose, how big, and why."""
+
+    path: str
+    ticket: str
+    bytes: int
+    planned: bool
+    reason: str
+
+
+@dataclass
 class Plan:
     repo: str
     base: str
@@ -108,6 +131,8 @@ class Plan:
     refused: list[str] = field(default_factory=list)
     prune: bool = False
     forge_note: str | None = None
+    caches: list[CacheRow] = field(default_factory=list)
+    cache_root: str | None = None
 
 
 @dataclass
@@ -381,7 +406,118 @@ def _dangling_row(repo, base, path, run):
     return DanglingRow(path, False, "unverified content: git cannot account for it")
 
 
-def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None, managed=()):
+def _merged_token(token, categories, pr_index):
+    """True when the worktree token's branch reads merged.
+
+    Either a local branch ending in `/<token>` is `landed` or
+    `merged-pr`, or the forge index still names such a branch merged
+    (the local branch may already be deleted). Per-worktree keying
+    means two caches for one ticket number are judged one by one.
+    """
+    suffix = f"/{token}"
+    for branch, category in categories.items():
+        if (branch == token or branch.endswith(suffix)) and category in (LANDED, MERGED_PR):
+            return True
+    for branch, state in (pr_index or {}).items():
+        if (branch == token or branch.endswith(suffix)) and state == "merged":
+            return True
+    return False
+
+
+def _cache_row(cache_real, name, *, repo_name, categories, pr_index, live, walk, managed_roots):
+    """The plan row for one build-cache entry, or None when not ticket-shaped.
+
+    Returns `("refused", path)` for an entry escaping the cache root.
+    Shared caches (names matching no ticket shape) read as None, never
+    as kept or safe.
+    """
+    if not name.startswith(paths.BUILD_CACHE_PREFIX):
+        return None
+    token = name[len(paths.BUILD_CACHE_PREFIX) :]
+    number = paths.parse_worktree_token(token)
+    if number is None:
+        return None
+    path = os.path.join(cache_real, name)
+    ticket = f"{repo_name}-{number}" if repo_name else f"#{number}"
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return CacheRow(path, ticket, 0, False, "cannot read directory")
+    if real == cache_real or not worktrees.inside(real, cache_real):
+        return ("refused", path)
+    try:
+        is_link = os.path.islink(path)
+    except OSError:
+        return CacheRow(path, ticket, 0, False, "cannot read directory")
+    if is_link:
+        return CacheRow(path, ticket, 0, False, "is a symlink")
+    if not os.path.isdir(path):
+        return None
+    if _managed(real, managed_roots):
+        return CacheRow(path, ticket, 0, False, "hygiene-managed: see korapy disk")
+    if repo_name is None:
+        return CacheRow(path, ticket, 0, False, "cannot prove the ticket it belongs to")
+    if not _merged_token(token, categories, pr_index):
+        return CacheRow(path, ticket, 0, False, f"no merge proof for ticket {ticket}")
+    if live is None:
+        return CacheRow(path, ticket, 0, False, "live listing unreadable")
+    if (repo_name, number) in live:
+        return CacheRow(path, ticket, 0, False, f"a live unit holds ticket {ticket}")
+    try:
+        size = int(walk(real))
+    except Exception:  # noqa: BLE001 - an unreadable size still frees the disk
+        size = 0
+    return CacheRow(
+        path, ticket, size, True, f"ticket {ticket} merged; no live unit; {size} bytes reclaimable"
+    )
+
+
+def _scan_caches(
+    cache_real, *, repo_name, categories, pr_index, live, walk, list_dir, managed_roots
+):
+    """`(caches, refused)` under the build-cache root (read-only)."""
+    try:
+        names = (
+            sorted(list_dir(cache_real)) if list_dir is not None else sorted(os.listdir(cache_real))
+        )
+    except OSError:
+        return [], []
+    caches, refused = [], []
+    for name in names:
+        row = _cache_row(
+            cache_real,
+            name,
+            repo_name=repo_name,
+            categories=categories,
+            pr_index=pr_index,
+            live=live,
+            walk=walk,
+            managed_roots=managed_roots,
+        )
+        if row is None:
+            continue
+        if isinstance(row, tuple):
+            refused.append(row[1])
+        else:
+            caches.append(row)
+    return caches, refused
+
+
+def plan(
+    repo,
+    *,
+    pr_index,
+    root,
+    base=None,
+    run=git,
+    forge_note=None,
+    managed=(),
+    build_cache_root=None,
+    repo_name=None,
+    live=None,
+    walk=None,
+    list_dir=None,
+):
     """The full audit for one clone. Reads only; never deletes.
 
     `pr_index` (the forge seam) and `root` (the `git.worktrees`
@@ -390,7 +526,13 @@ def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None, managed=(
     second base resolver lives here. `managed` holds hygiene-managed
     realpaths: rows at or below one are kept with a hygiene reason
     (the `disk` plan hides the same roots), so the two plans never
-    disagree about what is reclaimable.
+    disagree about what is reclaimable. `build_cache_root` is the
+    repo's `builds` cache root (None disables build-cache planning);
+    `repo_name` scopes ticket identity, `live` is the `(repo, number)`
+    set holding a live unit (None keeps everything), `walk` measures
+    bytes (defaults to the `disk.measure` walk), and `list_dir`
+    lists the cache root (defaults to `os.listdir`). Tests inject
+    fakes at every seam.
     """
     base = base or diffscope.default_base()
     main_proc = run(["rev-parse", "--show-toplevel"], cwd=repo)
@@ -434,6 +576,22 @@ def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None, managed=(
             dangling.append(DanglingRow(path, False, "hygiene-managed: see korapy disk"))
         else:
             dangling.append(_dangling_row(main, base, path, run))
+    caches = []
+    cache_real = None
+    if build_cache_root is not None:
+        cache_real = os.path.realpath(build_cache_root)
+        found, cache_refused = _scan_caches(
+            cache_real,
+            repo_name=repo_name,
+            categories=categories,
+            pr_index=pr_index,
+            live=live,
+            walk=disk.measure if walk is None else walk,
+            list_dir=list_dir,
+            managed_roots=managed_roots,
+        )
+        caches = found
+        refused = refused + cache_refused
     return Plan(
         repo=main,
         base=base,
@@ -445,6 +603,8 @@ def plan(repo, *, pr_index, root, base=None, run=git, forge_note=None, managed=(
         refused=refused,
         prune=prune_needed(main, run=run),
         forge_note=forge_note,
+        caches=caches,
+        cache_root=cache_real,
     )
 
 
@@ -454,12 +614,13 @@ def actionable(plan):
         any(a.category in SAFE for a in plan.audits)
         or any(r.planned for r in plan.registered)
         or any(d.planned for d in plan.dangling)
+        or any(c.planned for c in plan.caches)
         or plan.prune
     )
 
 
 def format_plan(plan):
-    """The human-readable plan: categories, worktrees, prune, notes."""
+    """The human-readable plan: categories, worktrees, build caches, prune, notes."""
     lines = []
     if plan.forge_note:
         lines.append(f"note: {plan.forge_note}")
@@ -501,8 +662,14 @@ def format_plan(plan):
             state = "planned for removal" if row.planned else f"kept ({row.reason})"
             lines.append(f"  {row.path}  {state}")
         lines.append("")
+    if plan.caches:
+        lines.append("build caches:")
+        for row in sorted(plan.caches, key=lambda c: c.path):
+            state = "planned for removal" if row.planned else f"kept ({row.reason})"
+            lines.append(f"  {row.path}  (ticket {row.ticket}, {row.bytes} bytes)  {state}")
+        lines.append("")
     if plan.refused:
-        lines.append("refused (escape the worktree root, never touched):")
+        lines.append("refused (escape their declared root, never touched):")
         for path in plan.refused:
             lines.append(f"  {path}")
         lines.append("")
@@ -544,12 +711,38 @@ def plan_dict(plan):
         "dangling": [
             {"path": d.path, "planned": d.planned, "reason": d.reason} for d in plan.dangling
         ],
+        "build_caches": [
+            {
+                "path": c.path,
+                "ticket": c.ticket,
+                "bytes": c.bytes,
+                "planned": c.planned,
+                "reason": c.reason,
+            }
+            for c in plan.caches
+        ],
+        "cache_root": plan.cache_root,
         "refused": list(plan.refused),
         "prune": plan.prune,
     }
 
 
-def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None, managed=()):
+def apply(
+    repo,
+    *,
+    pr_index,
+    root,
+    remove,
+    base=None,
+    run=git,
+    forge_note=None,
+    managed=(),
+    build_cache_root=None,
+    repo_name=None,
+    live=None,
+    walk=None,
+    list_dir=None,
+):
     """Plan, then perform only the safe bookkeeping: prune and removals.
 
     `remove(path)` is the required destruction seam (no default): it
@@ -557,7 +750,10 @@ def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None, 
     re-verified just before removal: inside the declared root
     (symlinks resolved, escapes refused), outside every hygiene-managed
     root, clean tree, no commits outside the base, and for a registered
-    worktree a `landed` or `merged-pr` branch. Returns `(plan, result)`.
+    worktree a `landed` or `merged-pr` branch. A build cache is
+    re-verified the same way: still inside the cache root, still
+    merged, still with no live unit. A removal that fails is kept
+    with its reason; nothing is escalated. Returns `(plan, result)`.
     """
     managed_roots = tuple(managed)
     checked = plan(
@@ -568,6 +764,11 @@ def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None, 
         run=run,
         forge_note=forge_note,
         managed=managed_roots,
+        build_cache_root=build_cache_root,
+        repo_name=repo_name,
+        live=live,
+        walk=walk,
+        list_dir=list_dir,
     )
     result = ApplyResult()
     if checked.prune:
@@ -621,6 +822,47 @@ def apply(repo, *, pr_index, root, remove, base=None, run=git, forge_note=None, 
             result.kept.append((row.path, str(err) or "removal failed"))
         else:
             result.removed.append(row.path)
+    for row in checked.caches:
+        if not row.planned:
+            continue
+        if checked.cache_root is None:
+            result.kept.append((row.path, "no cache root"))
+            continue
+        if os.path.realpath(row.path) == checked.cache_root or not worktrees.inside(
+            os.path.realpath(row.path), checked.cache_root
+        ):
+            result.kept.append((row.path, "escapes its declared root"))
+            continue
+        if _managed(os.path.realpath(row.path), managed_roots):
+            result.kept.append((row.path, "hygiene-managed: see korapy disk"))
+            continue
+        fresh = _cache_row(
+            checked.cache_root,
+            os.path.basename(row.path),
+            repo_name=repo_name,
+            categories={a.branch.name: a.category for a in checked.audits},
+            pr_index=pr_index,
+            live=live,
+            walk=disk.measure if walk is None else walk,
+            managed_roots=managed_roots,
+        )
+        if fresh is None:
+            result.kept.append((row.path, "no longer present"))
+            continue
+        if not isinstance(fresh, CacheRow) or not fresh.planned:
+            result.kept.append(
+                (
+                    row.path,
+                    fresh.reason if isinstance(fresh, CacheRow) else "escapes its declared root",
+                )
+            )
+            continue
+        try:
+            remove(row.path)
+        except Exception as err:  # noqa: BLE001 - one failure must not stop the rest
+            result.kept.append((row.path, str(err) or "removal failed"))
+        else:
+            result.removed.append(row.path)
     for path in checked.refused:
-        result.kept.append((path, "escapes the worktree root"))
+        result.kept.append((path, "escapes its declared root"))
     return checked, result

@@ -1,14 +1,17 @@
 """`korapy gc`: the plan-only hygiene audit for one clone.
 
 Prints the plan (branches by verdict with `git branch -d` commands for
-the safe ones, worktree targets, refused escapes, stale prune state)
-and, only with `--apply`, performs the safe bookkeeping: `git worktree
-prune` plus removing a planned worktree or unregistered directory.
-Branch deletion is never performed. Paths under hygiene-managed roots
-are kept with a hygiene reason instead of planned, so the plan agrees
-with `korapy disk` (a bad hygiene rule refuses with exit 4). Exit
-codes: 0 plan printed (or applied), 1 nothing to do, 3 git
-unreachable, 4 usage error.
+the safe ones, worktree targets, build caches with their sizes,
+refused escapes, stale prune state) and, only with `--apply`,
+performs the safe bookkeeping: `git worktree prune` plus removing a
+planned worktree, unregistered directory, or merged ticket's
+per-worktree build cache. A build cache goes only after proof its
+ticket merged and no live agent holds it; a live or unremovable one
+is kept and named. Branch deletion is never performed. Paths under
+hygiene-managed roots are kept with a hygiene reason instead of
+planned, so the plan agrees with `korapy disk` (a bad hygiene rule
+refuses with exit 4). Exit codes: 0 plan printed (or applied),
+1 nothing to do, 3 git unreachable, 4 usage error.
 """
 
 import argparse
@@ -18,7 +21,7 @@ import shutil
 import sys
 from collections.abc import Callable
 
-from korapy import gc, hygiene, settings, worktrees
+from korapy import gc, hygiene, paths, settings, worktrees
 
 OK, NOTHING, UNREACHABLE, USAGE = 0, 1, 3, 4
 
@@ -86,19 +89,55 @@ def plan_json(plan, result=None):
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
 
 
-def production_remove(repo: str, root_real: str) -> Callable[[str], None]:
+def production_live():
+    """The live `(repo, number)` tickets, or None when unreadable (keep).
+
+    A failed listing proves nothing, so every build cache is kept with
+    its reason instead of removed.
+    """
+    from korapy import projects, units
+
+    prefixes = {str(settings.REGISTRY["agents.unit_prefix"].default)}
+    try:
+        prefixes.update(p.unit_prefix for p in projects.load_all())
+    except Exception:  # noqa: BLE001 - a broken registration keeps everything
+        pass
+    try:
+        found = set()
+        for prefix in prefixes:
+            found.update(units.live_tickets(prefix, units.list_units(prefix)))
+    except Exception:  # noqa: BLE001 - an unreachable manager keeps everything
+        return None
+    return found
+
+
+def production_remove(
+    repo: str, root_real: str, cache_root: str | None = None
+) -> Callable[[str], None]:
     """The real destruction seam. Only the CLI builds it.
 
     Tests use a fake through `_run_gc`; only the test named
     `test_real_production_remove_contained_to_temp_dir` calls this,
     against a temp dir. Containment is `worktrees.inside`: the path
-    must sit strictly below the root, symlinks resolved.
+    must sit strictly below the worktree root or, when given, the
+    build-cache root, symlinks resolved. A cache entry is removed
+    directly (it is no worktree); anything else goes through
+    `git worktree remove` with the rmtree fallback.
     """
 
     def remove(path: str) -> None:
         real = os.path.realpath(path)
+        if cache_root is not None and real != os.path.realpath(cache_root):
+            if worktrees.inside(real, os.path.realpath(cache_root)):
+                if os.path.islink(path):
+                    raise gc.GcError(f"refusing to remove a symlink: {path}")
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+                return
         if not worktrees.inside(real, root_real):
-            raise gc.GcError(f"refusing to remove {path}: escapes the worktree root")
+            raise gc.GcError(f"refusing to remove {path}: escapes its declared root")
         proc = gc.git(["worktree", "remove", path], cwd=repo)
         if proc.returncode == 0:
             return
@@ -142,14 +181,35 @@ def cmd_gc(args: argparse.Namespace) -> int:
     managed = tuple(hroots.values())
     index, note = live_pr_index(repo)
     try:
+        repo_name = settings.covering_repo(ops_root, repo) if ops_root else None
+    except settings.SettingsError:
+        repo_name = None
+    if repo_name is None:
+        cache_root = None
+        live: set | None = set()
+    else:
+        try:
+            cache_root = os.path.realpath(paths.worktree_build_cache_root(repo_name))
+        except paths.PathError:
+            cache_root = None
+            repo_name = None
+        try:
+            live = production_live()
+        except Exception:  # noqa: BLE001 - an unreadable listing keeps everything
+            live = None
+    try:
+        wt_root = worktrees.root(repo, root_setting)
         if args.apply:
             plan, result = gc.apply(
                 repo,
                 pr_index=index,
                 root=root_setting,
-                remove=production_remove(repo, worktrees.root(repo, root_setting)),
+                remove=production_remove(repo, wt_root, cache_root),
                 forge_note=note,
                 managed=managed,
+                build_cache_root=cache_root,
+                repo_name=repo_name,
+                live=live,
             )
         else:
             plan = gc.plan(
@@ -158,6 +218,9 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 root=root_setting,
                 forge_note=note,
                 managed=managed,
+                build_cache_root=cache_root,
+                repo_name=repo_name,
+                live=live,
             )
             result = None
     except worktrees.WorktreeError as err:
@@ -193,13 +256,13 @@ def add_parser(sub) -> None:
     """Register `gc` on the top-level subparsers."""
     p = sub.add_parser(
         "gc",
-        help="plan-only hygiene audit: landed, superseded and merged branches, worktree cleanup",
+        help="plan-only hygiene audit: landed, superseded and merged branches, worktree and build-cache cleanup",
     )
     p.add_argument("--repo", default=None, help="the clone to audit (default: cwd)")
     p.add_argument("--json", action="store_true", help="machine-readable plan")
     p.add_argument(
         "--apply",
         action="store_true",
-        help="also prune stale entries and remove planned worktree paths (never branches)",
+        help="also prune stale entries and remove planned worktree and build-cache paths (never branches)",
     )
     p.set_defaults(func=cmd_gc)
