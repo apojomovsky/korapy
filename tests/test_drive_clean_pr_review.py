@@ -333,7 +333,7 @@ class CleanPrReviewTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("review", [call[3] for call in launcher.calls])
 
-    def test_a_needs_decision_ticket_gets_no_clean_review(self):
+    def test_a_stuck_ticket_with_a_clean_head_gets_a_reviewer(self):
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)
         forge = FakeForge(
@@ -356,8 +356,60 @@ class CleanPrReviewTest(unittest.TestCase):
             launcher,
         )
         self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
+
+    def test_a_stuck_ticket_with_failing_checks_gets_no_review_and_names_it(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        forge = FakeForge(
+            pulls=[
+                make_pr(
+                    repo=REPO,
+                    number=9,
+                    author="alice",
+                    from_fork=False,
+                    checks_state="failing",
+                    head_sha=HEAD,
+                )
+            ],
+        )
+        launcher = FakeLauncher()
+        code, out, err = self.run_stub_pass(
+            store,
+            open_pr_tracker(labels=("ready", "needs-decision")),
+            forge,
+            launcher,
+        )
+        self.assertEqual(code, 0)
         self.assertEqual(launcher.calls, [])
-        self.assertIn("needs-decision", err)
+        self.assertIn("failing", err)
+
+    def test_a_stuck_ticket_the_loop_did_not_start_gets_a_reviewer(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        forge = FakeForge(
+            pulls=[
+                make_pr(
+                    repo=REPO,
+                    number=9,
+                    author="alice",
+                    from_fork=False,
+                    checks_state="passing",
+                    head_sha=HEAD,
+                )
+            ],
+        )
+        launcher = FakeLauncher()
+        code, out, _ = self.run_clean_pass(
+            store,
+            open_pr_tracker(labels=("ready", "needs-decision")),
+            forge,
+            launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
 
     def test_a_held_ticket_gets_no_clean_review(self):
         store = stored(self.db, [(REPO, 7, "open")])
@@ -613,15 +665,85 @@ class CleanPrReviewUnitTest(unittest.TestCase):
         )
         self.assertEqual(outcome["started"], [(REPO, 7)])
 
-    def test_a_needs_decision_row_spends_no_forge_read(self):
+    def test_a_stuck_row_with_a_clean_head_gets_a_reviewer(self):
+        outcome, launcher, _, forge, _, _ = self.run_unit(
+            clean_row(labels=["needs-decision"]),
+            [make_pr(repo=REPO, number=9, author="alice", head_sha=HEAD)],
+        )
+        self.assertEqual(outcome["started"], [(REPO, 7)])
+        self.assertEqual(outcome["forge_calls"], 1)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
+
+    def test_a_stuck_row_with_failing_checks_names_the_checks(self):
         outcome, launcher, _, forge, _, err = self.run_unit(
             clean_row(labels=["needs-decision"]),
+            [make_pr(repo=REPO, number=9, author="alice", checks_state="failing")],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(outcome["forge_calls"], 1)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("failing", err)
+
+    def test_a_stuck_row_with_two_pulls_spends_no_forge_read(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(labels=["needs-decision"], pr_numbers=(9, 10)),
             [make_pr(repo=REPO, number=9, author="alice")],
         )
         self.assertEqual(outcome["started"], [])
         self.assertEqual(outcome["forge_calls"], 0)
         self.assertEqual(forge.requested, [])
-        self.assertIn("needs-decision", err)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("2 open linked pulls", err)
+
+    def test_a_row_with_no_pull_stays_silent(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(pr_numbers=()),
+            [make_pr(repo=REPO, number=9, author="alice")],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(outcome["forge_calls"], 0)
+        self.assertEqual(forge.requested, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(err, "")
+
+    def test_a_claimed_row_names_its_holder(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(agent="drive-host-1-x"),
+            [make_pr(repo=REPO, number=9, author="alice")],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(outcome["forge_calls"], 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("drive-host-1-x", err)
+
+    def test_a_stuck_row_with_a_live_worker_names_its_holder(self):
+        outcome, launcher, _, forge, _, err = self.run_unit(
+            clean_row(agent="drive-host-1-x", labels=["needs-decision"]),
+            [make_pr(repo=REPO, number=9, author="alice")],
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("drive-host-1-x", err)
+
+    def test_an_already_reviewed_head_names_the_record(self):
+        record = {
+            "repo": "app",
+            "number": 7,
+            "commit": HEAD,
+            "reviewer": "drive-reviewer-1",
+            "author": "alice",
+            "verdict": "approve",
+            "findings": [],
+        }
+        outcome, launcher, _, _, _, err = self.run_unit(
+            clean_row(),
+            [make_pr(repo=REPO, number=9, author="alice", head_sha=HEAD)],
+            reviews={(REPO, 7): record},
+        )
+        self.assertEqual(outcome["started"], [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("already reviewed", err)
 
     def test_an_empty_diff_gets_no_review(self):
         outcome, launcher, _, _, _, _ = self.run_unit(
