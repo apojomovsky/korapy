@@ -38,6 +38,7 @@
 | [`33-github-identities.md`](33-github-identities.md) | one GitHub identity per role, optional but recommended: a separate agent account with per-role tokens and a safe single-account default |
 | [`34-batch-related-tickets.md`](34-batch-related-tickets.md) | batch related tickets into one pull request: the pair scorer, the batch state and launch path, the combined brief and review, and the tickets to build them |
 | [`35-default-branch-failure-watcher.md`](35-default-branch-failure-watcher.md) | a watcher that files a ticket when the default branch has a failing job: detection beside the gate verdict, file-or-comment dedupe, ownership, rerun handling, and the tickets to build it |
+| [`36-ui-review.md`](36-ui-review.md) | the UI review step on `tui` tickets: when the title scope applies, what the visual pass covers, how to render the TUI against the case, and the verb that records it |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`ticketing.md`](ticketing.md) | the ticketing rules: six earned rules with their incidents, the supported dependency syntax, and the filing gate |

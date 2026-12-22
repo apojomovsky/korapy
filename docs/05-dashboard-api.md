@@ -137,7 +137,11 @@ have no reading, empty when nothing qualifies), plus
 `merge.refusal_max_age_s` (default 3600 seconds), each naming its ref,
 the refusing row and its age, from the refusal record with no GitHub
 calls (`unknown` when the record has no reading, empty when nothing
-qualifies)) and `plan` (the next starts with their named
+qualifies), plus `ui_reviews`: one row per `tui`-scoped ticket whose
+latest approving review head has no UI approval, each naming its ref
+and the head it waits for, from the UI review records and the session
+review records with no GitHub calls (`unknown` when either reading
+is missing, empty when nothing waits)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one

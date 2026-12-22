@@ -15,7 +15,7 @@ a validation rejection is refused, not unreachable: it is reported in
 import sqlite3
 from typing import Iterator, NamedTuple
 
-from korapy import board, boardsweep, boardstatus, settings, tracker as iface
+from korapy import board, boardsweep, boardstatus, hold, settings, tracker as iface
 from korapy.github.board import (
     UNKNOWN_BOARD_ITEM,
     BoardSchema,
@@ -546,6 +546,23 @@ def status_pulls(reader, schema, repo, cards, *, pulls_max_calls, uncapped=False
     return StatusPulls(setup, pulls, pulls_error, None)
 
 
+def _held_keys(cards, hold_label=hold.HOLD_LABEL):
+    """The ``(repo, number)`` keys the maintainer holds. Pure reads.
+
+    The one place the board Status path resolves held cards: a card
+    whose reading carries the hold label never derives Claimed.
+    ``hold_label`` None disables the read, so callers without a label
+    keep today's behavior.
+    """
+    if hold_label is None:
+        return set()
+    held = set()
+    for card in cards or ():
+        if hold.labels_held(getattr(card, "labels", None) or (), hold_label):
+            held.add((card.repo, card.number))
+    return held
+
+
 def sync_board_status(
     store,
     reader,
@@ -558,12 +575,15 @@ def sync_board_status(
     pulls_error="",
     live=None,
     uncapped=False,
+    hold_label=hold.HOLD_LABEL,
 ) -> StatusOutcome:
     """Set the Status column from the derived state, up to the pass cap.
 
     The derived state per card is closed means done, a live claim
     means claimed, an open linked pull request means in review,
-    otherwise available. ``live`` holds the ``(repo, number)`` keys
+    otherwise available; a held card is never Claimed, so it derives
+    In review (open pull) or Available whatever its claim says.
+    ``live`` holds the ``(repo, number)`` keys
     with a live agent, or None when liveness is unknown: only live
     claims derive Claimed, so a stale Claimed card falls back to In
     review (open pull) or Available, while unknown reads every claim
@@ -594,6 +614,7 @@ def sync_board_status(
         return StatusOutcome((), (), ())
     limit, write, ids, field = setup
     by_name = boardstatus.option_names(field.options)
+    held = _held_keys(cards, hold_label)
     claimed_keys = boardsweep.live_claims(
         {
             (card.repo, card.number)
@@ -618,7 +639,9 @@ def sync_board_status(
         else:
             has_open_pull = card.number in pulls
         claimed = (card.repo, card.number) in claimed_keys
-        derived = boardstatus.derive(card.state, has_open_pull, claimed)
+        derived = boardstatus.derive(
+            card.state, has_open_pull, claimed, held=(card.repo, card.number) in held
+        )
         extra = card.extra if isinstance(card.extra, dict) else {}
         current_name = extra.get("board_status") or ""
         if not isinstance(current_name, str):
@@ -695,7 +718,17 @@ def _coolable_status_error(text) -> bool:
 
 
 def _sync_board_status(
-    store, reader, schema, repo, cards, *, now, pulls_max_calls, live=None, uncapped=False
+    store,
+    reader,
+    schema,
+    repo,
+    cards,
+    *,
+    now,
+    pulls_max_calls,
+    live=None,
+    uncapped=False,
+    hold_label=hold.HOLD_LABEL,
 ):
     """The Status step with its pulls resolved once for the repo.
 
@@ -738,6 +771,7 @@ def _sync_board_status(
             pulls_error=resolved.pulls_error,
             live=live,
             uncapped=uncapped,
+            hold_label=hold_label,
         ),
         resolved.pulls,
         resolved.pulls_error,
@@ -757,6 +791,7 @@ def _record_board_drift(
     complete,
     live=None,
     adopted=(),
+    hold_label=hold.HOLD_LABEL,
 ):
     """Reconcile this poll's drift verdicts in the store.
 
@@ -796,6 +831,7 @@ def _record_board_drift(
         status_active=status_active,
         adopt_active=True,
         live=live,
+        held=_held_keys(found, hold_label),
     )
     if complete:
         landed = set()
@@ -896,6 +932,7 @@ def sync_board_repo(
     pulls_max_calls=None,
     live=None,
     uncapped=False,
+    hold_label=hold.HOLD_LABEL,
 ) -> SyncResult:
     """Apply one board poll for ``repo``: page the board items oldest first
     (at most ``max_pages`` pages per call), upsert every returned reading,
@@ -938,7 +975,8 @@ def sync_board_repo(
     Claimed, an open linked pull means In review, otherwise
     Available: ``live`` holds the ``(repo, number)`` keys with a live
     agent (None reads every claim as live), so a stale Claimed card
-    falls back to In review or Available. Linked pulls resolve once
+    falls back to In review or Available, and a held card is never
+    Claimed. Linked pulls resolve once
     per repo through the reader's ``pulls_index`` seam, capped by
     ``pulls_max_calls`` (None reads the ``drive.pulls_max_calls`` host
     setting): only the open ones derive In review, while an unreadable
@@ -995,6 +1033,7 @@ def sync_board_repo(
         pulls_max_calls=pulls_max_calls,
         live=live,
         uncapped=uncapped,
+        hold_label=hold_label,
     )
     if not store_errors:
         try:
@@ -1010,6 +1049,7 @@ def sync_board_repo(
                 complete=resume is None and page_after is None,
                 live=live,
                 adopted=adopt_added,
+                hold_label=hold_label,
             )
         except board.StoreError as err:
             # The upserts above read clean, so this is new information
