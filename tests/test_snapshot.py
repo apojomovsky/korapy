@@ -1346,6 +1346,24 @@ class ProjectsSection(unittest.TestCase):
         self.assertIsInstance(doc["agents"], list)
 
 
+class DriveBranchReadings(unittest.TestCase):
+    """The drive section carries the journaled branch readings.
+
+    Ticket 2307: the per-repo default-branch words (green/red/
+    unreadable/unknown/running) ride the drive section verbatim so
+    the TUI status bar can show the segment without a new section.
+    """
+
+    def test_drive_section_carries_branch_readings(self):
+        readings = {"acme/app": "red", "acme/other": "green"}
+        doc = doc_of(drive_view={"last_exit": 0, "branch_readings": readings})
+        self.assertEqual(doc["drive"]["branch_readings"], readings)
+
+    def test_drive_section_without_readings_has_no_branch_field(self):
+        doc = doc_of(drive_view={"last_exit": 0})
+        self.assertNotIn("branch_readings", doc["drive"])
+
+
 class HoldsAreaErrors(unittest.TestCase):
     def test_an_errored_project_lists_its_message_outside_the_prefixes(self):
         message = "drive.area_caps sets limits without drive.area_prefix"

@@ -2117,6 +2117,36 @@ BRANCH_UNKNOWN = "unknown"
 #: returns (``forge.RUNNING``); this is the gate map's spelling.
 BRANCH_RUNNING = forge.RUNNING
 
+#: The journaled word per default-branch gate verdict: the one
+#: vocabulary the pass journals, `drivestate.drive_status` surfaces
+#: as the drive section's `branch_readings`, and the TUI status bar
+#: renders. An unexpected verdict journals as unreadable, so the
+#: status bar fails closed instead of guessing.
+BRANCH_READING_WORDS = {
+    True: "green",
+    False: "red",
+    None: "unreadable",
+    BRANCH_UNKNOWN: "unknown",
+    BRANCH_RUNNING: "running",
+}
+
+
+def branch_readings(branch_green) -> dict:
+    """The journaled per-repo default-branch readings. Pure.
+
+    `{repo: word}` with the `BRANCH_READING_WORDS` word per gate
+    verdict, sorted by repo; None (gate disabled) or an empty map
+    reads as no readings. The pass journals this map beside the
+    unknown/running lists, and `drivestate.drive_status` surfaces the
+    last event for the snapshot's drive section.
+    """
+    if not branch_green:
+        return {}
+    return {
+        repo: BRANCH_READING_WORDS.get(reading, "unreadable")
+        for repo, reading in sorted(branch_green.items())
+    }
+
 
 def branch_green_map(repos, gate_forge, cache=None) -> tuple:
     """``({repo: True | False | None | BRANCH_UNKNOWN | BRANCH_RUNNING}, calls)``.
@@ -2198,16 +2228,7 @@ def branch_reading_line(branch_green) -> str | None:
     """
     if not branch_green:
         return None
-    words = {
-        True: "green",
-        False: "red",
-        None: "unreadable",
-        BRANCH_UNKNOWN: "unknown",
-        BRANCH_RUNNING: "running",
-    }
-    parts = [
-        f"{repo} {words.get(green, 'unreadable')}" for repo, green in sorted(branch_green.items())
-    ]
+    parts = [f"{repo} {word}" for repo, word in sorted(branch_readings(branch_green).items())]
     return "default branch: " + ", ".join(parts)
 
 
@@ -13545,6 +13566,13 @@ def _launching_pass_body(
         if journal is not None:
             journal.append({"event": "branch_unknown", "repos": unknown_branches, "at": now})
             journal.append({"event": "branch_running", "repos": running_branches, "at": now})
+            journal.append(
+                {
+                    "event": "branch_readings",
+                    "readings": branch_readings(branch_green),
+                    "at": now,
+                }
+            )
     hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
