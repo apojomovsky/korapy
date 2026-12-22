@@ -6753,15 +6753,16 @@ def release_stale_claims(
     pass beside the labels) keeps its claim with a logbook line, like
     the stuck path: the hold check cannot name the owning entry's
     label, so it refuses to judge instead of releasing under the wrong
-    one. Rows in
+    one. Unknown liveness prints one line for the pass and keeps
+    every claim; a row the pass never listed pulls for prints one
+    line and is kept, so the pass never reads quiet about what it
+    could not check. Rows in
     ``sync_failed_repos`` are refused with one line per claim-holding
     repo, like the orphan and stuck paths: their rows are unverified
     this pass. A finished research row awaiting settlement is never
     released here, whatever its age: its Findings comment settles it,
-    like the orphan scan. Unknown pulls (a missing or unreadable
-    listing) fail closed with the claim kept, as does unknown
-    liveness. A failed comment or a lost release race keeps the row
-    for a later pass. Returns the released count.
+    like the orphan scan. A failed comment or a lost release race
+    keeps the row for a later pass. Returns the released count.
     """
     window = boardsweep.claimed_window_or_default(max_age_s)
     pulls_map = pulls_by_key if isinstance(pulls_by_key, Mapping) else {}
@@ -6793,6 +6794,7 @@ def release_stale_claims(
         agent_tickets=agent_tickets,
     )
     if live is None:
+        print("stale-claim recovery skipped: agent liveness unknown, claims kept", file=out)
         return 0
     rows = []
     pull_keys = set()
@@ -6800,6 +6802,7 @@ def release_stale_claims(
         key = (item.repo, item.number)
         pulls = pulls_map.get(key)
         if pulls is None:
+            print(f"{item.repo}#{item.number}: pulls not checked this pass, claim kept", file=out)
             continue
         if any(getattr(pull, "state", "") == "open" for pull in pulls):
             pull_keys.add(key)

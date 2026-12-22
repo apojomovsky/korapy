@@ -287,6 +287,78 @@ class DoctorStaleTest(unittest.TestCase):
             )
         self.assertEqual(row.status, "warn")
 
+    def test_a_repo_hold_label_card_is_not_stalled(self):
+        import tempfile
+
+        from korapy import doctor
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            self.seed(directory, 7, "drive-aaa-7", 3 * DAY, labels=["paused"])
+            (row,) = doctor.check_worker_stalled(
+                self.open_store(directory),
+                [],
+                max_age_s=DAY,
+                now=NOW,
+                pulls=set(),
+                hold_label="hold",
+                hold_labels={"app": "paused"},
+            )
+        self.assertEqual(row.status, "ok")
+
+    def test_a_repo_label_wins_over_the_host_label(self):
+        import tempfile
+
+        from korapy import doctor
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            self.seed(directory, 7, "drive-aaa-7", 3 * DAY, labels=["hold"])
+            (row,) = doctor.check_worker_stalled(
+                self.open_store(directory),
+                [],
+                max_age_s=DAY,
+                now=NOW,
+                pulls=set(),
+                hold_label="hold",
+                hold_labels={"app": "paused"},
+            )
+        self.assertEqual(row.status, "warn")
+
+    def test_a_disagreed_repo_never_warns(self):
+        import tempfile
+
+        from korapy import doctor
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            self.seed(directory, 7, "drive-aaa-7", 3 * DAY)
+            (row,) = doctor.check_worker_stalled(
+                self.open_store(directory),
+                [],
+                max_age_s=DAY,
+                now=NOW,
+                pulls=set(),
+                hold_label="hold",
+                hold_labels={"app": None},
+            )
+        self.assertEqual(row.status, "ok")
+
+    def test_an_unmapped_repo_falls_back_to_the_host_label(self):
+        import tempfile
+
+        from korapy import doctor
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            self.seed(directory, 7, "drive-aaa-7", 3 * DAY, labels=["hold"])
+            (row,) = doctor.check_worker_stalled(
+                self.open_store(directory),
+                [],
+                max_age_s=DAY,
+                now=NOW,
+                pulls=set(),
+                hold_label="hold",
+                hold_labels={"other": "paused"},
+            )
+        self.assertEqual(row.status, "ok")
+
     def test_an_unreadable_window_reads_as_the_claimed_default(self):
         import tempfile
 
@@ -507,6 +579,46 @@ class DriveReleaseTest(unittest.TestCase):
             finally:
                 handle.close()
         self.assertEqual(count, 0)
+
+    def test_unknown_liveness_prints_one_line_and_keeps(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            handle = self.seed(directory, 7, "drive-aaa-7", 3 * DAY)
+            try:
+                count, out, events = self.release(
+                    handle,
+                    tracker_factory=lambda repo: None,
+                    live_units=None,
+                    agent_states=None,
+                    agent_tickets=None,
+                )
+                kept = handle.claim_of("app", 7).agent
+            finally:
+                handle.close()
+        self.assertEqual(count, 0)
+        self.assertEqual(events, [])
+        self.assertTrue(kept)
+        self.assertIn("liveness unknown, claims kept", out)
+
+    def test_a_row_without_a_pulls_entry_prints_one_line_and_is_kept(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stale-") as directory:
+            handle = self.seed(directory, 7, "drive-aaa-7", 3 * DAY)
+            try:
+                count, out, events = self.release(
+                    handle,
+                    tracker_factory=lambda repo: None,
+                    pulls_by_key={},
+                )
+                kept = handle.claim_of("app", 7).agent
+            finally:
+                handle.close()
+        self.assertEqual(count, 0)
+        self.assertEqual(events, [])
+        self.assertTrue(kept)
+        self.assertIn("app#7: pulls not checked this pass, claim kept", out)
 
     def test_a_young_claim_is_kept(self):
         import tempfile

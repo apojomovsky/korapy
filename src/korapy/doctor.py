@@ -472,6 +472,11 @@ class Env(NamedTuple):
     #: `load_worker_stalled_pulls`. None means the listing is unknown,
     #: and then the row lists every card, as today.
     worker_stalled_pulls: frozenset | None = None
+    #: Per tracker repo ``board.hold_label`` for the `worker-stalled`
+    #: row, read once by production through
+    #: `load_worker_stalled_hold_labels`. None means no reading, and
+    #: then the row falls back to the host `held_label`, as today.
+    worker_stalled_hold_labels: Mapping[str, object] | None = None
     #: The TUI saved-copy check failure, resolved once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `tui-saved-copy` row.
@@ -1857,7 +1862,15 @@ def load_worker_stalled_pulls(
 
 
 def check_worker_stalled(
-    open_store, registry_rows, *, max_age_s, now, repo_maps=None, pulls=None, hold_label=None
+    open_store,
+    registry_rows,
+    *,
+    max_age_s,
+    now,
+    repo_maps=None,
+    pulls=None,
+    hold_label=None,
+    hold_labels=None,
 ) -> list[Check]:
     """The `worker-stalled` attention row: claimed work with no live agent. Pure reads.
 
@@ -1878,7 +1891,10 @@ def check_worker_stalled(
     listing read today. A card with an open pull is In review, never
     stalled. `hold_label` names the label that holds a ticket for the
     maintainer (None keeps the row as today): a held card is never
-    stalled.
+    stalled. `hold_labels` maps tracker repos to their own label and
+    wins over `hold_label` per row (None keeps the single-label read
+    above); a repo mapped to None disagrees across its entries, so
+    its cards never warn, like the loop keeping such claims.
     An unreadable `max_age_s` reads as the claimed default through
     `boardsweep.claimed_window_or_default`, the one normalization
     every stale-claim reader shares. Liveness reads from the registry:
@@ -1959,6 +1975,17 @@ def check_worker_stalled(
                 "review_round": review_round,
             }
         )
+    if hold_labels is not None:
+        kept = []
+        for row in rows:
+            label = hold_labels.get(row["repo"], hold_label)
+            if label is None:
+                continue
+            if hold.labels_held(row["labels"], label):
+                continue
+            kept.append(row)
+        rows = kept
+        hold_label = None
     stalled = [
         ((item.repo, item.number), item.age_s, item.last_event)
         for item in boardsweep.stale_claimed(
@@ -3163,6 +3190,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             repo_maps=env.repo_maps,
             pulls=env.worker_stalled_pulls,
             hold_label=env.held_label,
+            hold_labels=env.worker_stalled_hold_labels,
         ),
         *check_backfill_duplicates(
             env.board_open_store,
@@ -4650,6 +4678,45 @@ def load_hold_label_problems(*, git) -> list[str] | None:
     return [problem] if problem is not None else []
 
 
+def load_worker_stalled_hold_labels(*, git) -> dict | None:
+    """{tracker repo: its ``board.hold_label``} for the stalled row, or None.
+
+    Resolves every registered project's label per ``[[repo]]`` entry
+    through the REPO layer (the same layer `load_hold_label_problems`
+    and the loop's `hold_labels_for` read), so a card held under a
+    custom label never warns as stalled. A repo whose entries
+    disagree maps to None: its cards never warn, like the loop
+    keeping such claims instead of judging them. None (no reading)
+    means the registrations do not resolve, and then the row falls
+    back to the host label, as today. `git` is the required origin
+    seam (tests pass a fake). Only the CLI calls this; tests inject
+    `Env.worker_stalled_hold_labels` directly.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    labels: dict = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            if tracker_repo in labels and labels[tracker_repo] != label:
+                labels[tracker_repo] = None
+            else:
+                labels[tracker_repo] = label
+    return labels
+
+
 def load_profile_state(resolved, settings_error: str | None) -> ProfileState:
     """The profile readings for the live report, gathered once.
 
@@ -5250,6 +5317,7 @@ def production_env() -> Env:
         max_age_s=worker_stalled_max_age_s,
         now=time.time(),
     )
+    worker_stalled_hold_labels = load_worker_stalled_hold_labels(git=production_git)
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -5300,6 +5368,7 @@ def production_env() -> Env:
         held_max_age_s=held_max_age_s,
         worker_stalled_max_age_s=worker_stalled_max_age_s,
         worker_stalled_pulls=worker_stalled_pulls,
+        worker_stalled_hold_labels=worker_stalled_hold_labels,
         journal_tail=load_journal_tail(),
         repo_maps=repo_maps,
         backfill_view=load_backfill_view(roots=registered_roots),

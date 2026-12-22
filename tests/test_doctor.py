@@ -1010,6 +1010,22 @@ class DriveRows(unittest.TestCase):
         self.assertIn("paused", problems[0])
         self.assertIn("hold", problems[0])
 
+    def test_load_worker_stalled_hold_labels_reads_each_repo_label(self):
+        _, patched = self._hold_registry([("blue", "paused")])
+        with patched:
+            self.assertEqual(
+                doctor.load_worker_stalled_hold_labels(git=_quiet_git),
+                {"acme/app": "paused"},
+            )
+
+    def test_load_worker_stalled_hold_labels_marks_a_clash(self):
+        _, patched = self._hold_registry([("blue", "paused"), ("green", "hold")])
+        with patched:
+            self.assertEqual(
+                doctor.load_worker_stalled_hold_labels(git=_quiet_git),
+                {"acme/app": None},
+            )
+
     def test_load_project_policies_reports_each_resolving_entry(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-policies-"))
         ops = os.path.join(tmp, "ops")

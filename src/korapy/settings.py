@@ -172,12 +172,21 @@ register(
 register("agents.cap", int, 1, "this project's ceiling of live agents on the host")
 
 
-#: Settings the profiles cutover replaced: the old key maps to the new
-#: ``[profiles.*]`` home the error names. One fact, one place: `_check`
-#: rejects these wherever they appear (host config, project file, repo
-#: entry, flags), and `resolve` rejects them in the environment too.
+#: Settings a cutover replaced: each old key maps to
+#: ``(replacement, advice)``, and the error names both. One fact, one
+#: place: `_check` rejects these wherever they appear (host config,
+#: project file, repo entry, flags), and `resolve` rejects them in
+#: the environment too.
 REMOVED_KEYS = {
-    "agents.runtime": "[profiles.<name>] runtime",
+    "agents.runtime": (
+        "[profiles.<name>] runtime",
+        "declare [profiles.default] (or another profile) with a "
+        "runtime and select it, then drop this setting",
+    ),
+    "doctor.worker_stalled_after_s": (
+        "board.claimed_max_age_s",
+        "set [board] claimed_max_age_s to the same window instead, then drop this setting",
+    ),
 }
 
 
@@ -327,11 +336,8 @@ def _apply_check(setting, value, where):
 
 def _check(key, value, where):
     if key in REMOVED_KEYS:
-        raise SettingsError(
-            f"{where}: {key} was replaced by {REMOVED_KEYS[key]}: "
-            "declare [profiles.default] (or another profile) with a "
-            "runtime and select it, then remove this key"
-        )
+        replacement, advice = REMOVED_KEYS[key]
+        raise SettingsError(f"{where}: {key} was replaced by {replacement}: {advice}")
     setting = REGISTRY.get(key)
     if setting is None:
         raise SettingsError(f"{where}: unknown setting {key!r}")
@@ -850,11 +856,8 @@ def resolve(
         env_key = "KORAPY_" + key.upper().replace(".", "_")
         raw = env.get(env_key)
         if raw is not None and raw != "":
-            raise SettingsError(
-                f"{env_key}={raw!r} was replaced by {REMOVED_KEYS[key]}: "
-                "declare [profiles.default] (or another profile) with a "
-                "runtime and select it, then unset this variable"
-            )
+            replacement, advice = REMOVED_KEYS[key]
+            raise SettingsError(f"{env_key}={raw!r} was replaced by {replacement}: {advice}")
     for key, value in (flags or {}).items():
         if value is not None:
             result[key] = Value(_check(key, value, "flag"), FLAG)
