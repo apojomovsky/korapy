@@ -150,6 +150,59 @@ def merged_pull(row: TicketRow):
     return None
 
 
+#: How far back the merged-pull listing pages with no older live
+#: claim behind the tickets, in days. The cutoff reads as the older
+#: of the oldest live claim start and this horizon behind the pass's
+#: ``now``, so a merge newer than a live claim lists even when the
+#: claim is older than the horizon, except merges older than the
+#: hard maximum. The one bound behind both the dispatch gate and the
+#: board Status step, so the two list the same merged pulls.
+MERGED_SINCE_HORIZON_DAYS = 30
+
+#: How far back the merged-pull listing ever pages, in days. A stale
+#: claim older than this would page through history every pass: the
+#: cutoff never reaches past this maximum behind the pass's ``now``.
+MERGED_SINCE_MAX_DAYS = 365
+
+
+def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
+    """The closed-pull listing cutoff for these tickets. Pure.
+
+    The one bound the dispatch gate and the board Status step share:
+    the cutoff reads as the older of the oldest live claim start
+    behind the tickets and the horizon behind the pass, so a merge
+    newer than a live claim lists (except merges older than the hard
+    maximum; a merge older than every live claim, which the
+    merged-pull scope could never fire on, costs no pages); a repo
+    with no live claim falls back to the
+    horizon behind the pass, so an unclaimed ticket whose pull
+    merged recently still lists that merge instead of starting a
+    fresh round on landed work. The cutoff never reaches past the
+    hard maximum behind the pass, so a stale claim cannot make the
+    read unbounded. ``now`` carries the pass time and is required:
+    a missing pass time raises ``TypeError`` instead of paging
+    history without a bound.
+    """
+    # Defense in depth against untyped callers passing None despite
+    # the annotation: fail closed instead of paging history unbounded.
+    if now is None:
+        raise TypeError("merged_since_for needs the pass time: no bound without now")
+    starts = []
+    for number in numbers:
+        if claims_by_key is None:
+            continue
+        claimed_at = claims_by_key.get((repo, number))
+        if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
+            starts.append(claimed_at)
+    if not starts:
+        return now - MERGED_SINCE_HORIZON_DAYS * 86400
+    oldest = min(starts)
+    return max(
+        min(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400),
+        now - MERGED_SINCE_MAX_DAYS * 86400,
+    )
+
+
 def area_paths(labels, *, prefix: str) -> tuple:
     """The area paths a label list names under `prefix`. Pure.
 

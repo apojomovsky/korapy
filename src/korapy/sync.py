@@ -15,7 +15,7 @@ a validation rejection is refused, not unreachable: it is reported in
 import sqlite3
 from typing import Iterator, NamedTuple
 
-from korapy import board, boardsweep, boardstatus, hold, settings, tracker as iface
+from korapy import board, boardsweep, boardstatus, eligibility, hold, settings, tracker as iface
 from korapy.github.board import (
     UNKNOWN_BOARD_ITEM,
     BoardSchema,
@@ -459,44 +459,103 @@ def _pulls_budget(pulls_max_calls):
         return DEFAULT_PULLS_MAX_CALLS
 
 
-def _resolve_status_pulls(reader, repo, *, max_calls):
-    """``(numbers with an open pull, "")`` for the Status step, one listing.
+def _resolve_status_pulls(reader, repo, *, max_calls, merged_since=None):
+    """``(open numbers, merged pulls, "")`` for the Status step, one listing.
 
     Resolves the repo's linked pull requests once through the tracker's
     ``pulls_index`` seam and files the open ones by linked ticket, so
     the step spends at most ``max_calls`` listing calls per repo per
-    pass instead of one read per card. The listing runs with no live
-    claims, so it reads open pulls only and costs no closed-pull
-    calls. A merged or closed pull never reads as in review: its work
-    already landed or was abandoned. A non-positive budget lists
-    nothing and reads as capped. Returns ``(None, cause)`` when the
-    listing is unreadable or the budget stopped it early: open cards
-    then keep their Status (closed cards still derive Done, which needs
-    no pulls). A rate-limit answer raises ``TrackerRateLimited``; any
-    other failure raises ``TrackerError``; the caller turns both into
-    lines, never a crash.
+    pass instead of one read per card. With ``merged_since`` None the
+    listing reads open pulls only and costs no closed-pull call, the
+    way the step always read; with a bound it also pages the merged
+    pull requests updated since the bound, scoped the way the dispatch
+    gate scopes them. A closed-without-merge pull is filed nowhere:
+    its ticket still needs its round. A non-positive budget lists
+    nothing and reads as capped. Returns ``(None, None, cause)`` when
+    the listing is unreadable or the budget stopped it early: open
+    cards then keep their Status (closed cards still derive Done, which
+    needs no pulls). A rate-limit answer raises ``TrackerRateLimited``;
+    any other failure raises ``TrackerError``; the caller turns both
+    into lines, never a crash.
     """
     if max_calls <= 0:
-        return None, f"pulls lookup limited at {max_calls} call(s)"
+        return None, None, f"pulls lookup limited at {max_calls} call(s)"
     try:
-        index = reader.pulls_index(repo, max_calls)
+        index = reader.pulls_index(repo, max_calls, merged_since=merged_since)
     except iface.TrackerRateLimited:
         raise
     except Exception as err:
         raise iface.TrackerError(str(err) or type(err).__name__) from err
     if not index.complete:
-        return None, f"pulls lookup limited at {max_calls} call(s)"
-    return (
-        {
-            number
-            for number, linked in index.by_issue.items()
-            if any(
-                getattr(pull, "kind", "pr") == "pr" and getattr(pull, "state", "") == "open"
-                for pull in linked
-            )
-        },
-        "",
-    )
+        return None, None, f"pulls lookup limited at {max_calls} call(s)"
+    open_numbers = set()
+    merged_by_issue: dict = {}
+    for number, linked in index.by_issue.items():
+        for pull in linked:
+            if getattr(pull, "kind", "pr") != "pr":
+                continue
+            state = getattr(pull, "state", "")
+            if state == "open":
+                open_numbers.add(number)
+            elif state == "merged":
+                merged_by_issue.setdefault(number, []).append(pull)
+    return open_numbers, merged_by_issue, ""
+
+
+def _claim_starts(store, cards):
+    """``{(repo, number): claim start}`` for the open issue cards. Pure read.
+
+    The one place the Status path resolves claim starts for the merged
+    scope: the stored claim behind each open card, whatever its
+    liveness. A card with no stored claim reads as unclaimed, so any
+    merged pull counts, the way the dispatch gate withdraws unclaimed
+    tickets on any merged link.
+    """
+    starts = {}
+    for card in cards or ():
+        if getattr(card, "kind", "issue") != "issue":
+            continue
+        if card.state == "closed":
+            continue
+        claim = store.claim_of(card.repo, card.number)
+        if claim is not None:
+            starts[(card.repo, card.number)] = claim.claimed_at
+    return starts
+
+
+def _in_scope_merged(merged_by_issue, claims_by_key, repo):
+    """The issue numbers with an in-scope merged pull. Pure.
+
+    The one place the Status path scopes merges against claim starts,
+    mirroring the dispatch gate's merged scope: a pull merged since
+    the ticket's current claim start means the work landed during this
+    round, so the card reads Done; a ticket with no claim reads the
+    same way. A pull merged before the claim start reads as
+    landed-before-this-round (a reopened ticket picked up again), so
+    it never promotes. A merge at exactly the claim start, or with no
+    readable time, promotes, failing closed without an ordering proof,
+    the way the gate withdraws. ``claims_by_key`` maps
+    ``(repo, number)`` to the claim start, or None when the caller has
+    none (every row reads as unclaimed).
+    """
+    in_scope = set()
+    for number, linked in (merged_by_issue or {}).items():
+        claimed_at = None
+        if claims_by_key is not None:
+            claimed_at = claims_by_key.get((repo, number))
+        for pull in linked:
+            if getattr(pull, "state", "") != "merged":
+                continue
+            if claimed_at is None:
+                in_scope.add(number)
+                break
+            merged_at = getattr(pull, "merged_at", 0.0)
+            if not isinstance(merged_at, (int, float)) or merged_at <= 0:
+                merged_at = getattr(pull, "updated_at", 0.0)
+            if not isinstance(merged_at, (int, float)) or merged_at >= claimed_at:
+                in_scope.add(number)
+                break
+    return in_scope
 
 
 class StatusPulls(NamedTuple):
@@ -504,19 +563,25 @@ class StatusPulls(NamedTuple):
 
     ``setup`` is the step's activation triple (None when the project is
     unmapped), ``pulls`` the issue numbers holding an open linked pull
-    (None when the listing is unknown), ``pulls_error`` why it is
-    unknown, and ``rate_limited`` the rate-limit error when the listing
-    was limited: the caller halts or notes it, and ``pulls`` stays
-    unknown either way.
+    (None when the listing is unknown), ``merged`` the issue numbers
+    holding an in-scope merged linked pull (None together with
+    ``pulls`` when the listing is unknown, else the scoped set, empty
+    when nothing merged), ``pulls_error`` why it is unknown, and
+    ``rate_limited`` the rate-limit error when the listing was
+    limited: the caller halts or notes it, and both sets stay unknown
+    either way.
     """
 
     setup: tuple | None
     pulls: set[int] | None
+    merged: set[int] | None
     pulls_error: str
     rate_limited: iface.TrackerRateLimited | None
 
 
-def status_pulls(reader, schema, repo, cards, *, pulls_max_calls, uncapped=False):
+def status_pulls(
+    reader, schema, repo, cards, *, pulls_max_calls, uncapped=False, claims_by_key=None, now=None
+):
     """``StatusPulls`` for one repo: the setup gate plus one pulls listing.
 
     The one resolver the pass and the sweep plan share: the setup gate
@@ -524,26 +589,42 @@ def status_pulls(reader, schema, repo, cards, *, pulls_max_calls, uncapped=False
     tracker; then one ``pulls_index`` listing when an open ticket needs
     pulls, capped by ``pulls_max_calls`` (None reads the host setting).
     A closed-only poll lists nothing, the way the pass already skips
-    it. A limited listing resolves to unknown pulls with the rate-limit
-    error carried for the caller; any other listing failure resolves to
-    unknown pulls with its line.
+    it. With ``now`` the listing also pages the merged pull requests
+    updated since the dispatch gate's bound (the older of the oldest
+    claim start behind the tickets and the horizon behind ``now``),
+    and the returned ``merged`` set holds the tickets whose merge is
+    in scope against ``claims_by_key``; without ``now`` the listing
+    stays open-only and ``merged`` reads as no merges, the way the
+    step always read. A limited listing resolves to unknown pulls with
+    the rate-limit error carried for the caller; any other listing
+    failure resolves to unknown pulls with its line.
     """
     setup = _status_setup(reader, schema, uncapped=uncapped)
     if setup is None:
-        return StatusPulls(None, set(), "", None)
+        return StatusPulls(None, set(), set(), "", None)
     if not any(
         getattr(card, "kind", "issue") == "issue" and card.state != "closed" for card in cards
     ):
-        return StatusPulls(setup, set(), "", None)
+        return StatusPulls(setup, set(), set(), "", None)
+    merged_since = None
+    if now is not None:
+        numbers = [
+            card.number
+            for card in cards
+            if getattr(card, "kind", "issue") == "issue" and card.state != "closed"
+        ]
+        merged_since = eligibility.merged_since_for(repo, numbers, claims_by_key, now=now)
     try:
-        pulls, pulls_error = _resolve_status_pulls(
-            reader, repo, max_calls=_pulls_budget(pulls_max_calls)
+        pulls, merged_by_issue, pulls_error = _resolve_status_pulls(
+            reader, repo, max_calls=_pulls_budget(pulls_max_calls), merged_since=merged_since
         )
     except iface.TrackerRateLimited as err:
-        return StatusPulls(setup, None, "", err)
+        return StatusPulls(setup, None, None, "", err)
     except iface.TrackerError as err:
-        return StatusPulls(setup, None, str(err), None)
-    return StatusPulls(setup, pulls, pulls_error, None)
+        return StatusPulls(setup, None, None, str(err), None)
+    return StatusPulls(
+        setup, pulls, _in_scope_merged(merged_by_issue, claims_by_key, repo), pulls_error, None
+    )
 
 
 def _held_keys(cards, hold_label=hold.HOLD_LABEL):
@@ -573,41 +654,46 @@ def sync_board_status(
     now,
     pulls=None,
     pulls_error="",
+    merged=None,
     live=None,
     uncapped=False,
     hold_label=hold.HOLD_LABEL,
 ) -> StatusOutcome:
     """Set the Status column from the derived state, up to the pass cap.
 
-    The derived state per card is closed means done, a live claim
-    means claimed, an open linked pull request means in review,
-    otherwise available; a held card is never Claimed, so it derives
-    In review (open pull) or Available whatever its claim says.
+    The derived state per card is closed means done, an in-scope
+    merged linked pull means done, a live claim means claimed, an open
+    linked pull request means in review, otherwise available; a held
+    card is never Claimed, so it derives Done (merged pull), In review
+    (open pull) or Available whatever its claim says.
     ``live`` holds the ``(repo, number)`` keys
     with a live agent, or None when liveness is unknown: only live
-    claims derive Claimed, so a stale Claimed card falls back to In
-    review (open pull) or Available, while unknown reads every claim
-    as live. Only states the board config names an option id for are
-    synced; a project mapping none of them, a reader without a status
-    cap, or a schema without the Status column all read as unmapped
-    and change nothing. Pull-request cards are skipped like everywhere
-    else: only tickets carry a Status. A card a person moved (its live
-    Status differs from the recorded last set) rests until the derived
-    state changes, then writes again. Writes only land when the live
-    Status differs from the derived one, one write per changed card, at
-    most the reader's cap per pass; the rest carries to the next pass.
-    The sweep runs uncapped: every drifted card is written in one run.
-    A failed card is one status line and the step moves on, and a
-    persistently refused card cools: while cooling the step skips it
-    without attempting or counting it, like the adopt step.
+    claims derive Claimed, so a stale Claimed card falls back to Done
+    (merged pull), In review (open pull) or Available, while unknown
+    reads every claim as live. Only states the board config names an
+    option id for are synced; a project mapping none of them, a reader
+    without a status cap, or a schema without the Status column all
+    read as unmapped and change nothing. Pull-request cards are skipped
+    like everywhere else: only tickets carry a Status. A card a person
+    moved (its live Status differs from the recorded last set) rests
+    until the derived state changes, then writes again. Writes only
+    land when the live Status differs from the derived one, one write
+    per changed card, at most the reader's cap per pass; the rest
+    carries to the next pass. The sweep runs uncapped: every drifted
+    card is written in one run. A failed card is one status line and
+    the step moves on, and a persistently refused card cools: while
+    cooling the step skips it without attempting or counting it, like
+    the adopt step.
 
     ``pulls`` is the per-issue set of issue numbers holding an open
-    linked pull, resolved once per repo by the caller through the
-    tracker's ``pulls_index`` seam (merged and closed pulls never
-    count); ``None`` means the listing was unreadable or capped, with
-    the cause in ``pulls_error``. An open card with unknown pulls
-    rests with one status line naming the cause, while a closed card
-    still derives Done, which needs no pulls.
+    linked pull and ``merged`` the per-issue set holding an in-scope
+    merged linked pull, both resolved once per repo by the caller
+    through the tracker's ``pulls_index`` seam (closed-without-merge
+    pulls never count); ``None`` for either means the listing was
+    unreadable or capped, with the cause in ``pulls_error``. An open
+    card with unknown pulls rests with one status line naming the
+    cause, while a closed card still derives Done, which needs no
+    pulls.
     """
     setup = _status_setup(reader, schema, uncapped=uncapped)
     if setup is None:
@@ -633,14 +719,20 @@ def sync_board_status(
             continue
         if card.state == "closed":
             has_open_pull = False
-        elif pulls is None:
+            has_merged_pull = False
+        elif pulls is None or merged is None:
             status_errors.append(f"{card.repo}#{card.number}: {pulls_error}")
             continue
         else:
             has_open_pull = card.number in pulls
+            has_merged_pull = card.number in merged
         claimed = (card.repo, card.number) in claimed_keys
         derived = boardstatus.derive(
-            card.state, has_open_pull, claimed, held=(card.repo, card.number) in held
+            card.state,
+            has_open_pull,
+            claimed,
+            held=(card.repo, card.number) in held,
+            has_merged_pull=has_merged_pull,
         )
         extra = card.extra if isinstance(card.extra, dict) else {}
         current_name = extra.get("board_status") or ""
@@ -737,13 +829,21 @@ def _sync_board_status(
     so neither contacts the tracker. A rate-limited listing halts the
     step with the outage line; an unreadable or capped one rests the
     open cards with the cause while closed cards still derive Done.
-    Returns the outcome with the resolved pulls, so the drift recording
-    reads the same listing instead of resolving it twice; a halted
-    listing resolves to unknown, and the recording rests the open cards
-    too.
+    Returns the outcome with the resolved pulls and merges, so the
+    drift recording reads the same listing instead of resolving it
+    twice; a halted listing resolves to unknown, and the recording
+    rests the open cards too.
     """
+    claims_by_key = _claim_starts(store, cards)
     resolved = status_pulls(
-        reader, schema, repo, cards, pulls_max_calls=pulls_max_calls, uncapped=uncapped
+        reader,
+        schema,
+        repo,
+        cards,
+        pulls_max_calls=pulls_max_calls,
+        uncapped=uncapped,
+        claims_by_key=claims_by_key,
+        now=now,
     )
     limited = resolved.rate_limited
     if limited is not None:
@@ -757,6 +857,7 @@ def _sync_board_status(
                 (),
             ),
             None,
+            None,
             "",
         )
     return (
@@ -769,11 +870,13 @@ def _sync_board_status(
             now=now,
             pulls=resolved.pulls,
             pulls_error=resolved.pulls_error,
+            merged=resolved.merged,
             live=live,
             uncapped=uncapped,
             hold_label=hold_label,
         ),
         resolved.pulls,
+        resolved.merged,
         resolved.pulls_error,
     )
 
@@ -787,6 +890,7 @@ def _record_board_drift(
     *,
     pulls,
     pulls_error,
+    merged=None,
     now,
     complete,
     live=None,
@@ -826,6 +930,7 @@ def _record_board_drift(
         ids=ids,
         pulls=pulls,
         pulls_error=pulls_error,
+        merged=merged,
         now=now,
         complete=complete,
         status_active=status_active,
@@ -971,19 +1076,22 @@ def sync_board_repo(
     the derived state through the reader, up to its status cap: each
     card's decision is independent, so a partial view still sets the
     cards it holds. Failed writes are reported without failing the
-    sync. The derived state is closed means Done, a live claim means
-    Claimed, an open linked pull means In review, otherwise
-    Available: ``live`` holds the ``(repo, number)`` keys with a live
-    agent (None reads every claim as live), so a stale Claimed card
-    falls back to In review or Available, and a held card is never
+    sync. The derived state is closed means Done, an in-scope merged
+    linked pull means Done, a live claim means Claimed, an open linked
+    pull means In review, otherwise Available: ``live`` holds the
+    ``(repo, number)`` keys with a live agent (None reads every claim
+    as live), so a stale Claimed card falls back to Done (merged pull),
+    In review (open pull) or Available, and a held card is never
     Claimed. Linked pulls resolve once
     per repo through the reader's ``pulls_index`` seam, capped by
     ``pulls_max_calls`` (None reads the ``drive.pulls_max_calls`` host
-    setting): only the open ones derive In review, while an unreadable
-    or capped listing rests the open cards with the cause and closed
-    cards still derive Done, and a rate-limited one halts the step
-    with an outage line. The sweep runs uncapped: both caps read as
-    unlimited and every drifted card is fixed in one run.
+    setting): the open ones derive In review and the in-scope merged
+    ones derive Done, scoped against the stored claim starts the way
+    the dispatch gate scopes them, while an unreadable or capped
+    listing rests the open cards with the cause and closed cards still
+    derive Done, and a rate-limited one halts the step with an outage
+    line. The sweep runs uncapped: both caps read as unlimited and
+    every drifted card is fixed in one run.
 
     Every poll also reconciles the board-drift verdicts in the store
     (``adopted`` and ``status_written`` name what this call fixed):
@@ -1023,7 +1131,7 @@ def sync_board_repo(
         uncapped=uncapped,
         store=store,
     )
-    status, pulls, pulls_error = _sync_board_status(
+    status, pulls, merged, pulls_error = _sync_board_status(
         store,
         reader,
         schema,
@@ -1045,6 +1153,7 @@ def sync_board_repo(
                 found,
                 pulls=pulls,
                 pulls_error=pulls_error,
+                merged=merged,
                 now=now,
                 complete=resume is None and page_after is None,
                 live=live,
