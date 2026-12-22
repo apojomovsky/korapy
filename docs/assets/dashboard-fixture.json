@@ -1,5 +1,5 @@
 {
- "schema_version": 17,
+ "schema_version": 18,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -590,6 +590,7 @@
   "held_attention": [],
   "merge_refusals": [],
   "ship_gave_up": [],
+  "ui_reviews": [],
   "items": []
  },
  "peek": {
