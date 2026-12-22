@@ -37,6 +37,7 @@ def moves_for(cards, **over):
         "claims": set(),
         "records": {},
         "pulls": set(),
+        "merged": set(),
         "now": T0,
     }
     params.update(over)
@@ -159,6 +160,55 @@ class StatusMovesTest(unittest.TestCase):
         moves, _ = moves_for([card(7, status="Available")], pulls={7})
         (move,) = moves
         self.assertEqual(move.want, "In review")
+
+    def test_merged_open_card_moves_to_done(self):
+        moves, _ = moves_for([card(7, status="Available")], merged={7})
+        (move,) = moves
+        self.assertEqual((move.kind, move.want, move.derived), ("set", "Done", "done"))
+
+    def test_merged_pull_beats_a_live_claim(self):
+        moves, _ = moves_for(
+            [card(7, status="Claimed")],
+            claims={(REPO, 7)},
+            pulls={7},
+            merged={7},
+        )
+        (move,) = moves
+        self.assertEqual(move.want, "Done")
+
+    def test_merged_pull_beats_an_open_pull(self):
+        moves, _ = moves_for([card(7, status="In review")], pulls={7}, merged={7})
+        (move,) = moves
+        self.assertEqual(move.want, "Done")
+
+    def test_open_card_rests_with_a_note_when_merged_is_unknown(self):
+        moves, notes = moves_for(
+            [card(7, status="Available")],
+            pulls=set(),
+            merged=None,
+            pulls_error="pulls lookup limited at 0 call(s)",
+        )
+        self.assertEqual(moves, ())
+        self.assertEqual(notes, (f"{REPO}#7: pulls lookup limited at 0 call(s)",))
+
+    def test_merged_card_needs_no_open_pull(self):
+        moves, notes = moves_for(
+            [card(7, state="open", status="Available")],
+            pulls=set(),
+            merged={7},
+        )
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(notes, ())
+
+    def test_open_card_rests_when_pulls_are_unknown_despite_merged(self):
+        moves, notes = moves_for(
+            [card(7, state="open", status="Available")],
+            pulls=None,
+            merged={7},
+            pulls_error="boom",
+        )
+        self.assertEqual(moves, ())
+        self.assertEqual(notes, (f"{REPO}#7: boom",))
 
     def test_live_claim_beats_an_open_pull(self):
         moves, _ = moves_for([card(7, status="In review")], claims={(REPO, 7)}, pulls={7})
@@ -403,13 +453,14 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(moves, ())
         self.assertEqual(self.store.drift_flags(), [])
 
-    def reconcile(self, cards, *, live=None, pulls=frozenset(), **over):
+    def reconcile(self, cards, *, live=None, pulls=frozenset(), merged=frozenset(), **over):
         params = {
             "open_cards": [],
             "present": {(card.repo, card.number) for card in cards},
             "names": dict(NAMES),
             "ids": dict(IDS),
             "pulls": set(pulls),
+            "merged": set(merged),
             "now": T0,
             "complete": True,
             "status_active": True,
@@ -442,6 +493,13 @@ class ReconcileTest(unittest.TestCase):
         moves, _ = self.reconcile([card(7, status="Claimed")], live=set())
         (move,) = moves
         self.assertEqual(move.want, "Available")
+        self.assertEqual(self.store.drift_flags(), [(REPO, 7, T0)])
+
+    def test_merged_open_card_with_a_gone_worker_moves_to_done(self):
+        self.seed(7, agent="agent-1")
+        moves, _ = self.reconcile([card(7, status="Claimed")], merged={7}, live=set())
+        (move,) = moves
+        self.assertEqual(move.want, "Done")
         self.assertEqual(self.store.drift_flags(), [(REPO, 7, T0)])
 
     def test_stale_claim_already_available_rests_and_clears_drift(self):
