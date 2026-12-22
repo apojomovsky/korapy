@@ -647,9 +647,12 @@ def sendback_fix_round(
     `followups` for the caller to file as follow-up tickets instead
     of sending them back. A record event with no fixable finding
     spends no round: an approving record is a noop (the ticket ships
-    with its follow-ups filed) while a blocking or otherwise
-    non-approving record raises `attention` (it needs a decision, not
-    a round). `previous_findings` carries the fixable findings the
+    through the existing gate, since `reviewrecord.fix_wanted` reads
+    False for it and `tickets.decide` stages it shipping, with its
+    findings left in the record for the coordinator to file as
+    issues) while a blocking or otherwise non-approving record raises
+    `attention` (it needs a decision, not a round).
+    `previous_findings` carries the fixable findings the
     last send-back resume delivered (what the worker was last asked
     to fix) and `earlier_findings` the ones the send-back before
     that delivered; when the current fixable findings repeat both
@@ -662,7 +665,11 @@ def sendback_fix_round(
     unfixable-only noop and both attentions) keep the input stage
     with action `none` and the reset base (no round spent) and call
     no seam, so persisting them moves nothing; moving the row to
-    `stuck` stays the caller's move, like the limit.
+    `stuck` stays the caller's move, like the limit. Filing
+    `followups` and threading the last two delivered asks into
+    `previous_findings` and `earlier_findings` are the caller's moves
+    too: nothing in the loop reads `outcome == "attention"` or
+    `.followups`, or passes the previous asks, yet.
 
     `resume_fn(repo, number, message)` is the existing worker-resume
     seam and `launch_fn(repo, number, message)` the existing fresh

@@ -500,7 +500,10 @@ def fix_wanted(record, threshold=DEFAULT_FIX_THRESHOLD) -> bool:
     fixable finding meets the threshold: lows alone are merge-ready
     and stay in the record for the coordinator to file as issues, and
     unfixable-only findings are merge-ready with the unfixable set
-    filed as follow-ups instead of a fix round.
+    filed as follow-ups instead of a fix round. A block naming no
+    fixable finding still wants a fix at this gate; the send-back
+    dispatch raises `attention` for that record instead of resuming
+    with nothing to say (see `drive.sendback_fix_round`).
     """
     if record is None:
         return False

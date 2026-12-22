@@ -562,6 +562,24 @@ class UnfixableSendbackTest(unittest.TestCase):
         self.assertIn("attention", result.reason)
         self.assertEqual(len(result.followups), 1)
 
+    def test_a_block_with_no_findings_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        record = dict(block_record(), findings=[])
+        result = sendback(
+            "in_review",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual(result.rounds, 0)
+        self.assertIn("attention", result.reason)
+        self.assertEqual(result.followups, ())
+
     def test_a_first_repeat_still_resumes_a_second_round(self):
         resume, launcher = FakeResume(), FakeLaunch()
         previous = [{"severity": "normal", "text": "missing test for the empty row"}]
