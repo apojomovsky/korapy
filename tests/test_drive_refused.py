@@ -308,6 +308,12 @@ class WaitingKindAgreementTest(unittest.TestCase):
                     f"waiting for a slot ({kind})", dashboard.describe_ticket(ticket) or ""
                 )
 
+    def test_docstring_names_every_refused_kind(self):
+        from korapy import starve
+
+        doc = dashboard.describe_ticket.__doc__ or ""
+        self.assertIn("(" + ", ".join(starve.REFUSED_KINDS) + ")", doc)
+
     def test_disk_marker_wins_over_share_and_load_markers(self):
         self.assertEqual(
             drive.refusal_kind(
