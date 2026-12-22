@@ -29,10 +29,10 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 17 in the tree (the fixture carries
-`schema_version` 17). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 18 in the tree (the fixture carries
+`schema_version` 18). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
-schema to 11; the TUI is built for API 1, schema 17, and every
+schema to 11; the TUI is built for API 1, schema 18, and every
 reference below to the per-agent status word assumes T0 has landed.
 Ticket 1402, the ledger Home prerequisite, adds the pipeline
 counts section and the parsed decision options, and bumps the schema
@@ -649,7 +649,7 @@ exactly these routes, all GET, all read-only:
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
 | `korapy snapshot --json` (subprocess, never HTTP) | every poll (default 5 s, section 2.2) | the one document Home formats |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 17 after T0) and compares with the pair it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 18 after T0) and compares with the pair it was built for |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
 | `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
@@ -923,7 +923,7 @@ The never-derive rule, enforced there:
   null `windows` is a failed reading, never an unreachable
   server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 17 in the tree) must deserialize into the model
+  (schema version 18 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
@@ -962,7 +962,7 @@ Schema change, detected two ways and handled before rendering:
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (API 1, schema 17 after
+   against the pair it was built for (API 1, schema 18 after
    T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
