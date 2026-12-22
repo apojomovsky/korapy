@@ -22,6 +22,12 @@ from korapy.github import gh
 #: One page of the PR list; the maximum the endpoint serves.
 PER_PAGE = 100
 
+#: Check-runs pages one `branch_checks` call reads before reporting
+#: incomplete. Past five full pages (500 runs) the head is
+#: pathological; the enumeration stops and reports the red keys seen
+#: so far with `complete` False, so a prefix never reads as settled.
+BRANCH_CHECK_RUNS_MAX_PAGES = 5
+
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[^/\s]+/[^/\s]+")
 
@@ -253,6 +259,102 @@ def _check_runs_green(payload, label):
     if red:
         return False
     return None if running else True
+
+
+def _branch_check_workflow(run):
+    """The workflow or app name of one check run (pure).
+
+    The provider app's slug, else its name; anything else reads as
+    `"check"`. Lenient on purpose: this names the row, never the
+    verdict, so a missing app never fails the enumeration.
+    """
+    app = run.get("app")
+    if isinstance(app, dict):
+        for key in ("slug", "name"):
+            value = app.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return "check"
+
+
+def _branch_check_stamp(text, label):
+    """Epoch seconds of one completion stamp, else None (pure).
+
+    Null reads as still running and sorts below any timestamp, so a
+    running rerun never wins over a completed entry under one key. A
+    non-null stamp must parse (fail closed); a naive stamp reads as
+    UTC, like every other provider stamp.
+    """
+    import datetime
+
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        raise _shape(f"check run on {label} has an unusable completed_at {text!r}")
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        moment = datetime.datetime.fromisoformat(candidate)
+    except ValueError:
+        raise _shape(f"check run on {label} has an unusable completed_at {text!r}") from None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    try:
+        return moment.timestamp()
+    except (OverflowError, OSError, ValueError):
+        raise _shape(f"check run on {label} has an unusable completed_at {text!r}") from None
+
+
+def _parse_branch_check(run, repo, label):
+    """One check-runs entry to its dedupe key and ordering facts (pure).
+
+    Returns `(key, order, entry, red)`: `key` is `(workflow, check)`,
+    `order` is `(has stamp, stamp, run id)` with a missing stamp
+    below any timestamp so page order never decides, `entry` the
+    `BranchCheck`, and `red` whether it is a completed failure. A
+    completed run needs a string conclusion outside the green set and
+    a parsable stamp; a running run carries neither. Anything
+    malformed is `ForgeError`, never a guess.
+    """
+    if not isinstance(run, dict):
+        raise _shape(f"check run on {label} is not an object")
+    status = run.get("status")
+    if not isinstance(status, str):
+        raise _shape(f"check run on {label} has no status")
+    if status != "completed" and status not in _IN_FLIGHT_STATUSES:
+        raise _shape(f"check run on {label} has an unusable status {status!r}")
+    check_id = run.get("id")
+    if isinstance(check_id, bool) or not isinstance(check_id, int):
+        raise _shape(f"check run on {label} has no run id")
+    head_sha = run.get("head_sha")
+    _sha(head_sha, f"check run on {label} head")
+    name = run.get("name")
+    if not isinstance(name, str) or not name:
+        raise _shape(f"check run on {label} has no check name")
+    url = run.get("html_url")
+    if not isinstance(url, str) or not url:
+        raise _shape(f"check run on {label} has no run url")
+    if status == "completed":
+        conclusion = run.get("conclusion")
+        if not isinstance(conclusion, str):
+            raise _shape(f"check run on {label} has no conclusion")
+        stamp = _branch_check_stamp(run.get("completed_at"), label)
+        if stamp is None:
+            raise _shape(f"completed check run on {label} has no completion stamp")
+        red = conclusion not in _GREEN_CONCLUSIONS
+    else:
+        conclusion, stamp, red = None, None, False
+    workflow = _branch_check_workflow(run)
+    entry = forge.BranchCheck(
+        repo=repo,
+        head_sha=head_sha,
+        workflow=workflow,
+        check=name,
+        conclusion=conclusion,
+        run_url=url,
+        run_id=check_id,
+        completed_at=run.get("completed_at"),
+    )
+    return (workflow, name), (stamp is not None, stamp or 0.0, check_id), entry, red
 
 
 def _merge_sha(payload, number, state):
@@ -508,6 +610,51 @@ def _parse_changed_file(item, number):
     if not isinstance(name, str) or not name:
         raise _shape(f"PR {number} changed file has no filename: {item!r}")
     return name
+
+
+def _default_ref(run, repo):
+    """The quoted default-branch ref of ``repo`` (one resolver).
+
+    The gate and the per-job enumeration both resolve through it,
+    so their listings never diverge by resolution, only by read
+    time. Raises ``ForgeError``, never a guess.
+    """
+    if not _REPO.fullmatch(repo or ""):
+        raise forge.ForgeError(f"unusable forge repo {repo!r}")
+    owner, name = repo.split("/", 1)
+    try:
+        branch = gh.default_branch(owner, name, gh_run=run)
+    except Exception as err:
+        raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
+    if not branch:
+        raise forge.ForgeError(f"unusable default branch for {repo}")
+    return quote(branch, safe="")
+
+
+def _check_runs_payload(get, repo, ref, page):
+    """One validated check-runs page for the default-branch head.
+
+    The one shared page-reader the gate verdict and the per-job
+    enumeration both page through (doc 35, section 8, T1): fetching
+    and shape-checking live here, so a malformed page fails both
+    readers the same way. Returns the payload dict; the red verdict
+    (any completed non-green run) and the per-key failed rows derive
+    from it separately, and agree on a complete listing by design.
+    """
+    try:
+        payload = json.loads(
+            get(f"repos/{repo}/commits/{ref}/check-runs?per_page={PER_PAGE}&page={page}")
+        )
+    except forge.ForgeError:
+        raise
+    except Exception as err:
+        raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
+    if not isinstance(payload, dict):
+        raise _shape(f"check runs on {repo} are not an object")
+    runs = payload.get("check_runs")
+    if not isinstance(runs, list):
+        raise _shape(f"check runs on {repo} are not a list")
+    return payload
 
 
 class GithubForge:
@@ -909,16 +1056,7 @@ class GithubForge:
         unknown state or an unusable page is ``ForgeError``, never a
         guess.
         """
-        if not _REPO.fullmatch(repo or ""):
-            raise forge.ForgeError(f"unusable forge repo {repo!r}")
-        owner, name = repo.split("/", 1)
-        try:
-            branch = gh.default_branch(owner, name, gh_run=self._run)
-        except Exception as err:
-            raise forge.ForgeError(f"forge unreachable for {repo}: {err}") from err
-        if not branch:
-            raise forge.ForgeError(f"unusable default branch for {repo}")
-        ref = quote(branch, safe="")
+        ref = _default_ref(self._run, repo)
         try:
             payload = json.loads(self._get(f"repos/{repo}/commits/{ref}/status"))
         except forge.ForgeError:
@@ -951,16 +1089,7 @@ class GithubForge:
         seen = 0
         running = False
         while True:
-            try:
-                payload = json.loads(
-                    self._get(
-                        f"repos/{repo}/commits/{ref}/check-runs?per_page={PER_PAGE}&page={page}"
-                    )
-                )
-            except forge.ForgeError:
-                raise
-            except Exception as err:
-                raise forge.ForgeError(f"unusable branch check runs for {repo}: {err}") from err
+            payload = _check_runs_payload(self._get, repo, ref, page)
             verdict = _check_runs_green(payload, repo)
             if verdict is False:
                 return False
@@ -972,6 +1101,47 @@ class GithubForge:
                     return None
                 return forge.RUNNING if running else True
             page += 1
+
+    def branch_checks(self, repo: str) -> forge.BranchChecks:
+        """The failed checks on the default-branch head, deduped per job.
+
+        Resolves the default branch through the repo object (one read
+        per call), then pages the head's check-runs listing through
+        the shared page-reader to a short page (past
+        ``BRANCH_CHECK_RUNS_MAX_PAGES`` full pages it stops with
+        ``complete`` False). Every entry is validated before any
+        red verdict, so the reading never depends on entry order;
+        entries dedupe by ``(workflow, check)`` with any completed
+        failure beating green and running entries (latest failure
+        wins by greatest ``completed_at``, tie-break the greater run
+        id), so the enumeration agrees with ``default_branch_green``
+        on a complete listing: empty with ``complete`` True means no
+        completed failure, and a red verdict then is a status-red
+        head. Only completed failures list; a malformed page is
+        ``ForgeError``, never a guess.
+        """
+        ref = _default_ref(self._run, repo)
+        best: dict[tuple[str, str], tuple[tuple[bool, float, int], forge.BranchCheck, bool]] = {}
+        complete = True
+        page = 1
+        while True:
+            payload = _check_runs_payload(self._get, repo, ref, page)
+            for run in payload["check_runs"]:
+                key, order, entry, red = _parse_branch_check(run, repo, repo)
+                prev = best.get(key)
+                if prev is None or (red, order) > (prev[2], prev[0]):
+                    best[key] = (order, entry, red)
+            if len(payload["check_runs"]) < PER_PAGE:
+                break
+            if page >= BRANCH_CHECK_RUNS_MAX_PAGES:
+                complete = False
+                break
+            page += 1
+        failed = sorted(
+            (entry for _, entry, red in best.values() if red),
+            key=lambda entry: (entry.workflow, entry.check, entry.run_id),
+        )
+        return forge.BranchChecks(checks=tuple(failed), complete=complete)
 
     def linked_issues(self, body: str) -> list[int]:
         """Ticket numbers a PR body links: closes first, then refs. Pure.

@@ -89,6 +89,49 @@ class PullRequest(NamedTuple):
     merge_state: str = ""
 
 
+class BranchCheck(NamedTuple):
+    """One failed check on a default-branch head, as plain data.
+
+    The per-job identity behind the wake's `branch-red` signal:
+    `workflow` names the workflow or app that ran the check (the
+    provider's app slug, so the same check name under different apps
+    never collapses to one key), `check` the check name,
+    `conclusion` the completed conclusion (`failure`, `timed_out`,
+    ...; None while still running, which never lists), `head_sha`
+    the head the run tested, `run_url` the run's page, `run_id` the
+    provider run id, and `completed_at` the raw completion stamp
+    (None while still running). Only completed failures are returned.
+    """
+
+    repo: str  # "owner/name" as the forge names it
+    head_sha: str
+    workflow: str
+    check: str
+    conclusion: str | None
+    run_url: str
+    run_id: int
+    completed_at: str | None
+
+
+class BranchChecks(NamedTuple):
+    """The failed checks of one default-branch head, as plain data.
+
+    `checks` holds one entry per failed check: entries dedupe by
+    `(workflow, check)` with any completed failure winning, so the
+    rows agree with `default_branch_green` on what read red (a
+    failed attempt lists beside its in-flight rerun and beside its
+    passed rerun alike); an empty `checks` on a complete listing
+    means no completed failure, so a red verdict then is a
+    status-red head. `complete` reports whether every page was read
+    (a truncated listing reports its red keys seen so far with
+    `complete` False, the same fail-closed shape as
+    `pulls_index.complete`, so a prefix never reads as settled).
+    """
+
+    checks: tuple[BranchCheck, ...]
+    complete: bool
+
+
 class ReviewThreads(NamedTuple):
     """One PR's review threads and review decision, as plain data.
 
@@ -226,6 +269,21 @@ class Forge(Protocol):
         a status nor a check run on the head), which is neither green
         nor red. The head alone decides: earlier commits are never
         consulted. Only the adapters know provider shapes."""
+        ...
+
+    def branch_checks(self, repo: str) -> BranchChecks:
+        """The failed checks on ``repo``'s default-branch head.
+
+        The per-job identity behind ``default_branch_green``'s red:
+        one entry per failed check with its workflow or app name,
+        check name, head SHA, run URL and conclusion, deduped by
+        ``(workflow, check)`` with any completed failure winning, so
+        the rows agree with the red verdict on a complete listing (an
+        empty complete listing means the red came from the combined
+        status). ``complete`` is False past the page bound, with the
+        red keys seen so far, so a prefix never reads as settled.
+        Raises ``ForgeError`` when the forge is unreachable or answers
+        something unusable. Only the adapters know provider shapes."""
         ...
 
     def merge(self, repo: str, number: int, *, head_sha: str, method: str) -> str:
