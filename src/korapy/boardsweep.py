@@ -106,7 +106,7 @@ def _want_name(names, option_id, derived):
 
 
 def status_moves(
-    cards, *, names, ids, claims, records, pulls, pulls_error="", now, held=None
+    cards, *, names, ids, claims, records, pulls, pulls_error="", now, held=None, merged=None
 ) -> tuple:
     """``(moves, notes)`` for the cards on the board. Pure.
 
@@ -115,12 +115,16 @@ def status_moves(
     unchanged) rests, as does a card already at its derived value.
     Open cards rest with one note each when the pulls listing is
     unknown, the way the pass rests them; closed cards derive Done
-    with no pulls. ``names`` maps live display names to option ids,
+    with no pulls. An in-scope merged linked pull derives Done while
+    the issue stays open, scoped the way the dispatch gate scopes it
+    by the caller. ``names`` maps live display names to option ids,
     ``ids`` derived keys to option ids, ``claims`` holds live-claimed
     ``(repo, number)`` keys (dead claims read as unclaimed, so the
-    caller filters them out), ``records`` the last-set records.
-    ``held`` holds the keys the maintainer holds: a held card is
-    never Claimed, so it derives In review (open pull) or Available.
+    caller filters them out), ``records`` the last-set records,
+    ``merged`` the issue numbers holding an in-scope merged linked
+    pull (None reads as unknown, like ``pulls``). ``held`` holds the
+    keys the maintainer holds: a held card is never Claimed, so it
+    derives Done (merged pull), In review (open pull) or Available.
     """
     held_keys = set(held) if held is not None else set()
     moves: list = []
@@ -129,13 +133,21 @@ def status_moves(
         key = (card.repo, card.number)
         if card.state == "closed":
             has_open_pull = False
-        elif pulls is None:
+            has_merged_pull = False
+        elif pulls is None or merged is None:
             notes.append(f"{card.repo}#{card.number}: {pulls_error}")
             continue
         else:
             has_open_pull = card.number in pulls
+            has_merged_pull = card.number in merged
         claimed = key in claims
-        derived = boardstatus.derive(card.state, has_open_pull, claimed, held=key in held_keys)
+        derived = boardstatus.derive(
+            card.state,
+            has_open_pull,
+            claimed,
+            held=key in held_keys,
+            has_merged_pull=has_merged_pull,
+        )
         current = names.get(card.status) if card.status else ""
         action, payload = boardstatus.decide(current, records.get(key), derived, ids)
         if action != "write":
@@ -320,6 +332,7 @@ def reconcile(
     ids,
     pulls,
     pulls_error="",
+    merged=None,
     now,
     complete,
     status_active,
@@ -338,13 +351,13 @@ def reconcile(
     cards when the status step is inactive (an unmapped project cannot
     drift). Only live claims derive Claimed: ``live`` holds the
     ``(repo, number)`` keys with a live agent (None reads every
-    claim as live), so a stale Claimed card drifts back to Available
-    or In review. ``held`` holds the keys the maintainer holds: a
-    held card is never Claimed. A failed poll never reaches here, so
-    nothing is recorded on partial knowledge. The first sighting
-    wins: a card that stays drifted keeps its original ``since``,
-    seeded from the card's last change, so the recorded age agrees
-    with the plan's drift age.
+    claim as live), so a stale Claimed card drifts back to Done
+    (merged pull), Available or In review. ``held`` holds the keys the
+    maintainer holds: a held card is never Claimed. A failed poll never
+    reaches here, so nothing is recorded on partial knowledge. The
+    first sighting wins: a card that stays drifted keeps its original
+    ``since``, seeded from the card's last change, so the recorded age
+    agrees with the plan's drift age.
     """
     claims = set()
     records = {}
@@ -364,6 +377,7 @@ def reconcile(
             records=records,
             pulls=pulls,
             pulls_error=pulls_error,
+            merged=merged,
             now=now,
             held=held,
         )
