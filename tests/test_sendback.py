@@ -541,6 +541,7 @@ class UnfixableSendbackTest(unittest.TestCase):
         self.assertEqual(result.outcome, "noop")
         self.assertEqual(resume.calls, [])
         self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
         self.assertEqual(result.rounds, 0)
         self.assertEqual(len(result.followups), 1)
 
@@ -556,11 +557,12 @@ class UnfixableSendbackTest(unittest.TestCase):
         self.assertEqual(result.outcome, "attention")
         self.assertEqual(resume.calls, [])
         self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
         self.assertEqual(result.rounds, 0)
         self.assertIn("attention", result.reason)
         self.assertEqual(len(result.followups), 1)
 
-    def test_a_repeated_unchanged_finding_raises_attention(self):
+    def test_a_first_repeat_still_resumes_a_second_round(self):
         resume, launcher = FakeResume(), FakeLaunch()
         previous = [{"severity": "normal", "text": "missing test for the empty row"}]
         record = dict(
@@ -575,9 +577,51 @@ class UnfixableSendbackTest(unittest.TestCase):
             record=record,
             previous_findings=previous,
         )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_a_repeat_after_a_changed_ask_still_resumes(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        earlier = [{"severity": "normal", "text": "missing test for the merged row"}]
+        previous = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the empty row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=previous,
+            earlier_findings=earlier,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_a_twice_repeated_unchanged_finding_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        ask = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the empty row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=ask,
+            earlier_findings=ask,
+        )
         self.assertEqual(result.outcome, "attention")
         self.assertEqual(resume.calls, [])
         self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("sent_back", "none"))
         self.assertEqual(result.rounds, 0)
         self.assertIn("attention", result.reason)
 

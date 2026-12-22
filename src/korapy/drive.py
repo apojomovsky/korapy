@@ -567,9 +567,9 @@ class Sendback:
     round launched), `"refused"` (held, past the restart budget, a
     failed launch, an empty payload, or an unusable counter or
     impossible event, with the reason naming why), `"attention"` (the
-    record asks for no fixable work, or repeats the last round's ask
-    unchanged: no seam is called and the caller routes the ticket to
-    the maintainer instead of spending another round), or `"noop"`
+    record asks for no fixable work, or repeats the last two rounds'
+    ask unchanged: no seam is called and the caller routes the ticket
+    to the maintainer instead of spending another round), or `"noop"`
     (no fix-round event, or an approving record with no fixable work,
     so no seam was called). `message` is the resume text sent (""
     for a noop or attention); `reason` names a refusal or the
@@ -624,6 +624,7 @@ def sendback_fix_round(
     local_dirty=False,
     last_reason="",
     previous_findings=(),
+    earlier_findings=(),
 ) -> Sendback:
     """Order one send-back fix round through the resume seam. Pure dispatch.
 
@@ -650,13 +651,18 @@ def sendback_fix_round(
     non-approving record raises `attention` (it needs a decision, not
     a round). `previous_findings` carries the fixable findings the
     last send-back resume delivered (what the worker was last asked
-    to fix); when the current fixable findings repeat that ask
-    unchanged, the step raises `attention` instead of sending the
-    same findings back a second time, so a finding the worker cannot
-    satisfy stops the loop early instead of spending the remaining
-    rounds. Both attention returns keep the reset base (no round
-    spent) and call no seam; moving the row to `stuck` stays the
-    caller's move, like the limit.
+    to fix) and `earlier_findings` the ones the send-back before
+    that delivered; when the current fixable findings repeat both
+    asks unchanged, the step raises `attention` instead of sending
+    the same findings back a third time, so a finding the worker
+    cannot satisfy stops the loop early after two send-backs
+    instead of spending the remaining rounds. A single repeat still
+    resumes: one unchanged re-review spends its round, and only the
+    second consecutive repeat raises. All three early returns (the
+    unfixable-only noop and both attentions) keep the input stage
+    with action `none` and the reset base (no round spent) and call
+    no seam, so persisting them moves nothing; moving the row to
+    `stuck` stays the caller's move, like the limit.
 
     `resume_fn(repo, number, message)` is the existing worker-resume
     seam and `launch_fn(repo, number, message)` the existing fresh
@@ -749,8 +755,8 @@ def sendback_fix_round(
                 return Sendback(
                     repo=repo,
                     number=number,
-                    stage=new_stage,
-                    action=action,
+                    stage=stage,
+                    action="none",
                     head=observed_head,
                     rounds=base,
                     limit_fired=base > max_fix_rounds,
@@ -763,8 +769,8 @@ def sendback_fix_round(
             return Sendback(
                 repo=repo,
                 number=number,
-                stage=new_stage,
-                action=action,
+                stage=stage,
+                action="none",
                 head=observed_head,
                 rounds=base,
                 limit_fired=base > max_fix_rounds,
@@ -777,12 +783,17 @@ def sendback_fix_round(
                 ),
                 followups=followups,
             )
-        if previous_findings and reviewrecord.same_fixable_findings(previous_findings, fixable):
+        if (
+            previous_findings
+            and earlier_findings
+            and reviewrecord.same_fixable_findings(previous_findings, fixable)
+            and reviewrecord.same_fixable_findings(earlier_findings, fixable)
+        ):
             return Sendback(
                 repo=repo,
                 number=number,
-                stage=new_stage,
-                action=action,
+                stage=stage,
+                action="none",
                 head=observed_head,
                 rounds=base,
                 limit_fired=base > max_fix_rounds,
@@ -790,7 +801,7 @@ def sendback_fix_round(
                 stamps=tuple(stamps or ()),
                 message="",
                 reason=(
-                    f"{repo}#{number}: the review repeats the last round's findings "
+                    f"{repo}#{number}: the review repeats the last two rounds' findings "
                     "unchanged; raising to attention instead of another fix round"
                 ),
                 followups=followups,
