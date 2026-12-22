@@ -19,6 +19,7 @@ tests inject plain rows and temp dirs, never the host state.
 import json
 import os
 import re
+import tempfile
 import time
 
 from korapy import paths, reviewrecord
@@ -140,9 +141,11 @@ def write_record(repo, number, head, env=None, now=None):
     The file carries the ticket, the full head and the stamp as
     JSON. Recording the same head twice is a no-op returning the
     path (first write wins, like a review record); a new head
-    writes a new file, and the old one stays as audit. Raises
-    ValueError on an unusable repo, number or head, OSError when
-    the state dir cannot take the record.
+    writes a new file, and the old one stays as audit. The file is
+    published with an exclusive link, so two concurrent writers for
+    one head keep the first write. Raises ValueError on an unusable
+    repo, number or head, OSError when the state dir cannot take
+    the record.
     """
     target = record_path(repo, number, head, env)
     if os.path.exists(target):
@@ -158,7 +161,21 @@ def write_record(repo, number, head, env=None, now=None):
         "at": moment,
     }
     paths.ensure_dir(os.path.dirname(target))
-    paths.atomic_write_text(target, json.dumps(payload, sort_keys=True) + "\n")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".ui-review.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, target)
+        except FileExistsError:
+            return target
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
     return target
 
 
