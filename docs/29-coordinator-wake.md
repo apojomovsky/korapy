@@ -139,9 +139,11 @@ carrying its source and age (implemented in `wake.py`):
    (default 7200 seconds): a claimed ticket reads as attended even
    with no registry row for its worker.
 10. A default branch reading red, with no age limit: a failed job in
-    a run still in progress counts as red (doc 35, section 1). The
-    row names the repository and stamps the read itself fresh;
-    per-job identity waits on the check-runs enumeration (doc 35,
+    a run still in progress counts as red (doc 35, section 1). Each
+    row names the failing job (its workflow or app, check, head SHA,
+    run URL and conclusion) and stamps the read itself fresh; a red
+    head with no failing job enumerated still names the repository,
+    and a truncated enumeration reports itself unreadable (doc 35,
     section 8, T1).
 11. A ticket waiting on the maintainer's decision past
     `coord.decision_wait_s` (default 86400 seconds).
