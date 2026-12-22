@@ -1284,6 +1284,65 @@ def run_no_checks_repair(
     }
 
 
+def clean_pr_review_holdup(row, pr, *, operators, record) -> str | None:
+    """Why a read pull request gets no reviewer, or None when due. Pure.
+
+    The one resolver for clean-review readiness: `clean_pr_review_due`
+    is true exactly when this returns None, so the skip lines and the
+    review decision never disagree. Each reason names the blocking fact
+    (the holder, the fork, the outside author, the failing checks, the
+    reviewed head) so the pass log shows the cause without reading the
+    code. The caller pre-filters the pulls shape before spending a
+    forge read; this rechecks it, so the two cannot disagree.
+    """
+    if row is None or pr is None:
+        return "no linked pull read"
+    if getattr(row, "state", "") != "open" or bool(getattr(row, "external", False)):
+        return "ticket is not open"
+    if iface.RESEARCH in (getattr(row, "labels", None) or ()):
+        return "research tickets never take a reviewer"
+    holder = getattr(row, "agent", "") or ""
+    if holder:
+        return f"worker `{holder}` still holds the claim, review waits for release"
+    pulls = getattr(row, "pulls", ())
+    if pulls is None:
+        return "linked pulls unreadable"
+    try:
+        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+    except TypeError:
+        return "linked pulls unreadable"
+    if len(opened) != 1:
+        return "needs exactly one open linked pull"
+    try:
+        pr_number = int(getattr(pr, "number", 0))
+        opened_number = int(getattr(opened[0], "number", 0))
+    except (TypeError, ValueError):
+        return "linked pull number unreadable"
+    if pr_number != opened_number:
+        return "linked pull number changed under the pass"
+    if getattr(pr, "state", "") != forge.OPEN:
+        return f"pull #{pr_number} is not open"
+    author = str(getattr(pr, "author", "") or "")
+    if board.is_external(author, operators, getattr(pr, "from_fork", False)):
+        if getattr(pr, "from_fork", False):
+            return f"pull #{pr_number} is from a fork, never reviewed"
+        return f"pull #{pr_number} author `{author or 'unknown'}` is outside the maintainers"
+    checks = getattr(pr, "checks_state", "")
+    if checks != "passing":
+        return f"pull #{pr_number} checks are {checks or 'unknown'}, waiting for green"
+    head = str(getattr(pr, "head_sha", "") or "").strip().lower()
+    if not head:
+        return f"pull #{pr_number} has no head commit"
+    base = str(getattr(pr, "base_sha", "") or "").strip().lower()
+    if not base or base == head:
+        return f"pull #{pr_number} is empty, nothing to review"
+    if isinstance(record, dict):
+        commit = str(record.get("commit") or "").strip().lower()
+        if commit and commit == head:
+            return f"pull #{pr_number} already reviewed at {commit[:12]}, merge-ready"
+    return None
+
+
 def clean_pr_review_due(row, pr, *, operators, record) -> bool:
     """Whether an unclaimed clean pull request needs a reviewer. Pure.
 
@@ -1299,48 +1358,7 @@ def clean_pr_review_due(row, pr, *, operators, record) -> bool:
     forks, outside work, red or empty heads, research tickets, or
     reviewed heads again.
     """
-    if row is None or pr is None:
-        return False
-    if getattr(row, "state", "") != "open" or bool(getattr(row, "external", False)):
-        return False
-    if iface.RESEARCH in (getattr(row, "labels", None) or ()):
-        return False
-    if getattr(row, "agent", ""):
-        return False
-    pulls = getattr(row, "pulls", ())
-    if pulls is None:
-        return False
-    try:
-        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
-    except TypeError:
-        return False
-    if len(opened) != 1:
-        return False
-    try:
-        pr_number = int(getattr(pr, "number", 0))
-        opened_number = int(getattr(opened[0], "number", 0))
-    except (TypeError, ValueError):
-        return False
-    if pr_number != opened_number:
-        return False
-    if getattr(pr, "state", "") != forge.OPEN:
-        return False
-    author = str(getattr(pr, "author", "") or "")
-    if board.is_external(author, operators, getattr(pr, "from_fork", False)):
-        return False
-    if getattr(pr, "checks_state", "") != "passing":
-        return False
-    head = str(getattr(pr, "head_sha", "") or "").strip().lower()
-    if not head:
-        return False
-    base = str(getattr(pr, "base_sha", "") or "").strip().lower()
-    if not base or base == head:
-        return False
-    if isinstance(record, dict):
-        commit = str(record.get("commit") or "").strip().lower()
-        if commit and commit == head:
-            return False
-    return True
+    return clean_pr_review_holdup(row, pr, operators=operators, record=record) is None
 
 
 def _clean_hold_refusal(read_labels, row, *, label) -> str | None:
@@ -1453,10 +1471,14 @@ def run_clean_pr_reviews(
     tickets exactly as the gate does: each ticket judges against its
     own project's label from the one `hold_labels_for` resolver, a
     project whose entries disagree is skipped loudly, and without the
-    seam only the ticket's own labels judge; a `needs-decision` label
-    refuses the same way, and `quota_for` with `ledger` refuses
-    projects whose quota gate is shut, so this path never launches past
-    the refusals a normal review takeover meets. `held_worktrees` maps
+    seam only the ticket's own labels judge; `quota_for` with `ledger`
+    refuses projects whose quota gate is shut, so this path never
+    launches past the refusals a normal review takeover meets. A
+    `needs-decision` label refuses the same way unless the pull is
+    otherwise due: a stuck ticket whose open pull is clean, green and
+    unreviewed gets a reviewer anyway, since the review is the missing
+    piece; any other skipped ticket logs the blocking reason, so the
+    cause reads off the log without reading the code. `held_worktrees` maps
     `(repo, number)` to the live unit holding the worktree, resolved
     exactly as the gate resolves it; a held row is skipped like the
     gate skips it. Each due ticket claims a fresh reviewer id and
@@ -1505,17 +1527,7 @@ def run_clean_pr_reviews(
         row = table.get(key)
         if row is None or getattr(row, "state", "") != "open":
             continue
-        if getattr(row, "agent", ""):
-            continue
         if getattr(row, "external", False):
-            continue
-        if iface.NEEDS_DECISION in (getattr(row, "labels", None) or ()):
-            if err is not None:
-                print(
-                    f"korapy drive: clean review {repo}#{number}: carries "
-                    f"{iface.NEEDS_DECISION}, waiting on the maintainer, never started",
-                    file=err,
-                )
             continue
         if project in disagreed:
             if err is not None:
@@ -1550,16 +1562,48 @@ def run_clean_pr_reviews(
             continue
         pulls = getattr(row, "pulls", ())
         if pulls is None:
+            if err is not None:
+                cause = getattr(row, "pulls_error", "") or ""
+                detail = f" ({cause})" if cause else ""
+                print(
+                    f"korapy drive: clean review {repo}#{number}: linked pulls unreadable{detail}",
+                    file=err,
+                )
             continue
         try:
             opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
         except TypeError:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: linked pulls unreadable",
+                    file=err,
+                )
             continue
         if len(opened) != 1:
+            if opened and err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: "
+                    f"{len(opened)} open linked pulls, need exactly one",
+                    file=err,
+                )
             continue
         try:
             pr_number = int(getattr(opened[0], "number", 0))
         except (TypeError, ValueError):
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: linked pull number unreadable",
+                    file=err,
+                )
+            continue
+        claimer = getattr(row, "agent", "") or ""
+        if claimer:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: worker `{claimer}` "
+                    "still holds the claim, review waits for release",
+                    file=err,
+                )
             continue
         if cap is not None and calls >= cap:
             limited = True
@@ -1576,8 +1620,22 @@ def run_clean_pr_reviews(
             continue
         ops = list(mirror._ops_for(operators, repo))
         record = (reviews or {}).get(key)
-        if not clean_pr_review_due(row, pr, operators=ops, record=record):
+        holdup = clean_pr_review_holdup(row, pr, operators=ops, record=record)
+        if holdup is not None:
+            if err is not None:
+                line = f"korapy drive: clean review {repo}#{number}: {holdup}"
+                if iface.NEEDS_DECISION in (getattr(row, "labels", None) or ()):
+                    line += f"; carries {iface.NEEDS_DECISION}, waiting on the maintainer"
+                print(line, file=err)
             continue
+        if iface.NEEDS_DECISION in (getattr(row, "labels", None) or ()):
+            if out is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: carries "
+                    f"{iface.NEEDS_DECISION} but the pull is due for review, "
+                    "reviewing anyway",
+                    file=out,
+                )
         try:
             agent = mint_agent(repo, number, host=host, now=moment)
             claimed = store.claim(repo, number, agent, host, now=moment)
@@ -5283,7 +5341,10 @@ def _gate_all(
     project wants, then only the fetchable ones (open, unheld or
     managed-held, and in a repository the pass drives) plus every open
     managed-claimed row the pass drives (for the stale-claim recovery,
-    so a dead claim no policy wants still lists its pulls) trigger one
+    so a dead claim no policy wants still lists its pulls) plus every
+    open unclaimed needs-decision row the pass drives (for the clean
+    review of stuck tickets, so a released stuck row no policy wants
+    still lists its pulls) trigger one
     listing per repository; with none to check the tracker is never
     contacted. A pass that hits the cap
     prints "pulls lookup limited" and refuses the unchecked starts,
@@ -5464,6 +5525,16 @@ def _gate_all(
                 if not is_managed_agent(getattr(stale_row, "agent", "")):
                     continue
                 fetch_keys.add(key)
+        for key, stuck_row in pre_by_key.items():
+            if key[0] not in union:
+                continue
+            if stuck_row.state != "open" or stuck_row.external:
+                continue
+            if getattr(stuck_row, "agent", ""):
+                continue
+            if iface.NEEDS_DECISION not in (getattr(stuck_row, "labels", None) or ()):
+                continue
+            fetch_keys.add(key)
         if fetch_keys:
             if pulls_max_calls is None:
                 try:
@@ -14613,6 +14684,11 @@ def _launching_pass_body(
             pulls_errors=pull_errors,
             claims_by_key=claims_by_key,
         )
+        for key in clean_rows:
+            if key not in clean_projects:
+                owner = driving_project(driven, key[0])
+                if owner:
+                    clean_projects[key] = owner
         clean_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
         clean_outcome = run_clean_pr_reviews(
             rows_by_key=clean_rows,
