@@ -2040,4 +2040,16 @@ mod tests {
             "Snapshot read failed (korapy not found on PATH); retrying in 5 s."
         );
     }
+
+    #[test]
+    fn the_refused_for_rule_is_one_resolver() {
+        assert_eq!(refused_for(None), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(f64::NAN)), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(f64::INFINITY)), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(-1.0)), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(0.0)), RefusedFor::JustNow);
+        assert_eq!(refused_for(Some(4.4)), RefusedFor::JustNow);
+        assert_eq!(refused_for(Some(4.6)), RefusedFor::Secs(5));
+        assert_eq!(refused_for(Some(7200.0)), RefusedFor::Secs(7200));
+    }
 }
