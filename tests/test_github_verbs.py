@@ -859,7 +859,8 @@ class NoGhProofTest(unittest.TestCase):
     def verbs_source(cls):
         import korapy.githubcli as verbs
 
-        return open(verbs.__file__, encoding="utf-8").read()
+        with open(verbs.__file__, encoding="utf-8") as handle:
+            return handle.read()
 
     def test_no_verb_imports_the_gh_adapter(self):
         tree = ast.parse(self.verbs_source())

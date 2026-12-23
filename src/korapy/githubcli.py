@@ -482,8 +482,12 @@ def _pr_from_payload(repo, number, payload):
     """A cached payload back as a pull request, or None (read live).
 
     Anything short of the full shape is a miss, never a guess: the
-    caller then reads live and overwrites the entry.
+    caller then reads live and overwrites the entry. Case variants of
+    one repository share the entry, and the request keeps the provider's
+    own spelling, as a live read does.
     """
+    from korapy import paths
+
     if not isinstance(payload, dict):
         return None
     if not set(_PR_FIELDS) <= set(payload):
@@ -498,7 +502,8 @@ def _pr_from_payload(repo, number, payload):
         if (
             isinstance(payload["number"], bool)
             or payload["number"] != number
-            or payload["repo"] != repo
+            or not isinstance(payload["repo"], str)
+            or paths.fold_repo(payload["repo"]) != paths.fold_repo(repo)
         ):
             return None
         if not isinstance(labels, list) or any(not isinstance(name, str) for name in labels):

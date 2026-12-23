@@ -239,6 +239,15 @@ def github_budget_path(env=None):
 REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
+def fold_repo(repo: str) -> str:
+    """`owner/name` folded for a key or a comparison, never for a call.
+
+    Lookups ignore case, so case variants name one repository: the
+    merge lock and the read cache key on this.
+    """
+    return repo.lower()
+
+
 def plain_repo_name(repo):
     """True for a plain repository name: one path part, not a `.git` name.
 

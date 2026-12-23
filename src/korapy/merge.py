@@ -194,7 +194,8 @@ def lock_path(repo: str) -> str:
     spelling is lowercased, so case variants of one repository share
     one lock file instead of merging twice.
     """
-    return os.path.join(paths.state_dir(), MERGES_DIRNAME, repo.lower().replace("/", "+") + ".lock")
+    name = paths.fold_repo(repo).replace("/", "+") + ".lock"
+    return os.path.join(paths.state_dir(), MERGES_DIRNAME, name)
 
 
 #: The lock seam: production locks with fcntl; tests assign fakes.

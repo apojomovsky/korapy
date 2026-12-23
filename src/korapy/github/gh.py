@@ -741,6 +741,13 @@ def retry_after_s(text: str) -> float:
     return float(match.group(1)) if match else GRAPHQL_COOLDOWN_S
 
 
+def _state_number(value) -> float:
+    """One pacer state value as a float; a boolean is corrupt, never 1."""
+    if isinstance(value, bool):
+        raise TypeError(f"not a number: {value!r}")
+    return float(value)
+
+
 class GraphqlPacer:
     """A token bucket over GraphQL points, shared machine-wide.
 
@@ -990,18 +997,19 @@ class GraphqlPacer:
             with open(self.path) as handle:
                 raw = json.load(handle)
             return {
-                "tokens": float(raw["tokens"]),
-                "updated": float(raw["updated"]),
-                "cooldown_until": float(raw["cooldown_until"]),
-                "backoff_s": float(raw.get("backoff_s", 0.0)),
+                "tokens": _state_number(raw["tokens"]),
+                "updated": _state_number(raw["updated"]),
+                "cooldown_until": _state_number(raw["cooldown_until"]),
+                "backoff_s": _state_number(raw.get("backoff_s", 0.0)),
                 # New per-resource keys: an old state file lacks them
                 # and reads as a full bucket, never as corrupt state.
-                "core_tokens": float(raw.get("core_tokens", self.capacity)),
-                "graphql_tokens": float(raw.get("graphql_tokens", self.capacity)),
+                "core_tokens": _state_number(raw.get("core_tokens", self.capacity)),
+                "graphql_tokens": _state_number(raw.get("graphql_tokens", self.capacity)),
                 # Cumulative charged totals: an old state file never
-                # metered them and reads as nothing charged yet.
-                "charged_core": float(raw.get("charged_core", 0.0)),
-                "charged_graphql": float(raw.get("charged_graphql", 0.0)),
+                # metered them and reads as nothing charged yet. A
+                # corrupt one resets the whole read, like a balance.
+                "charged_core": _state_number(raw.get("charged_core", 0.0)),
+                "charged_graphql": _state_number(raw.get("charged_graphql", 0.0)),
             }
         except FileNotFoundError:
             return {

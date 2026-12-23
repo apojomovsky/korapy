@@ -19,8 +19,8 @@ Keys keep tenants apart. The file path is
 ``<github_cache>/<login>/<owner>/<repo>/<verb>-<args>.json``, where
 ``login`` is the forge's ``current_user`` (so two accounts on one host
 never share entries) and ``owner/repo`` is the tracker's canonical
-spelling as the caller passes it (so two repositories never share
-entries). The login memo lives at
+spelling as the caller passes it, case folded (so two repositories
+never share entries, and case variants of one always do). The login memo lives at
 ``<github_cache>/self-<tokenhash>/self.json``, where ``tokenhash`` is
 the hex SHA-256 of the token: hash only, so two accounts never share
 it and no token material ever enters a key or a file.
@@ -102,18 +102,26 @@ def _safe(text) -> str:
     return "h-" + hashlib.sha256(raw).hexdigest()[:32]
 
 
-def _repo_dir(root, login, repo):
-    """``<root>/<login>/<owner>/<repo>`` for a key, else None (read live).
+def _repo_parts(repo):
+    """``(owner, name)`` as safe, case-folded path parts, else None.
 
     A repo spelling without exactly one slash separating two non-empty
     names has no key: the caller then reads live instead of guessing.
     """
-    if not isinstance(login, str) or not login:
-        return None
-    parts = repo.split("/") if isinstance(repo, str) else []
+    parts = paths.fold_repo(repo).split("/") if isinstance(repo, str) else []
     if len(parts) != 2 or not all(parts):
         return None
-    return os.path.normpath(os.path.join(root, _safe(login), _safe(parts[0]), _safe(parts[1])))
+    return _safe(parts[0]), _safe(parts[1])
+
+
+def _repo_dir(root, login, repo):
+    """``<root>/<login>/<owner>/<repo>`` for a key, else None (read live)."""
+    if not isinstance(login, str) or not login:
+        return None
+    parts = _repo_parts(repo)
+    if parts is None:
+        return None
+    return os.path.normpath(os.path.join(root, _safe(login), *parts))
 
 
 def _numbered(root, login, repo, number, stem):
@@ -338,10 +346,10 @@ class ReadCache:
         or repo directory is never descended into, so deletion stays
         inside the declared root. Never raises.
         """
-        parts = repo.split("/") if isinstance(repo, str) else []
-        if len(parts) != 2 or not all(parts):
+        parts = _repo_parts(repo)
+        if parts is None:
             return
-        wanted = os.path.normpath(os.path.join(_safe(parts[0]), _safe(parts[1])))
+        wanted = os.path.normpath(os.path.join(*parts))
         root_norm = os.path.normpath(self.root)
         try:
             logins = os.listdir(self.root)
@@ -354,7 +362,7 @@ class ReadCache:
             if target != root_norm and not target.startswith(root_norm + os.sep):
                 continue
             login_dir = os.path.join(self.root, login)
-            owner_dir = os.path.join(login_dir, _safe(parts[0]))
+            owner_dir = os.path.join(login_dir, parts[0])
             if os.path.islink(login_dir) or os.path.islink(owner_dir) or os.path.islink(target):
                 continue
             try:

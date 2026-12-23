@@ -201,8 +201,9 @@ Keys keep tenants apart. The file path is
 where `login` is the forge's `current_user` (so two accounts on
 one host never share entries), `owner/repo` is the
 `Tracker.canonical_repo` spelling (`src/korapy/tracker.py`) as
-the caller passes it (so two repositories never share entries;
-resolving it live would cost the call the cache saves), and
+the caller passes it, case folded (so two repositories never
+share entries and case variants of one always do; resolving it
+live would cost the call the cache saves), and
 `args` is the canonical verb arguments (number, label set
 requested).
 `current_user` itself costs one call per process: it is memoized
