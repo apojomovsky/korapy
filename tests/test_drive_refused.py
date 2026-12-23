@@ -3,6 +3,7 @@
 import io
 import os
 import unittest
+from pathlib import Path
 
 from korapy import dashboard, drive
 from tests import support
@@ -293,10 +294,16 @@ class WaitingKindAgreementTest(unittest.TestCase):
         from korapy import starve
 
         self.assertIs(drive.REFUSED_KINDS, starve.REFUSED_KINDS)
-        self.assertIs(dashboard._WAIT_KINDS, starve.REFUSED_KINDS)
+        self.assertEqual(
+            starve.REFUSED_KINDS, starve.NAMED_REFUSED_KINDS + (starve.FALLBACK_REFUSED_KIND,)
+        )
+        self.assertEqual(starve.NAMED_REFUSED_KINDS, ("share", "cap", "load", "pause", "disk"))
+        self.assertEqual(drive.refusal_kind("boom"), starve.FALLBACK_REFUSED_KIND)
 
     def test_known_refused_kinds_render_verbatim(self):
-        for kind in ("share", "cap", "load", "pause", "disk"):
+        from korapy import starve
+
+        for kind in starve.NAMED_REFUSED_KINDS:
             with self.subTest(kind=kind):
                 ticket = {
                     "stage": "queued",
@@ -312,8 +319,7 @@ class WaitingKindAgreementTest(unittest.TestCase):
         from korapy import starve
 
         doc = dashboard.describe_ticket.__doc__ or ""
-        verbatim = tuple(kind for kind in starve.REFUSED_KINDS if kind != "slot")
-        self.assertIn("(" + ", ".join(verbatim) + ")", doc)
+        self.assertIn("(" + ", ".join(starve.NAMED_REFUSED_KINDS) + ")", doc)
         self.assertNotIn("(" + ", ".join(starve.REFUSED_KINDS) + ")", doc)
         self.assertIn("`slot` reads the generic", doc)
 
@@ -343,6 +349,34 @@ class WaitingKindAgreementTest(unittest.TestCase):
             "wait": "app#7: waiting for a slot (pause) waiting for a slot (share)",
         }
         self.assertEqual(dashboard.describe_ticket(ticket), "waiting for a slot (share), round 0")
+
+    def test_two_kinds_resolve_the_same_in_every_layer(self):
+        from korapy import starve
+
+        cases = (
+            # (kinds in string order, shown words, watchdog cause, waiting note)
+            (("pause", "share"), "waiting for a slot (share)", "share", "resource share"),
+            (("share", "pause"), "waiting for a slot (share)", "share", "resource share"),
+            (("disk", "cap"), "waiting for a slot (cap)", "ceiling", "project ceiling"),
+            (("slot", "disk"), "waiting for a slot (disk)", "load", None),
+            (("novel", "load"), "waiting for a slot (load)", "load", "host load"),
+            (("slot", "novel"), "waiting for a free slot", "no-eligible-work", None),
+        )
+        for kinds, words, cause, note in cases:
+            with self.subTest(kinds=kinds):
+                wait = "app#7: " + " ".join(f"Waiting for a slot ({kind})" for kind in kinds)
+                ticket = {"stage": "queued", "round": None, "pull": None, "wait": wait}
+                self.assertEqual(dashboard.describe_ticket(ticket), words)
+                self.assertEqual(starve.classify_refusal("waiting", wait), cause)
+                self.assertEqual(starve.transient_note("waiting", wait), note)
+
+    def test_the_dispatch_docs_name_the_same_kinds(self):
+        from korapy import starve
+
+        path = Path(__file__).resolve().parents[1] / "docs" / "04-dispatch-loop.md"
+        prose = " ".join(path.read_text(encoding="utf-8").split())
+        self.assertIn("(" + ", ".join(starve.REFUSED_KINDS) + ")", prose)
+        self.assertIn("(" + ", ".join(starve.NAMED_REFUSED_KINDS) + ")", prose)
 
 
 class RepairBackoffQuietTest(unittest.TestCase):

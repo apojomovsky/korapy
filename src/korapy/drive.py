@@ -8297,7 +8297,7 @@ def refusal_kind(reason) -> str:
     ):
         if marker in lowered:
             return "cap"
-    return "slot"
+    return starve.FALLBACK_REFUSED_KIND
 
 
 def _refused_numbers(value, default):
@@ -10095,7 +10095,7 @@ def _note_refusal(saved, repo, number, err_text, *, now, max_s, path, trouble):
         saved, repo, number, err_text, now=now, max_s=max_s
     )
     entry = updated.get((repo, number), {})
-    kind = entry.get("kind", "slot")
+    kind = entry.get("kind", starve.FALLBACK_REFUSED_KIND)
     if logged and trouble is not None:
         print(
             f"korapy drive: {repo}#{number}: waiting for a slot ({kind}): {err_text}", file=trouble
