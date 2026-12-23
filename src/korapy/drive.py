@@ -574,16 +574,25 @@ class Sendback:
     resume seam), `"launched"` (no session to resume, so a fresh fix
     round launched), `"refused"` (held, past the restart budget, a
     failed launch, an empty payload, or an unusable counter or
-    impossible event, with the reason naming why), or `"noop"` (no
-    fix-round event, so no seam was called). `message` is the resume
-    text sent ("" for a noop); `reason` names a refusal ("" otherwise).
-    `head` is the observed head the caller stores as the new stored
-    head; `rounds` the new `fix_rounds`; `limit_fired` whether the new
-    count runs past the max. `stamps` are the ticket's restart-budget
-    stamps after the step. `notice` marks a resume that carried the
-    push notice instead of findings: the round is not counted, and the
-    caller records `UNPUSHED_NOTICE` as the last resume reason so the
-    next resume with the same state counts.
+    impossible event, with the reason naming why), `"attention"` (the
+    record asks for no fixable work, or repeats the last two rounds'
+    ask unchanged: no seam is called and the caller routes the ticket
+    to the maintainer instead of spending another round), or `"noop"`
+    (no fix-round event, or an approving record with no fixable work,
+    so no seam was called). `message` is the resume text sent (""
+    for a noop or attention); `reason` names a refusal or the
+    attention ask ("" otherwise). `followups` carries the record's
+    `unfixable` findings for the caller to file as follow-up tickets
+    (one per finding, keyed by ticket and head like the review lows);
+    it rides every outcome except the wait (event None) and refusals,
+    which grade nothing or retry. `head` is the observed
+    head the caller stores as the new stored head; `rounds` the new
+    `fix_rounds`; `limit_fired` whether the new count runs past the
+    max. `stamps` are the ticket's restart-budget stamps after the
+    step. `notice` marks a resume that carried the push notice instead
+    of findings: the round is not counted, and the caller records
+    `UNPUSHED_NOTICE` as the last resume reason so the next resume
+    with the same state counts.
     """
 
     repo: str
@@ -598,6 +607,7 @@ class Sendback:
     message: str
     reason: str
     notice: bool = False
+    followups: tuple = ()
 
 
 def sendback_fix_round(
@@ -621,6 +631,8 @@ def sendback_fix_round(
     local_ahead=None,
     local_dirty=False,
     last_reason="",
+    previous_findings=(),
+    earlier_findings=(),
 ) -> Sendback:
     """Order one send-back fix round through the resume seam. Pure dispatch.
 
@@ -631,12 +643,43 @@ def sendback_fix_round(
     rounds, observed head, event); only an event whose action orders
     a fix round (`request_fix_round`) resumes. The message comes from
     the one renderer (`prompts.sendback_message`): a record event
-    carries the verdict plus the finding lines, a checks event the
-    failing check names, and a decision-cleared event after a refused
-    merge the recorded refusal cause plus the clearing decision text
-    (never empty instructions: an empty payload is refused with the
-    renderer message as the reason, instead of resuming with nothing
-    to say).
+    carries the verdict plus the fixable finding lines, a checks
+    event the failing check names, and a decision-cleared event after
+    a refused merge the recorded refusal cause plus the clearing
+    decision text (never empty instructions: an empty payload is
+    refused with the renderer message as the reason, instead of
+    resuming with nothing to say).
+
+    Findings with the `unfixable` verdict never ride the resume: they
+    are work the worker cannot do, so the step reports them in
+    `followups` for the caller to file as follow-up tickets instead
+    of sending them back. A record event with no fixable finding
+    spends no round: an approving record is a noop (the ticket ships
+    through the existing gate, since `reviewrecord.fix_wanted` reads
+    False for it and `tickets.decide` stages it shipping, with its
+    findings left in the record for the coordinator to file as
+    issues) while a blocking or otherwise non-approving record raises
+    `attention` (it needs a decision, not a round).
+    `previous_findings` carries the fixable findings the
+    last send-back resume delivered (what the worker was last asked
+    to fix) and `earlier_findings` the ones the send-back before
+    that delivered; when the current fixable findings repeat both
+    asks unchanged, the step raises `attention` instead of sending
+    the same findings back a third time, so a finding the worker
+    cannot satisfy stops the loop early after two send-backs
+    instead of spending the remaining rounds. A single repeat still
+    resumes: one unchanged re-review spends its round, and only the
+    second consecutive repeat raises. All three early returns (the
+    unfixable-only noop and both attentions) keep the input stage
+    with action `none` and the reset base (no round spent) and call
+    no seam, so persisting them moves nothing; moving the row to
+    `stuck` stays the caller's move, like the limit. Filing
+    `followups` and threading the last two delivered asks into
+    `previous_findings` and `earlier_findings` are the caller's moves
+    too: `pipeline_sendback_step` below is that caller, filing each
+    follow-up keyed by ticket and head, routing `attention` to
+    `stuck` with the `needs-decision` label, and shifting each
+    delivered ask into the history.
 
     `resume_fn(repo, number, message)` is the existing worker-resume
     seam and `launch_fn(repo, number, message)` the existing fresh
@@ -703,6 +746,9 @@ def sendback_fix_round(
             message="",
             reason=_refusal_reason(err),
         )
+    facts = record if isinstance(record, dict) else {}
+    fixable = reviewrecord.fixable_findings(facts.get("findings"))
+    followups = tuple(reviewrecord.unfixable_findings(facts.get("findings")))
     if action != "request_fix_round":
         return Sendback(
             repo=repo,
@@ -716,7 +762,67 @@ def sendback_fix_round(
             stamps=tuple(stamps or ()),
             message="",
             reason="",
+            followups=followups,
         )
+    if event == "record_block" and isinstance(record, dict):
+        base = 0 if observed_head != stored_head else stored_rounds
+        if not fixable:
+            verdict = str(facts.get("verdict") or "").strip() or "review"
+            if reviewrecord.approves(record):
+                return Sendback(
+                    repo=repo,
+                    number=number,
+                    stage=stage,
+                    action="none",
+                    head=observed_head,
+                    rounds=base,
+                    limit_fired=base > max_fix_rounds,
+                    outcome="noop",
+                    stamps=tuple(stamps or ()),
+                    message="",
+                    reason="",
+                    followups=followups,
+                )
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=stage,
+                action="none",
+                head=observed_head,
+                rounds=base,
+                limit_fired=base > max_fix_rounds,
+                outcome="attention",
+                stamps=tuple(stamps or ()),
+                message="",
+                reason=(
+                    f"{repo}#{number}: the {verdict} record carries no finding "
+                    "the worker can fix; raising to attention instead of a fix round"
+                ),
+                followups=followups,
+            )
+        if (
+            previous_findings
+            and earlier_findings
+            and reviewrecord.same_fixable_findings(previous_findings, fixable)
+            and reviewrecord.same_fixable_findings(earlier_findings, fixable)
+        ):
+            return Sendback(
+                repo=repo,
+                number=number,
+                stage=stage,
+                action="none",
+                head=observed_head,
+                rounds=base,
+                limit_fired=base > max_fix_rounds,
+                outcome="attention",
+                stamps=tuple(stamps or ()),
+                message="",
+                reason=(
+                    f"{repo}#{number}: the review repeats the last two rounds' findings "
+                    "unchanged; raising to attention instead of another fix round"
+                ),
+                followups=followups,
+            )
     notice = None
     if action == "request_fix_round" and needs_push_notice(local_ahead, last_reason):
         notice = push_notice_message(repo, number, local_ahead, bool(local_dirty))
@@ -785,6 +891,7 @@ def sendback_fix_round(
                 message=notice,
                 reason="",
                 notice=True,
+                followups=followups,
             )
         if not restart_allowed(list(stamps or ()), now=now):
             return Sendback(
@@ -829,15 +936,15 @@ def sendback_fix_round(
             message=notice,
             reason="",
             notice=True,
+            followups=followups,
         )
-    facts = record if isinstance(record, dict) else {}
     try:
         if event == "checks_red":
             message = prompts.sendback_message(
                 repo,
                 number,
                 verdict=str(facts.get("verdict") or "").strip(),
-                findings=facts.get("findings") or (),
+                findings=fixable,
                 failing_checks=failing_checks,
             )
         elif event == "decision_cleared":
@@ -853,7 +960,7 @@ def sendback_fix_round(
                 repo,
                 number,
                 verdict=str(facts.get("verdict") or "").strip(),
-                findings=facts.get("findings") or (),
+                findings=fixable,
             )
     except ValueError as err:
         return Sendback(
@@ -930,6 +1037,7 @@ def sendback_fix_round(
             stamps=tuple(stamps or ()),
             message=message,
             reason="",
+            followups=followups,
         )
     if not restart_allowed(list(stamps or ()), now=now):
         return Sendback(
@@ -973,7 +1081,222 @@ def sendback_fix_round(
         stamps=tuple(record_restart(list(stamps or ()), now=now)),
         message=message,
         reason="",
+        followups=followups,
     )
+
+
+def pipeline_sendback_step(
+    store,
+    repo,
+    number,
+    *,
+    now,
+    event,
+    record=None,
+    failing_checks=(),
+    refusal_cause="",
+    decision_text="",
+    stored_head=None,
+    observed_head=None,
+    max_fix_rounds,
+    resume_fn,
+    launch_fn,
+    ask_history,
+    file_followup,
+    tracker=None,
+    stamps=(),
+    local_ahead=None,
+    local_dirty=False,
+    last_reason="",
+    out=None,
+    err=None,
+    events=None,
+) -> Sendback:
+    """Run one send-back step and settle its outcome. The loop's caller.
+
+    Reads the stored pipeline row for the stage and `fix_rounds`,
+    threads the last two delivered asks from `ask_history` into the
+    dispatch, then settles the `Sendback`. Any event whose record
+    carries unfixable findings files them through `file_followup`
+    before dispatching (one call per finding, keyed by ticket and
+    head), so a filing failure refuses the step with the stage kept
+    before any resume fires; a free push-notice `record_block` pass
+    files nothing, and the findings pass that follows files instead,
+    so one unfixable set is never filed twice across the two passes.
+    A wait (event None) files nothing, since no round is ordered.
+    `result.followups` still ride the outcome for the caller's
+    record, but the step never files the same set twice. An
+    `attention` outcome moves the row to
+    `stuck` with the `needs-decision` label for the maintainer, and
+    any other executed outcome persists its stage and count. A
+    delivered finding ask (a resumed or launched `record_block` that
+    carried findings, never the free push notice) shifts into the
+    history as the new `previous` ask behind the old one, so the
+    second consecutive repeat of the same ask raises instead of
+    sending the ticket back a third time.
+
+    `ask_history` maps `(repo, number)` to `{"previous": [...],
+    "earlier": [...]}` and is updated in place; `file_followup(repo,
+    number, head, finding)` files one follow-up and returns its id
+    (both are required, so a missing seam fails instead of silently
+    dropping work). The filing seam must be idempotent on its key
+    (the ticket, the head, and the finding's severity, location and
+    text): a kept stage retries the same key on the next pass, so a
+    second identical pass must not open a second follow-up. The
+    history is process-local: a restart resets the repeat count, so
+    the early stop may spend rounds after a restart rather than skip
+    one. With no tracker, or when the label write fails, an
+    attention keeps its stage for the next pass, like the merge
+    step; a pre-dispatch filing failure refuses the step instead, so
+    the next pass retries before any resume fires. A refusal writes
+    nothing anywhere. A missing pipeline row is a caller bug and
+    raises `ValueError`, like the merge step. `store` writes other
+    than the label go through `store.pipeline_set`; anything
+    store-shaped propagates to the caller, like the other sweeps.
+    The calling loop derives the event per docs/22 section 1 from
+    reads it already made (the review-record grade at the threshold
+    for the observed head) and owns the pipeline row lifecycle,
+    the persisted `ask_history`, the `file_followup` implementation,
+    and the tracker. No in-tree pass applies pipeline stages yet:
+    the coordinator flow still owns the mechanical send-back until
+    the docs/22 section 6 migration retires it, so this step is the
+    loop-owned settlement that migration calls, pinned by the
+    settlement tests in `tests/test_sendback.py`.
+    """
+    if file_followup is None:
+        raise TypeError("pipeline_sendback_step needs a follow-up seam")
+    if ask_history is None:
+        raise TypeError("pipeline_sendback_step needs an ask history")
+    stored = store.pipeline_get(repo, number)
+    if stored is None:
+        raise ValueError(f"pipeline_sendback_step needs a pipeline row for {repo}#{number}")
+    stage = stored["stage"]
+    stored_rounds = stored["fix_rounds"]
+    ref = f"{repo}#{number}"
+    key = (repo, number)
+    asks = ask_history.get(key) or {}
+    previous = asks.get("previous", ())
+    earlier = asks.get("earlier", ())
+    prefiled: list = []
+    prefiled_set = False
+    if event is not None and isinstance(record, dict):
+        pending = tuple(reviewrecord.unfixable_findings(record.get("findings")))
+        if event == "record_block":
+            fixable = reviewrecord.fixable_findings(record.get("findings"))
+            repeat = (
+                bool(previous)
+                and bool(earlier)
+                and reviewrecord.same_fixable_findings(previous, fixable)
+                and reviewrecord.same_fixable_findings(earlier, fixable)
+            )
+            if pending and fixable and not repeat and needs_push_notice(local_ahead, last_reason):
+                pending = ()
+        if pending:
+            try:
+                prefiled = [
+                    file_followup(repo, number, observed_head, finding) for finding in pending
+                ]
+            except Exception as problem:
+                if err is not None:
+                    print(f"{ref}: follow-up filing failed ({problem}); stage kept", file=err)
+                return Sendback(
+                    repo=repo,
+                    number=number,
+                    stage=stage,
+                    action="none",
+                    head=stored_head,
+                    rounds=stored_rounds,
+                    limit_fired=False,
+                    outcome="refused",
+                    stamps=tuple(stamps or ()),
+                    message="",
+                    reason=_refusal_reason(problem),
+                )
+            prefiled_set = True
+    result = sendback_fix_round(
+        repo,
+        number,
+        stage,
+        event,
+        record=record,
+        failing_checks=failing_checks,
+        refusal_cause=refusal_cause,
+        decision_text=decision_text,
+        stored_head=stored_head,
+        stored_rounds=stored_rounds,
+        observed_head=observed_head,
+        max_fix_rounds=max_fix_rounds,
+        resume_fn=resume_fn,
+        launch_fn=launch_fn,
+        stamps=stamps,
+        now=now,
+        local_ahead=local_ahead,
+        local_dirty=local_dirty,
+        last_reason=last_reason,
+        previous_findings=previous,
+        earlier_findings=earlier,
+    )
+    if result.outcome != "refused":
+        if prefiled_set:
+            result = replace(result, followups=())
+            filed = list(prefiled)
+        elif result.notice and event == "record_block":
+            filed = []
+        else:
+            try:
+                filed = [
+                    file_followup(repo, number, result.head, finding)
+                    for finding in result.followups
+                ]
+            except Exception as problem:
+                if err is not None:
+                    print(f"{ref}: follow-up filing failed ({problem}); stage kept", file=err)
+                return result
+    else:
+        filed = []
+    if result.outcome == "attention":
+        if tracker is None:
+            if err is not None:
+                print(f"korapy drive: {ref}: {result.reason}; no tracker, stage kept", file=err)
+            return result
+        try:
+            tracker.add_label(repo, number, iface.NEEDS_DECISION)
+        except iface.TrackerError as problem:
+            if err is not None:
+                print(
+                    f"korapy drive: {ref}: needs-decision write failed ({problem}); stage kept",
+                    file=err,
+                )
+            return result
+        routed = replace(result, stage="stuck", action="flag_stuck")
+        store.pipeline_set(repo, number, "stuck", now=now, fix_rounds=result.rounds)
+        if events is not None:
+            events.append(
+                {
+                    "event": "sendback_attention",
+                    "at": now,
+                    "ticket": ref,
+                    "cause": result.reason,
+                    "followups": len(filed),
+                }
+            )
+        if err is not None:
+            print(f"korapy drive: {ref}: {result.reason}; moved to stuck", file=err)
+        return routed
+    if event is None or result.outcome == "refused":
+        return result
+    if result.stage != stage or result.rounds != stored_rounds:
+        store.pipeline_set(repo, number, result.stage, now=now, fix_rounds=result.rounds)
+    if (
+        result.outcome in ("resumed", "launched")
+        and not result.notice
+        and event == "record_block"
+        and isinstance(record, dict)
+    ):
+        delivered = reviewrecord.fixable_findings(record.get("findings"))
+        if delivered:
+            ask_history[key] = {"previous": list(delivered), "earlier": list(previous)}
+    return result
 
 
 def apply_sendback(store, result, *, now):

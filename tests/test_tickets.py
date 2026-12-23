@@ -218,6 +218,50 @@ class StageTransitions(unittest.TestCase):
         self.assertEqual(row["stage"], "shipping")
         self.assertEqual(row["round"], 1)
 
+    def test_approve_with_only_unfixable_findings_is_shipping(self):
+        row = decide(
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+            record_lists={
+                (REPO, 1): [
+                    record(
+                        "approve-with-findings",
+                        [
+                            {
+                                "severity": "normal",
+                                "text": "confirm the p99 later",
+                                "verdict": "unfixable",
+                            }
+                        ],
+                        at=T0 - 20,
+                    )
+                ]
+            },
+        )
+        self.assertEqual(row["stage"], "shipping")
+        self.assertEqual(row["round"], 1)
+
+    def test_block_with_only_unfixable_findings_still_fixes(self):
+        row = decide(
+            pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},
+            record_lists={
+                (REPO, 1): [
+                    record(
+                        "block",
+                        [
+                            {
+                                "severity": "normal",
+                                "text": "confirm the p99 later",
+                                "verdict": "unfixable",
+                            }
+                        ],
+                        at=T0 - 20,
+                    )
+                ]
+            },
+        )
+        self.assertEqual(row["stage"], "fixing")
+        self.assertEqual(row["round"], 2)
+
     def test_shipping_second_round_after_a_fix(self):
         row = decide(
             pulls_by_ticket={(REPO, 1): [{"number": 7, "state": "open", "updated_at": T0 - 30}]},

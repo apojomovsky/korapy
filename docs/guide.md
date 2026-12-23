@@ -721,7 +721,9 @@ session lies under that leaf (`--session` defaults to
 `$KORAPY_SESSION`, which every unit carries): anything else fails
 the review rows, so a coordinator shell cannot approve a change by
 hand. Findings attach as repeatable `--finding severity:text`
-with severities `high`, `normal` and `low`.
+with severities `high`, `normal` and `low`. A finding no code change
+can satisfy takes `--unfixable-finding severity:text` instead: the
+loop files it as a follow-up rather than sending the ticket back.
 
 `takeoff` is the project-level gate before a PR: the remote base (read
 fresh, never from a local tracking ref), the ticket worktree, the

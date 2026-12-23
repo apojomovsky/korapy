@@ -671,6 +671,7 @@ VERBS: tuple[Verb, ...] = (
             "--question",
             "--reviewer",
             "--session",
+            "--unfixable-finding",
             "--verdict",
         ],
         "access": "write",
