@@ -49,7 +49,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -295,17 +295,19 @@ _BOARD_MISSING_DDL = """
 #: The loop-owned pipeline stage per ticket (docs/22, section 1):
 #: `stage` is one of `pipeline.STAGES`, `updated_at` the last stage
 #: move in epoch seconds, `fix_rounds` the resumes spent against the
-#: current review head. One row per ticket with a stage; tickets
-#: never claimed carry no row (null stage), and claiming sets
-#: `working`. A release keeps the row so `fix_rounds` survives a
-#: reclaim. Created by a fresh database and by the v8 to v9
-#: migration alike: one definition.
+#: current review head, and `stuck_head` the head recorded when the
+#: row moved to `stuck` (null elsewhere, cleared on leaving). One
+#: row per ticket with a stage; tickets never claimed carry no row
+#: (null stage), and claiming sets `working`. A release keeps the
+#: row so `fix_rounds` survives a reclaim. Created by a fresh
+#: database and by the v9 to v10 migration alike: one definition.
 _PIPELINE_DDL = """
     CREATE TABLE IF NOT EXISTS pipeline(
         repo TEXT NOT NULL, number INTEGER NOT NULL,
         stage TEXT NOT NULL,
         updated_at REAL NOT NULL DEFAULT 0,
         fix_rounds INTEGER NOT NULL DEFAULT 0,
+        stuck_head TEXT,
         PRIMARY KEY(repo, number))
 """
 
@@ -410,6 +412,14 @@ def _migrate_8_to_9(conn):
     """Forward a version-8 database: add the loop-owned pipeline table."""
     conn.execute(_PIPELINE_DDL)
     conn.execute("PRAGMA user_version=9")
+
+
+def _migrate_9_to_10(conn):
+    """Forward a version-9 database: record the head a stuck row stopped at."""
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(pipeline)").fetchall()]
+    if "stuck_head" not in columns:
+        conn.execute("ALTER TABLE pipeline ADD COLUMN stuck_head TEXT")
+    conn.execute("PRAGMA user_version=10")
 
 
 #: SQLite primary error codes where a failed ``VACUUM INTO`` means the
@@ -776,21 +786,22 @@ class Store:
     def pipeline_get(self, repo, number):
         """The loop-owned pipeline row for (``repo``, ``number``), or None.
 
-        ``{"stage", "updated_at", "fix_rounds"}`` when the ticket
-        carries a stage, else None for unclaimed tickets with no row.
-        A stored stage outside ``pipeline.STAGES`` raises
-        ``StoreError`` naming the item, so a corrupt stage stays
-        visible instead of silently absorbed.
+        ``{"stage", "updated_at", "fix_rounds", "stuck_head"}`` when
+        the ticket carries a stage, else None for unclaimed tickets
+        with no row. A stored stage outside ``pipeline.STAGES``
+        raises ``StoreError`` naming the item, so a corrupt stage
+        stays visible instead of silently absorbed.
         """
         from korapy import pipeline
 
         row = self._conn.execute(
-            "SELECT stage, updated_at, fix_rounds FROM pipeline WHERE repo=? AND number=?",
+            "SELECT stage, updated_at, fix_rounds, stuck_head"
+            " FROM pipeline WHERE repo=? AND number=?",
             (repo, number),
         ).fetchone()
         if row is None:
             return None
-        stage, updated_at, fix_rounds = row[0], row[1], row[2]
+        stage, updated_at, fix_rounds, stuck_head = row[0], row[1], row[2], row[3]
         if stage not in pipeline.STAGES:
             raise StoreError(f"unusable pipeline stage for {repo}#{number}: {stage!r}")
         try:
@@ -799,15 +810,24 @@ class Store:
             raise StoreError(f"unusable pipeline updated_at for {repo}#{number}: {updated_at!r}")
         if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int) or fix_rounds < 0:
             raise StoreError(f"unusable pipeline fix_rounds for {repo}#{number}: {fix_rounds!r}")
-        return {"stage": stage, "updated_at": moment, "fix_rounds": fix_rounds}
+        if stuck_head is not None and not isinstance(stuck_head, str):
+            raise StoreError(f"unusable pipeline stuck_head for {repo}#{number}: {stuck_head!r}")
+        return {
+            "stage": stage,
+            "updated_at": moment,
+            "fix_rounds": fix_rounds,
+            "stuck_head": stuck_head,
+        }
 
-    def pipeline_set(self, repo, number, stage, *, now, fix_rounds=0):
+    def pipeline_set(self, repo, number, stage, *, now, fix_rounds=0, stuck_head=None):
         """Record the loop-owned pipeline stage for (``repo``, ``number``).
 
         One upsert: the stage must name ``pipeline.STAGES`` and
         ``fix_rounds`` an integer of zero or more, else ``StoreError``.
-        Later passes advance the stage through ``pipeline.advance``;
-        this is the one writer they call.
+        ``stuck_head`` is the head recorded when the row moves to
+        `stuck` (nothing elsewhere: leaving `stuck` clears it by
+        passing nothing). Later passes advance the stage through
+        ``pipeline.advance``; this is the one writer they call.
         """
         from korapy import pipeline
 
@@ -815,17 +835,41 @@ class Store:
             raise StoreError(f"unknown pipeline stage {stage!r} for {repo}#{number}")
         if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int) or fix_rounds < 0:
             raise StoreError(f"unusable pipeline fix_rounds for {repo}#{number}: {fix_rounds!r}")
+        if stuck_head is not None and not isinstance(stuck_head, str):
+            raise StoreError(f"unusable pipeline stuck_head for {repo}#{number}: {stuck_head!r}")
         try:
             moment = float(now)
         except (TypeError, ValueError):
             raise StoreError(f"unusable pipeline updated_at for {repo}#{number}: {now!r}")
         self._conn.execute(
-            "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
-            " VALUES(?, ?, ?, ?, ?)"
+            "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds, stuck_head)"
+            " VALUES(?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(repo, number) DO UPDATE SET stage=excluded.stage,"
-            " updated_at=excluded.updated_at, fix_rounds=excluded.fix_rounds",
-            (repo, number, stage, moment, fix_rounds),
+            " updated_at=excluded.updated_at, fix_rounds=excluded.fix_rounds,"
+            " stuck_head=excluded.stuck_head",
+            (repo, number, stage, moment, fix_rounds, stuck_head),
         )
+
+    def pipeline_stuck_rows(self):
+        """Every pipeline row in `stuck`, as [(repo, number)].
+
+        One statement for the whole table, ordered for deterministic
+        passes, so the stuck-release sweep never pays one query per
+        ticket. A corrupt `stuck_head` on a stuck row raises
+        `StoreError` naming the item, like `pipeline_get`, so a bad
+        head stays visible instead of releasing the wrong row.
+        """
+        found = []
+        for repo, number, stuck_head in self._conn.execute(
+            "SELECT repo, number, stuck_head FROM pipeline"
+            " WHERE stage='stuck' ORDER BY repo, number"
+        ).fetchall():
+            if stuck_head is not None and not isinstance(stuck_head, str):
+                raise StoreError(
+                    f"unusable pipeline stuck_head for {repo}#{number}: {stuck_head!r}"
+                )
+            found.append((repo, number))
+        return found
 
     def _pipeline_ensure_working(self, repo, number, *, now):
         """Carry the claim invariant: claiming sets `working`.
@@ -1722,7 +1766,7 @@ def open_store(path=None):
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version in (1, 2, 3, 4, 5, 6, 7, 8):
+        elif version in (1, 2, 3, 4, 5, 6, 7, 8, 9):
             _backup_before_migrate(store, target)
             with _txn(conn):
                 if version <= 1:
@@ -1739,7 +1783,9 @@ def open_store(path=None):
                     _migrate_6_to_7(conn)
                 if version <= 7:
                     _migrate_7_to_8(conn)
-                _migrate_8_to_9(conn)
+                if version <= 8:
+                    _migrate_8_to_9(conn)
+                _migrate_9_to_10(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"
