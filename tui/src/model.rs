@@ -618,6 +618,13 @@ pub struct Attention {
     /// in the one place that owns it; no pane formats these rows yet.
     #[serde(default)]
     pub ship_gave_up: Option<ListOrUnknown<serde_json::Value>>,
+    /// The UI-waiting tickets (schema 18): one row per `tui`-scoped
+    /// ticket whose latest approving review head has no UI approval,
+    /// or the string `unknown` while the record has no reading.
+    /// Named here so the wire shape stays declared in the one place
+    /// that owns it; no pane formats these rows yet.
+    #[serde(default)]
+    pub ui_reviews: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
     pub items: Option<ListOrUnknown<serde_json::Value>>,
 }
@@ -1062,6 +1069,7 @@ mod tests {
             "held_attention": "unknown",
             "merge_refusals": "unknown",
             "ship_gave_up": "unknown",
+            "ui_reviews": "unknown",
             "items": "unknown",
         }))
         .expect("attention unknown parses");

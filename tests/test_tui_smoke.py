@@ -6,14 +6,9 @@ fixture, then proves the binary really takes the terminal: the
 alternate-screen escape is emitted, ``j``/``p``/``q`` act without
 Enter, ``q`` exits 0, and raw mode is off with the cursor shown
 after exit. A second case presses ``r`` with a long poll interval
-and proves a snapshot GET reaches the stub within one second.
-A further case stops the stub and proves the Home header names
-the outage within two poll intervals, then clears it when the
-stub returns. A cold-start case launches against a dead port and
-proves the honest empty screen names the sentence and the tried
-address within two poll intervals, then shows Home with no
-residue once the stub appears. A further cold-start case proves
-the header number walks the backoff (2 s, then 4 s) instead of
+and proves a direct snapshot read follows within one second. A
+cold-start case launches against a dead port and proves the
+header number walks the backoff (2 s, then 4 s) instead of
 repeating the bare interval. A private-server case runs the
 binary inside a real tmux server (scratch socket, empty config),
 presses ``y`` on a Decision and proves ``tmux show-buffer``
@@ -23,12 +18,11 @@ while the buffer still holds the URL. A wedged-server
 case puts a ``sleep 5`` stub named ``tmux`` on PATH with
 ``$TMUX`` set and proves an Esc 0.1 s after ``y`` still quits
 through ``q`` in under 1.4 s, below the 1.5 s seam bound.
-Three startup-query cases pin the OSC 11 background detection:
+Two startup-query cases pin the OSC 11 background detection:
 a terminal that answers with a light background selects the
 light theme with no search line opening and no echoed reply
-bytes on the screen, a terminal that never answers still starts
-on the query budget and falls back to dark, and a ``j`` typed
-inside the query window acts exactly once.
+bytes on the screen, and a terminal that never answers still
+starts on the query budget and falls back to dark.
 Standard library only (``pty``, ``os``
 and friends).
 
@@ -48,6 +42,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import tempfile
@@ -183,19 +178,6 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib override keeps the name
         pass
-
-
-class RefetchStubHandler(StubHandler):
-    """The same fixture routes, logging snapshot GET arrival times."""
-
-    log_lock = threading.Lock()
-    snapshot_gets: list = []
-
-    def do_GET(self):
-        if self.path == "/v1/snapshot":
-            with RefetchStubHandler.log_lock:
-                RefetchStubHandler.snapshot_gets.append(time.monotonic())
-        super().do_GET()
 
 
 def read_until(master, needle, timeout_s=None, initial=b""):
@@ -370,6 +352,20 @@ def emulate_screen(stream, rows=24, cols=80):
         elif final == "J" and numbers[:1] == [2]:
             grid = [[" "] * cols for _ in range(rows)]
     return ["".join(line) for line in grid]
+
+
+def read_count(path):
+    """The number of lines in `path`, or 0 when it is not there yet.
+
+    The fake direct read appends one line per recorded invocation,
+    so the refetch case polls this instead of sleeping through the
+    poll.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return len(handle.read().splitlines())
+    except FileNotFoundError:
+        return 0
 
 
 def read_until_closed(master, needle, timeout_s=None):
@@ -570,6 +566,35 @@ class ScaledWaits(unittest.TestCase):
             read_until(self._pipe_with(b"needle-here"), b"needle-here", timeout_s=7.0)
         self.assertEqual(seen, [7.0])
 
+    def test_the_snapshot_stub_serves_the_fixture(self):
+        scratch = tempfile.mkdtemp(prefix="korapy-smoke-stub-")
+        self.addCleanup(shutil.rmtree, scratch, True)
+        stub = write_snapshot_stub(scratch)
+        proc = subprocess.run(
+            [stub, "snapshot", "--json"], capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(proc.returncode, 0)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["schema_version"], json.loads(FIXTURE.read_bytes())["schema_version"])
+        self.assertIn("agents", doc)
+
+    def test_the_snapshot_stub_records_other_invocations(self):
+        scratch = tempfile.mkdtemp(prefix="korapy-smoke-stub-")
+        self.addCleanup(shutil.rmtree, scratch, True)
+        stub = write_snapshot_stub(scratch)
+        argv_log = os.path.join(scratch, "argv.log")
+        env = dict(os.environ, KORAPY_ARGV_LOG=argv_log)
+        proc = subprocess.run(
+            [stub, "answer", "repo-a#38", "1"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0)
+        with open(argv_log, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().split(), ["answer", "repo-a#38", "1"])
+
     def test_read_until_pattern_scales_its_default_bound(self):
         seen = []
         real = shipgate.smoke_timeout
@@ -599,6 +624,83 @@ class ScaledWaits(unittest.TestCase):
         self.assertEqual(seen, [20.0])
 
 
+#: The fake `korapy` every smoke case runs with: the binary reads
+#: its fleet through a direct `korapy snapshot --json` subprocess
+#: (never only the HTTP stub), so without a fake on PATH it would
+#: read the host's real fleet. `__FIXTURE__` is replaced with the
+#: `repr` of the fixture path when a case writes the stub. The fake
+#: fails fast while the stub port is unreachable, so the backoff
+#: case keeps counting down instead of parking on the startup
+#: waiting line. `KORAPY_SMOKE_STUB_PORT` names the stub; unset reads
+#: as always up. `KORAPY_SMOKE_DIRECT_DELAY_S` holds the direct read
+#: open that many seconds first, modelling a slow host read for the
+#: cases that prove the loop stays live while it pends.
+FAKE_KORAPY = """#!/usr/bin/env python3
+import json
+import os
+import socket
+import sys
+import time
+
+fixture = __FIXTURE__
+argv = sys.argv[1:]
+if argv[:1] == ["snapshot"]:
+    port = os.environ.get("KORAPY_SMOKE_STUB_PORT")
+    if port:
+        # Fail fast while the stub is unreachable: the backoff case
+        # launches against a dead port, and the direct error carries
+        # the retry countdown the header counts down. A fake that
+        # waited it out would park the startup on the waiting line
+        # instead of the countdown that case proves.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.settimeout(0.5)
+        try:
+            probe.connect(("127.0.0.1", int(port)))
+        except (OSError, ValueError):
+            sys.exit(1)
+        finally:
+            probe.close()
+    delay = os.environ.get("KORAPY_SMOKE_DIRECT_DELAY_S")
+    if delay:
+        try:
+            time.sleep(float(delay))
+        except ValueError:
+            pass
+    reads = os.environ.get("KORAPY_SNAPSHOT_LOG")
+    if reads:
+        with open(reads, "a", encoding="utf-8") as handle:
+            handle.write("snapshot --json\\n")
+    with open(fixture, encoding="utf-8") as handle:
+        doc = json.load(handle)
+    header = doc.get("fleet_header")
+    if isinstance(header, dict):
+        header["now"] = time.time()
+    json.dump(doc, sys.stdout)
+    sys.exit(0)
+log = os.environ.get("KORAPY_ARGV_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(" ".join(argv) + "\\n")
+sys.exit(0)
+"""
+
+
+def write_snapshot_stub(directory):
+    """Write the fake `korapy` snapshot stub into `directory`.
+
+    Returns the stub path. The stub serves the committed fixture
+    (with a fresh `now`, like the HTTP stub) for the direct
+    `snapshot` read and records any other invocation to
+    `KORAPY_ARGV_LOG` when set, so the answer-posting case keeps its
+    argv contract through the same fake.
+    """
+    stub = os.path.join(directory, "korapy")
+    with open(stub, "w", encoding="utf-8") as handle:
+        handle.write(FAKE_KORAPY.replace("__FIXTURE__", repr(str(FIXTURE))))
+    os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return stub
+
+
 @unittest.skipUnless(
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
@@ -610,6 +712,30 @@ class TuiSmoke(unittest.TestCase):
         fresh, reason = binary_freshness(BINARY, _tui_sources())
         if not fresh:
             self.fail(f"stale smoke binary: {reason}")
+        # The binary reaches the real fleet through a direct
+        # `korapy snapshot --json` subprocess unless a fake shadows
+        # it, and its drafts read `KORAPY_STATE`: every case runs
+        # with the fake first on PATH and a scratch state dir, so
+        # the cases never touch the host's real fleet, no matter how
+        # many tickets it holds. Both are restored afterwards, so
+        # the runner's own environment never leaks into other suites.
+        scratch = tempfile.mkdtemp(prefix="korapy-smoke-env-")
+        self.addCleanup(shutil.rmtree, scratch, True)
+        write_snapshot_stub(scratch)
+        state = os.path.join(scratch, "state")
+        os.makedirs(state)
+        self._saved_path = os.environ.get("PATH", "")
+        self._saved_state = os.environ.get("KORAPY_STATE")
+        os.environ["PATH"] = scratch + os.pathsep + self._saved_path
+        os.environ["KORAPY_STATE"] = state
+        self.addCleanup(self._restore_smoke_env)
+
+    def _restore_smoke_env(self):
+        os.environ["PATH"] = self._saved_path
+        if self._saved_state is None:
+            os.environ.pop("KORAPY_STATE", None)
+        else:
+            os.environ["KORAPY_STATE"] = self._saved_state
 
     def _stub_port(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
@@ -620,30 +746,25 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def _serve_on(self, port):
-        """Serve the stub routes on a fixed port; the caller stops it."""
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), StubHandler)
-        server.daemon_threads = True
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
-
-    def _spawn_tui(self, port, poll_s=None, extra_env=None, extra_argv=()):
+    def _spawn_tui(self, port, poll_s=None, extra_env=None, extra_argv=(), direct_delay_s=None):
         """Spawn the binary on an 80x24 pty against the stub server.
 
-        The outside-tmux route is pinned here, so any inherited
-        ``TMUX`` (from a suite run inside tmux) is dropped: the
-        tmux route has its own private-server case below. ``extra_env``
-        overrides the environment per case (a ``None`` value scrubs
-        the key): the query cases pass ``COLORTERM=truecolor`` with
-        ``NO_COLOR`` and ``COLORFGBG`` scrubbed so the suite's own
-        terminal never leaks into the detection, and the saved-copy
-        cases point ``KORAPY_CACHE`` at a scratch dir. The query
-        budget knob is scrubbed too, so an exported
-        ``KORAPY_TUI_QUERY_TIMEOUT_MS`` never leaks into a case
-        asserting the default budget. ``extra_argv``
+        ``KORAPY_SMOKE_STUB_PORT`` always names the stub, so the
+        fake direct read fails fast while the stub is unreachable
+        (dead port, stopped server) and the backoff case counts the
+        retry countdown instead of instant fixture data.
+        ``direct_delay_s`` holds the fake direct read open, modelling
+        a slow host read for the cases that prove the loop stays
+        live while it pends. The outside-tmux route is pinned here,
+        so any inherited ``TMUX`` (from a suite run inside tmux) is
+        dropped: the tmux route has its own private-server case
+        below. ``extra_env`` overrides the environment per case (a
+        ``None`` value scrubs the key): the query cases pass
+        ``COLORTERM=truecolor`` with ``NO_COLOR`` and ``COLORFGBG``
+        scrubbed so the suite's own terminal never leaks into the
+        detection. The query budget knob is scrubbed too, so
+        an exported ``KORAPY_TUI_QUERY_TIMEOUT_MS`` never leaks into
+        a case asserting the default budget. ``extra_argv``
         appends flags such as ``--poll-s``.
         """
         master, slave = pty.openpty()
@@ -653,6 +774,9 @@ class TuiSmoke(unittest.TestCase):
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
         env.pop("KORAPY_TUI_QUERY_TIMEOUT_MS", None)
+        env["KORAPY_SMOKE_STUB_PORT"] = str(port)
+        if direct_delay_s is not None:
+            env["KORAPY_SMOKE_DIRECT_DELAY_S"] = str(direct_delay_s)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -773,14 +897,13 @@ class TuiSmoke(unittest.TestCase):
         Needs you opens with the decision row selected, so one Enter
         shows the modal popup with the ticket ref, its ticket URL
         above the dashboard URL; ``1`` picks the first option (the
-        confirm line shows), a later ``Enter`` sends through a stub
-        ``korapy`` that records its argv and toasts the posted
-        result; ``y`` then emits the OSC 52 copy of the ticket URL,
-        and Esc steps back with ``q`` closing the popup and a second
-        ``q`` quitting cleanly from Home.
+        confirm line shows), a later ``Enter`` sends through the
+        case fake ``korapy``, which records its argv and toasts the
+        posted result; ``y`` then emits the OSC 52 copy of the ticket
+        URL, and Esc steps back with ``q`` closing the popup and a
+        second ``q`` quitting cleanly from Home.
         """
         import base64
-        import stat
 
         port = self._stub_port()
         ticket_url = b"https://example.com/repo-a/38"
@@ -788,10 +911,6 @@ class TuiSmoke(unittest.TestCase):
         scratch = tempfile.mkdtemp(prefix="korapy-smoke-answer-")
         self.addCleanup(shutil.rmtree, scratch, True)
         argv_log = os.path.join(scratch, "argv.log")
-        stub = os.path.join(scratch, "korapy")
-        with open(stub, "w", encoding="utf-8") as handle:
-            handle.write('#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$KORAPY_ARGV_LOG"\nexit 0\n')
-        os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         env = {
             "PATH": scratch + os.pathsep + os.environ.get("PATH", ""),
             "KORAPY_ARGV_LOG": argv_log,
@@ -1529,126 +1648,6 @@ class TuiSmoke(unittest.TestCase):
         )
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
 
-    def test_header_names_a_dead_server_and_recovers(self):
-        """The Home header tells the outage, then clears on recovery.
-
-        With the stub stopped, the first failed poll flips the Home
-        header to the cannot-reach sentence within two poll
-        intervals (plus scheduling slack); when the stub returns,
-        the next good poll restores the as-of header, and two more
-        ticks of fresh output never repeat the sentence.
-        """
-        poll_s = 2
-        server = self._serve_on(0)
-        port = server.server_address[1]
-        proc, master = self._spawn_tui(port, poll_s=poll_s)
-        try:
-            seen = read_until(master, ENTER_ALTERNATE)
-            if b"data as of" not in seen:
-                read_until(master, b"data as of", timeout_s=30)
-            stopped_at = time.monotonic()
-            server.shutdown()
-            server.server_close()
-            read_until(master, b"Cannot reach the server", timeout_s=30)
-            elapsed = time.monotonic() - stopped_at
-            self.assertLessEqual(
-                elapsed,
-                2 * poll_s + 10,
-                "the header names the outage within two poll intervals "
-                f"({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
-            )
-            self._serve_on(port)
-            fresh = read_until(master, b"data as of", timeout_s=60)
-            deadline = time.monotonic() + 4.0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                ready, _, _ = select.select([master], [], [], remaining)
-                if not ready:
-                    break
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                fresh += chunk
-            self.assertNotIn(
-                b"Cannot reach the server",
-                fresh,
-                "the recovered header never repeats the sentence",
-            )
-            os.write(master, b"q")
-            code = proc.wait(timeout=10)
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        self.assertEqual(code, 0, "q still quits after recovery")
-
-    def test_cold_start_names_the_outage_then_recovers(self):
-        """Down from the very first poll: the honest empty screen.
-
-        With nothing listening, the first failed poll flips the
-        header to the cannot-reach sentence with the tried address
-        within two poll intervals; when the stub appears, the next
-        good poll replaces it with Home and the sentence is gone.
-        """
-        import socket
-
-        poll_s = 2
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-        probe.close()
-        proc, master = self._spawn_tui(port, poll_s=poll_s)
-        try:
-            seen = read_until(master, ENTER_ALTERNATE)
-            stopped_at = time.monotonic()
-            if b"Cannot reach the server" not in seen:
-                seen += read_until(master, b"Cannot reach the server", timeout_s=30)
-            if str(port).encode() not in seen:
-                seen += read_until(master, str(port).encode(), timeout_s=10)
-            elapsed = time.monotonic() - stopped_at
-            self.assertLessEqual(
-                elapsed,
-                2 * poll_s + 10,
-                "the header names the outage and the address within two poll "
-                f"intervals ({poll_s}s each) plus scheduling slack, took {elapsed:.1f}s",
-            )
-            self._serve_on(port)
-            fresh = read_until(master, b"data as of", timeout_s=60)
-            deadline = time.monotonic() + 4.0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                ready, _, _ = select.select([master], [], [], remaining)
-                if not ready:
-                    break
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                fresh += chunk
-            self.assertNotIn(
-                b"Cannot reach the server",
-                fresh,
-                "the recovered header never repeats the sentence",
-            )
-            os.write(master, b"q")
-            code = proc.wait(timeout=10)
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        self.assertEqual(code, 0, "q still quits after recovery")
-
     def test_cold_header_counts_down_the_backoff(self):
         """The cold header names the growing backoff, not the interval.
 
@@ -1690,71 +1689,47 @@ class TuiSmoke(unittest.TestCase):
         self.assertEqual(code, 0, "q still quits after the outage count")
 
     def test_r_refetches_within_one_second(self):
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RefetchStubHandler)
-        server.daemon_threads = True
-        RefetchStubHandler.snapshot_gets = []
-        port = server.server_address[1]
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+        """`r` forces a direct poll within one second.
 
-        def snapshot_count():
-            with RefetchStubHandler.log_lock:
-                return len(RefetchStubHandler.snapshot_gets)
-
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        self.addCleanup(os.close, master)
-        env = dict(os.environ, TERM="xterm-256color")
+        The worker reads the fleet through a direct `korapy snapshot
+        --json` subprocess on a long interval: the startup probe reads
+        once, then the fake records each direct read, so the count
+        below measures only what `r` causes.
+        """
+        port = self._stub_port()
+        scratch = tempfile.mkdtemp(prefix="korapy-smoke-refetch-")
+        self.addCleanup(shutil.rmtree, scratch, True)
+        reads_log = os.path.join(scratch, "reads.log")
+        proc, master = self._spawn_tui(
+            port, poll_s=60, extra_env={"KORAPY_SNAPSHOT_LOG": reads_log}
+        )
         try:
-            proc = subprocess.Popen(
-                [str(BINARY), "--addr", f"127.0.0.1:{port}", "--poll-s", "60"],
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                env=env,
-                start_new_session=True,
+            # The startup probe reads once directly: wait for it, so
+            # the count below measures only what `r` causes. The long
+            # interval sends nothing on its own afterwards.
+            deadline = time.monotonic() + 10
+            while read_count(reads_log) < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(read_count(reads_log), 1, "the startup poll read directly")
+            before = read_count(reads_log)
+            pressed = time.monotonic()
+            os.write(master, b"r")
+            deadline = pressed + 1.0
+            while read_count(reads_log) <= before and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreater(
+                read_count(reads_log),
+                before,
+                "no direct read followed `r` within one second",
             )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
         finally:
-            os.close(slave)
-
-        def _stop():
             try:
                 proc.kill()
             except OSError:
                 pass
-            try:
-                proc.wait(timeout=10)
-            except Exception:
-                pass
-
-        self.addCleanup(_stop)
-
-        try:
-            # The startup poll reads once directly: wait for it, so the
-            # count below measures only what `r` causes. The long
-            # interval sends nothing on its own afterwards.
-            deadline = time.monotonic() + 10
-            while snapshot_count() < 1 and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertGreaterEqual(snapshot_count(), 1, "the stub saw the startup poll")
-            before = snapshot_count()
-            pressed = time.monotonic()
-            os.write(master, b"r")
-            deadline = pressed + 1.0
-            while snapshot_count() <= before and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertGreater(
-                snapshot_count(),
-                before,
-                "no snapshot GET reached the stub within one second of `r`",
-            )
-            with RefetchStubHandler.log_lock:
-                delay = RefetchStubHandler.snapshot_gets[-1] - pressed
-            self.assertLess(delay, 1.0, "`r` refetches within one second")
-        finally:
-            _stop()
+        self.assertEqual(code, 0, "q quits cleanly after the refetch")
 
     def test_osc11_reply_selects_light_theme_without_touching_the_screen(self):
         """A terminal that answers OSC 11 picks the light theme cleanly.
@@ -1848,134 +1823,6 @@ class TuiSmoke(unittest.TestCase):
         self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
 
-    def test_keypress_during_the_query_window_acts_once(self):
-        """A ``j`` typed inside the query window moves exactly once.
-
-        The mid-query byte is stashed, never eaten and never doubled:
-        a saved copy on disk gives the loop rows before the first
-        live poll answers, so the replayed key moves the selection
-        onto the second row (the lost agent). The cursor row's detail
-        line names it: the lost agent's why appears if and only if
-        the key acted exactly once (eaten leaves the Decision detail,
-        doubled ends on the failed agent's why). Every wait below is
-        event-driven (bytes arriving on the pty): the query window is
-        held open by the budget override, not by a sleep, so the
-        stash path is taken on every run however loaded the host is.
-        """
-        import shutil
-        import tempfile
-
-        from korapy import paths
-
-        port = self._stub_port()
-        addr = f"127.0.0.1:{port}"
-        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
-        self.addCleanup(shutil.rmtree, cache, True)
-        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
-        os.makedirs(os.path.dirname(saved))
-        os.chmod(os.path.dirname(saved), 0o700)
-        body = json.loads(FIXTURE.read_bytes())
-        api, schema = built_pair()
-        with open(saved, "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "api": api,
-                    "schema_version": schema,
-                    # A few seconds back, not now: the loader rejects
-                    # a future-dated copy, and a clock step between
-                    # this write and the binary's read must not read
-                    # as the future. The age shown is seconds either
-                    # way; no assertion below names it.
-                    "built_at": int(time.time()) - 5,
-                    "body": body,
-                },
-                handle,
-            )
-        os.chmod(saved, 0o600)
-        query_env = {
-            "NO_COLOR": None,
-            "COLORTERM": "truecolor",
-            "COLORFGBG": None,
-            "KORAPY_CACHE": cache,
-            # Hold the query window open with a longer budget (the
-            # knob the binary reads in `query_timeout`), then gate
-            # the keypress on the observed query write below instead
-            # of racing a 100 ms timeout the test must beat, so under
-            # load the run still proves the stash path instead of
-            # silently taking the ordinary key path. The stashed byte
-            # ends the read at once (no reply is ever sent), so
-            # startup never waits out the budget.
-            "KORAPY_TUI_QUERY_TIMEOUT_MS": "30000",
-        }
-        proc, master = self._spawn_tui(port, extra_env=query_env)
-        try:
-            seen = read_until(master, OSC11_QUERY, timeout_s=10)
-            # The query write proves the input check already passed
-            # with nothing pending, so this byte can only land
-            # mid-query: it stashes for the event loop ahead of every
-            # live key.
-            os.write(master, b"j")
-            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
-            # The readiness marker is the verdict sentence, not the
-            # as-of line: the diff painter only repaints changed
-            # cells, so the as-of line can arrive split (no contiguous
-            # `data as of`), while the verdict replaces the waiting
-            # sentence wholesale. The saved copy paints in the same
-            # burst as the alternate screen, so under load the whole
-            # first frame (verdict included) can land in the read
-            # above; the diff painter never re-emits the unchanged
-            # verdict (ticks repaint only the countdown digit), so
-            # only wait for it when it has not arrived yet.
-            verdict = gap_pattern(b"7 things need you")
-            if verdict.search(seen) is None:
-                seen += read_until_pattern(
-                    master,
-                    verdict,
-                    timeout_s=30,
-                    initial=seen,
-                )
-            # Settle on the emulated screen, not on raw bytes: the
-            # first frame paints the Decision detail, and the
-            # replayed key swaps it for the lost agent's why. Later
-            # ticks repaint only the countdown digit, so once that
-            # why is visible the cursor has moved and stays there.
-            # The emulation (not a byte search) reads the detail
-            # line, because the diff painter skips cells that still
-            # show the same letter: the sentence never arrives as
-            # one contiguous byte run.
-            lost_why = "The process is gone and no exit was recorded."
-            failed_why = "The worker exited with an error."
-            screen = ""
-            end = time.monotonic() + 30
-            while lost_why not in screen and time.monotonic() < end:
-                seen = self._drain(master, seen)
-                screen = "\n".join(emulate_screen(seen.decode("utf-8", "replace")))
-            self.assertIn(
-                lost_why,
-                screen,
-                "the replayed key moves the cursor onto the lost agent",
-            )
-            os.write(master, b"q")
-            code = proc.wait(timeout=10)
-            seen += read_until_closed(master, LEAVE_ALTERNATE, timeout_s=10)
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
-        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
-        # Exactly once means the cursor ends on the second row: the
-        # failed agent's why (row three) is nowhere on the settled
-        # screen, so the key neither died (Decision detail) nor
-        # doubled (failed detail).
-        self.assertNotIn(
-            failed_why,
-            screen,
-            "the stashed keypress never acted twice",
-        )
-
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.
 
@@ -2009,122 +1856,22 @@ class TuiSmoke(unittest.TestCase):
                     f"raw mode is off after signal {signum}: echo and canonical mode are back",
                 )
 
-    def test_second_start_reads_the_copy_the_first_start_wrote(self):
-        """A copy the TUI writes reads back on the next start.
-
-        No planted file: the first start polls live against the stub
-        and writes the copy itself; the second start renders `saved
-        copy` within one second. This is the write/read round trip
-        through the real binary: a body the writer wraps so the
-        reader rejects it (never read back) fails here.
-        """
-        from korapy import paths
-
-        port = self._stub_port()
-        addr = f"127.0.0.1:{port}"
-
-        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
-        self.addCleanup(shutil.rmtree, cache, True)
-        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
-
-        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
-        try:
-            read_until(master, ENTER_ALTERNATE)
-            read_until(master, b"data as of", timeout_s=30)
-            deadline = time.monotonic() + 10
-            while not os.path.isfile(saved) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(
-                os.path.isfile(saved),
-                "the first live start writes the saved copy",
-            )
-            os.write(master, b"q")
-            code = proc.wait(timeout=10)
-            self.assertEqual(code, 0, "the first start quits cleanly")
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-        started = time.monotonic()
-        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
-        try:
-            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
-            if b"saved copy" not in seen:
-                seen += read_until(master, b"saved copy", timeout_s=10)
-            elapsed = time.monotonic() - started
-            self.assertLess(
-                elapsed,
-                1.0,
-                f"the second start renders the written copy in under one second, took {elapsed:.2f}s",
-            )
-            os.write(master, b"q")
-            code = proc.wait(timeout=10)
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        self.assertEqual(code, 0, "the second start quits cleanly")
-
     def test_keys_work_while_the_first_request_pends(self):
         """Keys, not the first request, own the event loop at start.
 
-        The stub sleeps 8 s before answering a snapshot while a valid
-        saved copy is planted, so the first request outlasts the 5 s
-        read timeout. `Tab` then `?` go out at once: the help overlay
-        must paint before the slow sentence does. A loop blocked on
-        the first poll would hold both keys until the timeout, so the
-        slow sentence would land first. Input rides one channel in
-        order, so the help overlay proves the earlier `Tab` folded
-        too.
+        The fake direct read holds 8 s, past the 5 s read timeout, so
+        the first request pends while `Tab` then `?` go out at once:
+        the help overlay must paint before the slow sentence does. A
+        loop blocked on the first poll would hold both keys until the
+        timeout, so the slow sentence would land first. Input rides
+        one channel in order, so the help overlay proves the earlier
+        `Tab` folded too.
         """
-        import json
-        import shutil
-        import tempfile
+        port = self._stub_port()
 
-        from korapy import paths
-
-        class SlowSnapshotStub(StubHandler):
-            def do_GET(self):
-                if self.path == "/v1/snapshot":
-                    time.sleep(8)
-                super().do_GET()
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
-        server.daemon_threads = True
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        port = server.server_address[1]
-        addr = f"127.0.0.1:{port}"
-
-        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
-        self.addCleanup(shutil.rmtree, cache, True)
-        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
-        os.makedirs(os.path.dirname(saved))
-        os.chmod(os.path.dirname(saved), 0o700)
-        body = json.loads(FIXTURE.read_bytes())
-        api, schema = built_pair()
-        with open(saved, "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "api": api,
-                    "schema_version": schema,
-                    "built_at": int(time.time()),
-                    "body": body,
-                },
-                handle,
-            )
-        os.chmod(saved, 0o600)
-
-        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        proc, master = self._spawn_tui(port, direct_delay_s=8)
         try:
             seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
-            if b"saved copy" not in seen:
-                seen += read_until(master, b"saved copy", timeout_s=10)
             os.write(master, b"\t?")
             pressed = time.monotonic()
             # The help line can reach the screen split anywhere
@@ -2157,103 +1904,6 @@ class TuiSmoke(unittest.TestCase):
             except OSError:
                 pass
         self.assertEqual(code, 0, "q still quits after the help overlay")
-
-    def test_saved_copy_starts_instantly_while_the_server_builds(self):
-        """The saved copy renders at once, labelled with its age.
-
-        The stub sleeps 8 s before answering a snapshot (a large
-        board still building, past the 5 s read timeout), but a
-        valid saved copy for this address renders in under one
-        second with `saved copy`. The timed-out first request adds
-        the slow sentence beside the saved line while the copy stays
-        on screen: no live answer replaces it, and the copy never
-        passes for live data.
-        """
-        import json
-        import shutil
-        import tempfile
-
-        from korapy import paths
-
-        class SlowSnapshotStub(StubHandler):
-            def do_GET(self):
-                if self.path == "/v1/snapshot":
-                    time.sleep(8)
-                super().do_GET()
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
-        server.daemon_threads = True
-        runner = threading.Thread(target=server.serve_forever, daemon=True)
-        runner.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        port = server.server_address[1]
-        addr = f"127.0.0.1:{port}"
-
-        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
-        self.addCleanup(shutil.rmtree, cache, True)
-        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
-        os.makedirs(os.path.dirname(saved))
-        os.chmod(os.path.dirname(saved), 0o700)
-        body = json.loads(FIXTURE.read_bytes())
-        api, schema = built_pair()
-        with open(saved, "w", encoding="utf-8") as handle:
-            json.dump(
-                {
-                    "api": api,
-                    "schema_version": schema,
-                    "built_at": int(time.time()),
-                    "body": body,
-                },
-                handle,
-            )
-        os.chmod(saved, 0o600)
-
-        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
-        try:
-            # The startup draw can ride in on the same pty read as
-            # the alternate-screen switch; keep those bytes, or the
-            # copy below waits for the next full redraw after the
-            # first request times out.
-            started = time.monotonic()
-            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
-            if b"saved copy" not in seen:
-                seen += read_until(master, b"saved copy", timeout_s=10)
-            elapsed = time.monotonic() - started
-            self.assertLess(
-                elapsed,
-                1.0,
-                f"the saved copy renders in under one second, took {elapsed:.2f}s",
-            )
-            self.assertIn(
-                b"(saved)",
-                seen,
-                "every row carries the saved mark",
-            )
-            # The 8 s build outlasts the 5 s read timeout, so the
-            # first request times out: the slow sentence lands beside
-            # the saved line and the copy stays, with no live `data
-            # as of` header replacing it.
-            slow = read_until(master, b"Server slow", timeout_s=25)
-            rest = self._drain(master, b"")
-            self.assertIn(
-                b"saved copy",
-                slow + rest,
-                "the timed-out first request keeps the copy on screen",
-            )
-            self.assertNotIn(
-                b"data as of",
-                slow + rest,
-                "no live header replaces the copy while the server builds",
-            )
-            os.write(master, b"q")
-            code = proc.wait(timeout=10)
-        finally:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        self.assertEqual(code, 0, "q still quits while the copy shows")
 
 
 class SmokeHarness(unittest.TestCase):

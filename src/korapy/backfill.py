@@ -385,6 +385,17 @@ def _branch_state(branch_ok, repo):
     return branch_ok.get(repo)
 
 
+def _day_known(used_today) -> bool:
+    """Whether this UTC day's release count reads usable. Pure.
+
+    The one day-count predicate: `pick`, `why_line`,
+    `summary_line` and `summary_event` read through it, so the four
+    never disagree about a bad count and a corrupt count fails
+    closed instead of resetting the daily bound.
+    """
+    return isinstance(used_today, int) and not isinstance(used_today, bool) and used_today >= 0
+
+
 def held_label_for(ticket, hold_label=None) -> str:
     """The hold label one ticket is held under. Pure.
 
@@ -618,7 +629,9 @@ def pick(
     their claimed or running areas (one entry per holder area);
     `branch_ok` maps repos to the default-branch reading;
     `used_today` counts this UTC day's releases against
-    `config.max_per_day` (zero means no daily cap). `area_limits`
+    `config.max_per_day` (zero means no daily cap). An unreadable
+    `used_today` (a bool, a non-integer or a negative count) fails
+    closed: every ticket skips naming the day count. `area_limits`
     maps project names to `(cap, caps, prefix)` through
     `limit_parts` (None reads the single lane); `area_errors` maps
     project names to their unresolvable area configuration, and a
@@ -630,9 +643,8 @@ def pick(
     groups = duplicate_groups(open_tickets)
     dup_keys = {group.key for group in groups}
     label = hold_label if isinstance(hold_label, str) and hold_label else iface.HOLD_LABEL
-    if not isinstance(used_today, int) or isinstance(used_today, bool) or used_today < 0:
-        used_today = 0
-    if config.max_per_day > 0:
+    day_unknown = not _day_known(used_today)
+    if config.max_per_day > 0 and not day_unknown:
         remaining = max(0, config.max_per_day - used_today)
     else:
         remaining = None
@@ -651,6 +663,9 @@ def pick(
     for ticket in ordered:
         if not config.enabled:
             skip(ticket, "backfill disabled, held for the maintainer")
+            continue
+        if day_unknown:
+            skip(ticket, "day count unreadable, backfill waits")
             continue
         project = getattr(ticket, "project", "")
         area_problem = (area_errors or {}).get(project) if isinstance(area_errors, dict) else None
@@ -764,6 +779,8 @@ def why_line(
     label = hold_label if isinstance(hold_label, str) and hold_label else iface.HOLD_LABEL
     if not config.enabled:
         return "held: backfill disabled"
+    if not _day_known(used_today):
+        return "held: backfill not eligible: day count unreadable, backfill waits"
     slots = free_slots if isinstance(free_slots, dict) else {}
     underway = proceeding if isinstance(proceeding, dict) else {}
     project = getattr(ticket, "project", "")
@@ -822,6 +839,8 @@ def skip_category(reason) -> str:
         return "no-free-slot"
     if "daily bound" in reason:
         return "daily-bound"
+    if "day count unreadable" in reason:
+        return "day-unknown"
     if "duplicate of another open ticket" in reason:
         return "duplicate"
     if "not held by" in reason:
@@ -891,10 +910,12 @@ def summary_line(found, *, free_slots, proceeding=None, config, used_today, prev
         free = "free=-"
         taken = "proceeding=-"
         room = "release_room=-"
+    day_ok = _day_known(used_today)
+    used_text = str(used_today) if day_ok else "-"
     if config.max_per_day > 0:
-        daily = f"daily={used_today}/{config.max_per_day}"
+        daily = f"daily={used_text}/{config.max_per_day}"
     else:
-        daily = f"daily={used_today}/off"
+        daily = f"daily={used_text}/off"
     verb = "would-release" if preview else "released"
     head = "backfill: preview:" if preview else "backfill: summary:"
     return f"{head} held={held} {verb}={released} {skipped} {free} {taken} {room} {daily}"
@@ -924,6 +945,7 @@ def summary_event(found, *, free_slots, proceeding=None, config, used_today, rel
         room[str(project)] = release_room(have, count)
     counts = skip_counts(found)
     held = len(found.picked or ()) + len(found.skipped or ())
+    day_ok = _day_known(used_today)
     return {
         "event": SUMMARY_EVENT,
         "at": at,
@@ -933,7 +955,7 @@ def summary_event(found, *, free_slots, proceeding=None, config, used_today, rel
         "free": free,
         "proceeding": taken,
         "release_room": room,
-        "used": used_today,
+        "used": used_today if day_ok else -1,
         "cap": config.max_per_day,
         "top": top_category(counts),
     }

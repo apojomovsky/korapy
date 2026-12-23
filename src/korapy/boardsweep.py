@@ -9,9 +9,22 @@ Store flag reads and writes ride on the passed store; every tracker
 call stays with the caller, so tests inject fakes at the reader seam.
 """
 
+import math
 from typing import NamedTuple
 
-from korapy import boardstatus, quotacli
+from korapy import boardstatus, hold, quotacli, settings
+
+settings.register(
+    "board.claimed_max_age_s",
+    int,
+    86400,
+    "seconds a claimed card may sit with no live agent and no open pull request before it counts as stale",
+)
+
+#: Seconds a claimed card may sit with no live agent and no open pull
+#: request before the stale check names it. The one default behind
+#: the ``board.claimed_max_age_s`` setting above.
+DEFAULT_CLAIMED_MAX_AGE_S = 86400
 
 
 class Card(NamedTuple):
@@ -92,7 +105,9 @@ def _want_name(names, option_id, derived):
     return reverse.get(option_id, derived)
 
 
-def status_moves(cards, *, names, ids, claims, records, pulls, pulls_error="", now) -> tuple:
+def status_moves(
+    cards, *, names, ids, claims, records, pulls, pulls_error="", now, held=None, merged=None
+) -> tuple:
     """``(moves, notes)`` for the cards on the board. Pure.
 
     A card whose ``decide`` says write is drifted; a card a person
@@ -100,24 +115,39 @@ def status_moves(cards, *, names, ids, claims, records, pulls, pulls_error="", n
     unchanged) rests, as does a card already at its derived value.
     Open cards rest with one note each when the pulls listing is
     unknown, the way the pass rests them; closed cards derive Done
-    with no pulls. ``names`` maps live display names to option ids,
+    with no pulls. An in-scope merged linked pull derives Done while
+    the issue stays open, scoped the way the dispatch gate scopes it
+    by the caller. ``names`` maps live display names to option ids,
     ``ids`` derived keys to option ids, ``claims`` holds live-claimed
     ``(repo, number)`` keys (dead claims read as unclaimed, so the
-    caller filters them out), ``records`` the last-set records.
+    caller filters them out), ``records`` the last-set records,
+    ``merged`` the issue numbers holding an in-scope merged linked
+    pull (None reads as unknown, like ``pulls``). ``held`` holds the
+    keys the maintainer holds: a held card is never Claimed, so it
+    derives Done (merged pull), In review (open pull) or Available.
     """
+    held_keys = set(held) if held is not None else set()
     moves: list = []
     notes: list = []
     for card in sorted(cards, key=lambda item: (item.repo, item.number)):
         key = (card.repo, card.number)
         if card.state == "closed":
             has_open_pull = False
-        elif pulls is None:
+            has_merged_pull = False
+        elif pulls is None or merged is None:
             notes.append(f"{card.repo}#{card.number}: {pulls_error}")
             continue
         else:
             has_open_pull = card.number in pulls
+            has_merged_pull = card.number in merged
         claimed = key in claims
-        derived = boardstatus.derive(card.state, has_open_pull, claimed)
+        derived = boardstatus.derive(
+            card.state,
+            has_open_pull,
+            claimed,
+            held=key in held_keys,
+            has_merged_pull=has_merged_pull,
+        )
         current = names.get(card.status) if card.status else ""
         action, payload = boardstatus.decide(current, records.get(key), derived, ids)
         if action != "write":
@@ -163,6 +193,120 @@ def missing_moves(cards, *, present, now) -> tuple:
     return tuple(moves)
 
 
+def claimed_max_age_limit(root=None) -> int:
+    """One pass's stale-claim window: the ``board.claimed_max_age_s`` setting.
+
+    ``root`` adds the ops root's project file to the host setting;
+    without one only the host setting resolves. An unreadable value
+    reads as the default window through ``claimed_window_or_default``,
+    so a misconfigured window names long-stale cards past the default
+    instead of stalling the sweep. The one resolver every stale-claim
+    reader shares, now including the doctor: the window stays
+    host-wide on purpose, one age for every project, while hold labels
+    still resolve per project.
+    """
+    return claimed_window_or_default(settings.load(root=root)["board.claimed_max_age_s"])
+
+
+def claimed_window_or_default(max_age_s):
+    """The stale-claim window in seconds, or the default when unreadable. Pure.
+
+    The one normalization every stale-claim reader shares, so a
+    misconfigured window names stale cards past the default instead
+    of reading quiet in one layer and unknown in another.
+    """
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        return DEFAULT_CLAIMED_MAX_AGE_S
+    if not math.isfinite(max_age_s) or max_age_s <= 0:
+        return DEFAULT_CLAIMED_MAX_AGE_S
+    return max_age_s
+
+
+class StaleClaim(NamedTuple):
+    """One claimed card with no live agent and no open pull request."""
+
+    repo: str
+    number: int
+    age_s: float  # seconds since the claim was last touched
+    last_event: str  # the last agent event, or "no registry entry"
+
+
+def stale_claimed(
+    rows,
+    *,
+    live,
+    pulls=None,
+    hold_label=hold.HOLD_LABEL,
+    managed_prefix=None,
+    now,
+    max_age_s=DEFAULT_CLAIMED_MAX_AGE_S,
+) -> tuple:
+    """The stale claimed rows among ``rows``. Pure.
+
+    ``rows`` are plain mappings with ``repo``, ``number`` and
+    ``claimed_at``, plus the optional ``agent`` (the claim holder, or
+    ``holder``), ``labels``, ``last_event`` and ``review_round`` (a
+    review round never lands here). A row is stale when it names a
+    holder, is not held (through ``hold.labels_held`` with
+    ``hold_label``; None disables the hold read), is older than the
+    window (``claimed_window_or_default``), has no live agent and no
+    open pull request. ``live`` holds the ``(repo, number)`` keys with
+    a live agent, or None when liveness is unknown: unknown reads
+    every claim as live, so a caller without live state keeps
+    today's behavior instead of flagging claims it cannot prove
+    dead. ``pulls`` holds the keys with an open pull request, or
+    None when the listing is unknown: unknown lists the card anyway,
+    the way callers without a pulls listing read today.
+    ``managed_prefix`` skips holders outside one agent namespace
+    (None lists every holder). Malformed rows are skipped. Sorted by
+    repo and number.
+    """
+    window = claimed_window_or_default(max_age_s)
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return ()
+    if live is None:
+        return ()
+    live_keys = set(live)
+    pull_keys = set(pulls) if pulls is not None else set()
+    found = []
+    for item in rows or ():
+        if not isinstance(item, dict):
+            continue
+        repo = item.get("repo")
+        number = item.get("number")
+        claimed_at = item.get("claimed_at")
+        if (
+            not isinstance(repo, str)
+            or not repo
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or isinstance(claimed_at, bool)
+            or not isinstance(claimed_at, (int, float))
+        ):
+            continue
+        holder = item.get("agent", item.get("holder", ""))
+        if not isinstance(holder, str) or not holder:
+            continue
+        if managed_prefix is not None and not holder.startswith(managed_prefix):
+            continue
+        if item.get("review_round") is True:
+            continue
+        if hold_label is not None and hold.labels_held(item.get("labels"), hold_label):
+            continue
+        key = (repo, number)
+        if key in live_keys or key in pull_keys:
+            continue
+        age = now - claimed_at
+        if age <= window:
+            continue
+        last_event = item.get("last_event")
+        if not isinstance(last_event, str) or not last_event:
+            last_event = "no registry entry"
+        found.append(StaleClaim(repo, number, age, last_event))
+    found.sort()
+    return tuple(found)
+
+
 def live_claims(claims, live) -> set:
     """The live claims among ``claims``. Pure.
 
@@ -188,11 +332,13 @@ def reconcile(
     ids,
     pulls,
     pulls_error="",
+    merged=None,
     now,
     complete,
     status_active,
     adopt_active,
     live=None,
+    held=None,
 ):
     """Record this poll's drift verdicts, returning ``(moves, notes)``.
 
@@ -205,12 +351,13 @@ def reconcile(
     cards when the status step is inactive (an unmapped project cannot
     drift). Only live claims derive Claimed: ``live`` holds the
     ``(repo, number)`` keys with a live agent (None reads every
-    claim as live), so a stale Claimed card drifts back to Available
-    or In review. A failed poll never reaches here, so nothing is
-    recorded on partial knowledge. The first sighting wins: a card
-    that stays drifted keeps its original ``since``, seeded from the
-    card's last change, so the recorded age agrees with the plan's
-    drift age.
+    claim as live), so a stale Claimed card drifts back to Done
+    (merged pull), Available or In review. ``held`` holds the keys the
+    maintainer holds: a held card is never Claimed. A failed poll never
+    reaches here, so nothing is recorded on partial knowledge. The
+    first sighting wins: a card that stays drifted keeps its original
+    ``since``, seeded from the card's last change, so the recorded age
+    agrees with the plan's drift age.
     """
     claims = set()
     records = {}
@@ -230,7 +377,9 @@ def reconcile(
             records=records,
             pulls=pulls,
             pulls_error=pulls_error,
+            merged=merged,
             now=now,
+            held=held,
         )
         moves.extend(found)
         flagged = {(move.repo, move.number) for move in found}

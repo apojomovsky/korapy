@@ -1937,7 +1937,7 @@ function recordedBucket(bucket) {
   );
 }
 
-function renderGithubCard(github, limitsGithub, nowMs) {
+function renderGithubCard(github, limitsGithub) {
   const card = limitCard(
     "gh-h",
     "GitHub request budget",
@@ -2017,7 +2017,7 @@ function hasStr(row, key) {
   return row !== null && typeof row === "object" && typeof row[key] === "string";
 }
 
-function renderSlotsCard(capacity, drive, resources, limitsSlots, nowMs) {
+function renderSlotsCard(capacity, drive, resources, limitsSlots) {
   const card = limitCard(
     "host-h",
     "Slots and host",
@@ -2286,7 +2286,7 @@ function renderHeldCard(holds, drive, nowMs) {
   return card;
 }
 
-function renderWaitingCard(drive, plan, nowMs) {
+function renderWaitingCard(drive, plan) {
   const card = limitCard(
     "wait-h",
     "Waiting on a limit",
@@ -2371,11 +2371,11 @@ function renderLimits(holder) {
   const grid = document.createElement("div");
   grid.className = "limit-grid";
   grid.appendChild(renderProviderCard(doc.quota, limits.provider, nowMs));
-  grid.appendChild(renderGithubCard(doc.github, limits.github, nowMs));
-  grid.appendChild(renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots, nowMs));
-  grid.appendChild(renderDiskCard(doc.disk, limits.disk, nowMs));
+  grid.appendChild(renderGithubCard(doc.github, limits.github));
+  grid.appendChild(renderSlotsCard(doc.capacity, doc.drive, doc.resources, limits.slots));
+  grid.appendChild(renderDiskCard(doc.disk, limits.disk));
   grid.appendChild(renderHeldCard(doc.holds, doc.drive, nowMs));
-  grid.appendChild(renderWaitingCard(doc.drive, doc.plan, nowMs));
+  grid.appendChild(renderWaitingCard(doc.drive, doc.plan));
   holder.appendChild(grid);
 }
 

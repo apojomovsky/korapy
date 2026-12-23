@@ -34,7 +34,7 @@ import sys
 import time
 from typing import Any
 
-from korapy import board, settings, sync
+from korapy import board, hold, settings, sync
 from korapy import tracker as iface
 from korapy.gitenv import clean_env
 from korapy.github import forge as ghforge
@@ -299,7 +299,9 @@ def _has_board_reader(tracker) -> bool:
     return trackers.is_board_tracker(tracker)
 
 
-def _board_step(store, tracker, tracker_repo, *, operators, now, root=None):
+def _board_step(
+    store, tracker, tracker_repo, *, operators, now, root=None, hold_label=hold.HOLD_LABEL
+):
     """The board poll for one board repo, merged into the pass report.
 
     Only the board's own failures are caught here (a live check the
@@ -334,6 +336,7 @@ def _board_step(store, tracker, tracker_repo, *, operators, now, root=None):
         operators=operators,
         now=now,
         max_pages=tracker.board_poll_pages,
+        hold_label=hold_label,
     )
 
 
@@ -516,6 +519,7 @@ def _sync_body(
                     operators=operators,
                     now=now,
                     root=root,
+                    hold_label=settings.load(root=root, repo=name)["board.hold_label"],
                 )
         except board.StoreError as problem:
             _err(str(problem), err)

@@ -209,7 +209,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 17,
+                "schema_version": 18,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -394,6 +394,7 @@ class FullDocument(unittest.TestCase):
                     "held_attention": "unknown",
                     "merge_refusals": "unknown",
                     "ship_gave_up": "unknown",
+                    "ui_reviews": "unknown",
                     "items": "unknown",
                 },
                 "plan": {
@@ -563,7 +564,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 17)
+        self.assertEqual(doc["schema_version"], 18)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1344,6 +1345,24 @@ class ProjectsSection(unittest.TestCase):
         doc = doc_of(projects_view=ValueError("registry gone"))
         self.assertEqual(doc["projects"], {"error": "registry gone"})
         self.assertIsInstance(doc["agents"], list)
+
+
+class DriveBranchReadings(unittest.TestCase):
+    """The drive section carries the journaled branch readings.
+
+    Ticket 2307: the per-repo default-branch words (green/red/
+    unreadable/unknown/running) ride the drive section verbatim so
+    the TUI status bar can show the segment without a new section.
+    """
+
+    def test_drive_section_carries_branch_readings(self):
+        readings = {"acme/app": "red", "acme/other": "green"}
+        doc = doc_of(drive_view={"last_exit": 0, "branch_readings": readings})
+        self.assertEqual(doc["drive"]["branch_readings"], readings)
+
+    def test_drive_section_without_readings_has_no_branch_field(self):
+        doc = doc_of(drive_view={"last_exit": 0})
+        self.assertNotIn("branch_readings", doc["drive"])
 
 
 class HoldsAreaErrors(unittest.TestCase):
@@ -2349,7 +2368,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 17)
+        self.assertEqual(doc["schema_version"], 18)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
