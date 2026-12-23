@@ -19,6 +19,7 @@ import {
   rowStatus,
   stampAgo,
   stopPeek,
+  ticketHash,
   ticketRefOf,
   updateAgentPane,
 } from "./agent.js";
@@ -227,10 +228,11 @@ function parseLogQuery(raw) {
   };
 }
 
-// The pane id off the hash: copy-link encodes it, so the router
-// decodes it back. A hand-typed hash no encoder ever wrote keeps
-// its raw slice instead of missing the pane.
-function decodeAgentId(raw) {
+// One id segment off the hash (an agent id, a ticket's repo): the
+// link builders encode it, so the router decodes it back. A
+// hand-typed hash no encoder ever wrote keeps its raw slice instead
+// of missing its view.
+function decodeSegment(raw) {
   try {
     return decodeURIComponent(raw);
   } catch {
@@ -262,13 +264,13 @@ function parseRoute(raw) {
       return { view: "ticket", repo: null, number: parts[0], project: queryParam(query, "project") };
     }
     if (parts.length === 2 && parts[0] !== "" && /^\d+$/.test(parts[1])) {
-      return { view: "ticket", repo: parts[0], number: parts[1], project: queryParam(query, "project") };
+      return { view: "ticket", repo: decodeSegment(parts[0]), number: parts[1], project: queryParam(query, "project") };
     }
   }
   if (hash.startsWith("#/a/")) {
     const raw = hash.slice("#/a/".length);
     if (raw !== "" && raw.indexOf("/") === -1) {
-      return { view: "agent", id: decodeAgentId(raw) };
+      return { view: "agent", id: decodeSegment(raw) };
     }
   }
   return { view: "home", notice: "Unknown view. Showing Home instead." };
@@ -715,10 +717,6 @@ function cardTone(row, agent, needs) {
   return null;
 }
 
-function ticketHash(repo, number) {
-  return "#/t/" + repo + "/" + String(number);
-}
-
 function cardMeta(doc, rowsByKey, held, row, nowS) {
   const meta = textEl("span", "");
   meta.className = "tcard__meta";
@@ -978,7 +976,12 @@ function focusBand(doc) {
     label.appendChild(textEl("span", "Focus"));
     label.lastChild.className = "eyebrow";
     const title = document.createElement("strong");
-    title.appendChild(linkEl(band.ticket, "#/t/" + band.ticket.replace("#", "/")));
+    const parsed = blockerRef(band.project, band.ticket);
+    title.appendChild(
+      parsed === null
+        ? textEl("span", band.ticket)
+        : linkEl(band.ticket, ticketHash(parsed.repo, parsed.number)),
+    );
     if (row && row.title) {
       title.appendChild(textEl("span", " " + row.title));
     }

@@ -335,10 +335,52 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         window = body[null_branch : null_branch + 400]
         self.assertIn("pauseButton.disabled = true", window)
 
-    def test_agent_id_is_decoded_off_the_hash(self):
-        route = js_body(next_text("app.js"), "function parseRoute(raw)")
-        self.assertIn("decodeAgentId", route)
-        self.assertIn("decodeURIComponent", next_text("app.js"))
+    def test_id_segments_are_decoded_off_the_hash(self):
+        app = next_text("app.js")
+        route = js_body(app, "function parseRoute(raw)")
+        self.assertIn('view: "agent", id: decodeSegment(raw)', route)
+        self.assertIn('view: "ticket", repo: decodeSegment(parts[0])', route)
+        self.assertIn("decodeURIComponent(raw)", js_body(app, "function decodeSegment(raw)"))
+
+    def test_ticket_links_share_one_encoding_builder(self):
+        agent = next_text("agent.js")
+        builder = js_body(agent, "export function ticketHash(")
+        self.assertIn("encodeURIComponent(String(repo))", builder)
+        self.assertEqual(agent.count('"#/t/"'), 1)
+        app = next_text("app.js")
+        self.assertNotIn("function ticketHash(", app)
+        # The router reads the prefix; no shell link builds it by hand.
+        self.assertNotIn('"#/t/" +', app)
+
+    def test_every_pane_status_draws_a_glyph(self):
+        words = re.search(r"AGENT_STATUSES = \{(.*?)\n\}", next_text("words.js"), re.DOTALL)
+        assert words is not None
+        statuses = re.findall(r'^  "([a-z]+)":', words.group(1), re.MULTILINE)
+        self.assertIn("running", statuses)
+        css = next_text("components.css")
+        # `unknown` is what rowStatus reads for a word outside the table.
+        for status in [*statuses, "unknown"]:
+            with self.subTest(status=status):
+                rule = re.search(
+                    r'\.status\[data-status="' + status + r'"\]::before[^{]*\{([^}]*)\}', css
+                )
+                assert rule is not None, "no glyph rule for " + status
+                self.assertIn("content:", rule.group(1))
+
+    def test_stampless_peek_line_reads_as_its_text_alone(self):
+        agent = next_text("agent.js")
+        clock = js_body(agent, "export function wallTime(")
+        self.assertNotIn('"unknown"', clock)
+        # An unreadable stamp reads null, never the stamp itself.
+        self.assertRegex(clock, r"match === null\) \{\s*return null;")
+        lines = js_body(agent, "export function renderPeekLines(")
+        guard = lines.find("if (clock !== null) {")
+        self.assertGreater(guard, -1)
+        self.assertGreater(lines.find('createElement("time")'), guard)
+        # With no time element the text still sits in the text column.
+        rule = re.search(r"^\.log__text\s*\{([^}]*)\}", next_text("components.css"), re.MULTILINE)
+        assert rule is not None
+        self.assertIn("grid-column: 2", rule.group(1))
 
     def test_shell_freshness_shares_the_pane_duration(self):
         app = next_text("app.js")

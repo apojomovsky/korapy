@@ -8,7 +8,7 @@
  *
  * CSP. No rule depends on a style attribute or an inline script. State
  * is expressed with attributes the scripts set as data, never as style:
- *   data-status="running|quiet|lost|failed|ended|held|you|ok|warn|error"
+ *   data-status="running|quiet|lost|failed|ended|held|you|ok|warn|error|unknown"
  *   data-tone="ok|run|you|warn|err|idle"
  *   aria-selected, aria-current, aria-pressed, aria-busy, hidden
  * Meter widths are SVG attributes (width="42"), not CSS.
@@ -611,6 +611,10 @@ a.ref:hover { color: var(--accent); }
 .status[data-status="warn"] { color: var(--warn); }
 .status[data-status="warn"]::before { content: "\25B2"; content: "\25B2" / ""; font-size: 0.625rem; }
 
+/* unknown: a status word the UI does not know, or none sent. */
+.status[data-status="unknown"] { color: var(--text-2); }
+.status[data-status="unknown"]::before { content: "?"; content: "?" / ""; font-weight: var(--fw-bold); }
+
 /* A status as a pill (pane heads, verdict chips). */
 .pill {
   display: inline-flex;
@@ -1198,7 +1202,8 @@ a.tile:hover { border-color: var(--border-strong); text-decoration: none; color:
 .log__line:hover { background: var(--surface-3); }
 
 .log__line time { color: var(--text-3); }
-.log__text { overflow-wrap: anywhere; white-space: pre-wrap; }
+/* Pinned to the text column: a line with no time leaves its time blank. */
+.log__text { grid-column: 2; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .log__line[data-tone="run"] .log__text { color: var(--run); }
 .log__line[data-tone="ok"] .log__text { color: var(--ok); }
