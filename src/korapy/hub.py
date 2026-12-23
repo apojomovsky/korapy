@@ -671,7 +671,7 @@ def backup_hub(source: str, dest: str) -> str:
     try:
         try:
             src = sqlite3.connect(
-                f"file:{source}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1000
+                paths.sqlite_read_only_uri(source), uri=True, timeout=_BUSY_TIMEOUT_MS / 1000
             )
         except sqlite3.Error as err:
             raise HubError(f"cannot read hub store {source}: {err}") from None

@@ -163,7 +163,7 @@ def write_record(repo, number, head, env=None, now=None):
     paths.ensure_dir(os.path.dirname(target))
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".ui-review.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with paths.open_fd(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())

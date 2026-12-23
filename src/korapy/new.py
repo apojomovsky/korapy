@@ -337,7 +337,7 @@ def _write_file(target, rel, blob):
     except OSError as err:
         raise NewError(f"korapy: cannot write {full}: {err}") from None
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with paths.open_fd(fd, "wb") as handle:
             handle.write(blob)
     except OSError as err:
         raise NewError(f"korapy: cannot write {full}: {err}") from None

@@ -25,7 +25,7 @@ import re
 import tempfile
 from typing import NamedTuple
 
-from korapy import coord, tracker as iface
+from korapy import coord, paths, tracker as iface
 
 #: Where decision records live under the ops root.
 DECISIONS_DIRNAME = "decisions"
@@ -200,7 +200,7 @@ def _write_file(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".decision-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with paths.open_fd(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())

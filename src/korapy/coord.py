@@ -285,7 +285,7 @@ def _write_lease(data, root=None):
     paths.ensure_dir(os.path.dirname(path))
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".lease-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with paths.open_fd(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())

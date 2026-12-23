@@ -312,7 +312,7 @@ def mint_token(path: str) -> None:
     except OSError as err:
         raise ServeError(f"cannot mint token file {path}: {err}") from None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with paths_mod.open_fd(fd, "w", encoding="utf-8") as handle:
             handle.write(secrets.token_hex(32) + "\n")
         os.chmod(path, paths_mod.FILE_MODE)
     except OSError as err:

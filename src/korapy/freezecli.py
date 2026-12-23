@@ -76,19 +76,7 @@ def cmd_start(args, *, live_total, sleep, now, out, err, freeze_file, pause_file
                 )
             else:
                 try:
-                    handle = os.fdopen(created_pause, "w", encoding="utf-8")
-                except OSError:
-                    try:
-                        os.close(created_pause)
-                    except OSError:
-                        pass
-                    try:
-                        os.remove(pause_file)
-                    except OSError:
-                        pass
-                    raise
-                try:
-                    with handle:
+                    with paths.open_fd(created_pause, "w", encoding="utf-8") as handle:
                         handle.write(freeze.pause_text(reason) + "\n")
                 except OSError:
                     try:

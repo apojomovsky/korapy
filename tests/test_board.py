@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 from typing import Any
 
-from korapy import board, boardstatus
+from korapy import board, boardstatus, paths
 
 
 def reading(repo="app", number=7, **over: Any):
@@ -1201,7 +1201,7 @@ class OpenTest(unittest.TestCase):
             with mock.patch("os.path.exists", return_value=False):
                 with self.assertRaises(board.StoreError):
                     board.Store(_RacingConn()).backup_into(candidate)
-            check = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
+            check = sqlite3.connect(paths.sqlite_read_only_uri(candidate), uri=True)
             try:
                 name = check.execute(
                     "SELECT name FROM sqlite_master WHERE name='winner'"
@@ -1226,7 +1226,7 @@ class OpenTest(unittest.TestCase):
             with mock.patch("os.path.exists", return_value=False):
                 with self.assertRaises(board.StoreError):
                     board.Store(_RacingConn()).backup_into(candidate)
-            check = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
+            check = sqlite3.connect(paths.sqlite_read_only_uri(candidate), uri=True)
             try:
                 name = check.execute(
                     "SELECT name FROM sqlite_master WHERE name='winner'"
