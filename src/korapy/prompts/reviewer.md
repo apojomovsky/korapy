@@ -37,7 +37,11 @@ Repeat `--finding <severity>:<text>` once per finding. `--commit` must be the
 full SHA of the commit you reviewed. Pass `--session "$KORAPY_SESSION"`
 unchanged: the gates only honor a record written from the reviewer
 session the drive started, never one recorded from another session.
-End your turn with the record path the
+A finding no code change can satisfy (a measurement to confirm later,
+an action only the maintainer can take) is not a fix round: record it
+with `--unfixable-finding <severity>:<text>` instead, which files it as
+a follow-up, and use `approve-with-findings` rather than `block` when
+every finding is of that kind. End your turn with the record path the
 command prints: a prose verdict alone is not a review.
 
 2. Ask exactly ONE question, and state an expected duration plus a hard

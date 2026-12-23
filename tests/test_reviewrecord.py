@@ -630,6 +630,32 @@ class VerbTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual((payload["verdict"], payload["inherited_from"]), ("approve", None))
 
+    def test_an_unfixable_finding_records_its_verdict(self):
+        code, out, _ = self.record(
+            "HEAD",
+            "--reviewer",
+            "reviewer-1",
+            "--finding",
+            "normal: add a test",
+            "--unfixable-finding",
+            "normal: confirm the p99 later",
+        )
+        self.assertEqual(code, 0)
+        record = reviewrecord.read_record(REPO, 7, self.head)
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(
+            record["findings"],
+            [
+                {"severity": "normal", "text": "add a test"},
+                {"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"},
+            ],
+        )
+        code, out, _ = self.show()
+        self.assertEqual(code, 0)
+        self.assertIn("- normal: add a test", out)
+        self.assertIn("- normal [unfixable]: confirm the p99 later", out)
+
     def test_show_without_a_record_exits_1(self):
         code, _, err = self.show()
         self.assertEqual(code, 1)
@@ -912,6 +938,124 @@ class SeverityThresholdTest(unittest.TestCase):
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual(found["findings"], [{"severity": "low", "text": "t"}])
+
+
+class UnfixableFindingTest(unittest.TestCase):
+    """Findings the worker cannot fix: filed, never sent back.
+
+    A reviewer marks a finding no code change can satisfy (a
+    measurement to confirm later, an action only the maintainer can
+    take) with the `unfixable` finding verdict. Unfixable findings
+    never meet the fix-round threshold, so a record whose only
+    findings are unfixable wants no fix round and ships; anything
+    else (including a blank or unknown verdict) reads as fixable, so
+    the loop never silently files a finding it cannot grade.
+    """
+
+    def record(self, verdict, findings, **kw):
+        return {
+            "repo": REPO,
+            "number": 1,
+            "verdict": verdict,
+            "findings": findings,
+            "reviewer": "reviewer-1",
+            "author": "author-1",
+            **kw,
+        }
+
+    def test_only_the_unfixable_verdict_reads_as_unfixable(self):
+        self.assertTrue(reviewrecord.is_unfixable({"severity": "normal", "verdict": "unfixable"}))
+        for entry in (
+            {"severity": "normal", "text": "t"},
+            {"severity": "normal", "text": "t", "verdict": ""},
+            {"severity": "normal", "text": "t", "verdict": "fix"},
+            {"severity": "normal", "text": "t", "verdict": "later"},
+            {"severity": "normal", "text": "t", "verdict": None},
+            "a bare string finding",
+            None,
+        ):
+            with self.subTest(entry=entry):
+                self.assertFalse(reviewrecord.is_unfixable(entry))
+
+    def test_an_unfixable_finding_meets_no_threshold(self):
+        findings = [{"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"}]
+        for threshold in ("high", "normal", "low"):
+            with self.subTest(threshold=threshold):
+                self.assertFalse(reviewrecord.meets_threshold(findings, threshold))
+
+    def test_an_unfixable_high_finding_meets_no_threshold(self):
+        findings = [
+            {"severity": "high", "text": "maintainer must rotate the key", "verdict": "unfixable"}
+        ]
+        self.assertFalse(reviewrecord.meets_threshold(findings))
+
+    def test_a_fixable_finding_beside_unfixable_still_meets_the_threshold(self):
+        findings = [
+            {"severity": "normal", "text": "missing test"},
+            {"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"},
+        ]
+        self.assertTrue(reviewrecord.meets_threshold(findings))
+
+    def test_approve_with_only_unfixable_findings_wants_no_fix(self):
+        record = self.record(
+            "approve-with-findings",
+            [{"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"}],
+        )
+        self.assertFalse(reviewrecord.fix_wanted(record))
+
+    def test_a_block_with_only_unfixable_findings_still_wants_a_fix(self):
+        record = self.record(
+            "block",
+            [{"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"}],
+        )
+        self.assertTrue(reviewrecord.fix_wanted(record))
+
+    def test_the_partition_keeps_order(self):
+        findings = [
+            {"severity": "normal", "text": "missing test"},
+            {"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"},
+            "a bare string finding",
+        ]
+        self.assertEqual(
+            reviewrecord.fixable_findings(findings),
+            [{"severity": "normal", "text": "missing test"}, "a bare string finding"],
+        )
+        self.assertEqual(
+            reviewrecord.unfixable_findings(findings),
+            [{"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"}],
+        )
+
+    def test_same_fixable_findings_ignores_order_and_unfixable(self):
+        previous = [
+            {"severity": "normal", "text": "missing test"},
+            {"severity": "high", "text": "data loss", "location": "rows.py"},
+        ]
+        current = [
+            {"severity": "high", "location": "rows.py", "text": "data loss"},
+            {"severity": "normal", "text": "missing test"},
+            {"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"},
+        ]
+        self.assertTrue(reviewrecord.same_fixable_findings(previous, current))
+        self.assertTrue(reviewrecord.same_fixable_findings(current, previous))
+
+    def test_same_fixable_findings_spots_a_changed_finding(self):
+        previous = [{"severity": "normal", "text": "missing test"}]
+        for current in (
+            [{"severity": "normal", "text": "missing test for the empty row"}],
+            [{"severity": "high", "text": "missing test"}],
+            [{"severity": "normal", "text": "missing test"}, {"severity": "low", "text": "typo"}],
+            [],
+        ):
+            with self.subTest(current=current):
+                self.assertFalse(reviewrecord.same_fixable_findings(previous, current))
+
+    def test_same_fixable_findings_needs_a_fixable_ask_on_both_sides(self):
+        self.assertFalse(
+            reviewrecord.same_fixable_findings(
+                [{"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"}],
+                [{"severity": "normal", "text": "confirm the p99 later", "verdict": "unfixable"}],
+            )
+        )
 
 
 class DefaultThresholdAgreementTest(unittest.TestCase):
