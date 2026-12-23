@@ -804,6 +804,7 @@ class SendbackSettlementTest(unittest.TestCase):
         self.assertIsNotNone(row)
         assert row is not None
         self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], SHA_A)
         self.assertEqual(
             filed.calls,
             [
@@ -853,6 +854,7 @@ class SendbackSettlementTest(unittest.TestCase):
         self.assertIsNotNone(row)
         assert row is not None
         self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], SHA_A)
         self.assertEqual(len(resume.calls), 2)
         self.assertEqual(launcher.calls, [])
         self.assertEqual(len(events), 1)

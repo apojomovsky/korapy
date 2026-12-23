@@ -1269,7 +1269,9 @@ def pipeline_sendback_step(
                 )
             return result
         routed = replace(result, stage="stuck", action="flag_stuck")
-        store.pipeline_set(repo, number, "stuck", now=now, fix_rounds=result.rounds)
+        store.pipeline_set(
+            repo, number, "stuck", now=now, fix_rounds=result.rounds, stuck_head=result.head
+        )
         if events is not None:
             events.append(
                 {
@@ -1286,7 +1288,14 @@ def pipeline_sendback_step(
     if event is None or result.outcome == "refused":
         return result
     if result.stage != stage or result.rounds != stored_rounds:
-        store.pipeline_set(repo, number, result.stage, now=now, fix_rounds=result.rounds)
+        store.pipeline_set(
+            repo,
+            number,
+            result.stage,
+            now=now,
+            fix_rounds=result.rounds,
+            stuck_head=result.head if result.stage == "stuck" else None,
+        )
     if (
         result.outcome in ("resumed", "launched")
         and not result.notice
