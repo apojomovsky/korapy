@@ -12,7 +12,7 @@ call stays with the caller, so tests inject fakes at the reader seam.
 import math
 from typing import NamedTuple
 
-from korapy import boardstatus, hold, quotacli, settings
+from korapy import board, boardstatus, hold, quotacli, settings
 
 settings.register(
     "board.claimed_max_age_s",
@@ -48,6 +48,19 @@ class Move(NamedTuple):
     kind: str  # "add" (onto the board) | "set" (Status to ``want``)
     want: str  # the Status display name to set, "" for an add-move
     age_s: float  # seconds out of step, from the card's last change
+
+
+def open_issues(cards) -> tuple:
+    """The open issues among ``cards``, in order. Pure.
+
+    The one reading set every Status path resolves claims and pulls
+    for: a closed card derives Done whatever its claim or pulls say,
+    and a pull-request card carries no Status, so a claim row behind
+    either is never read. ``board.is_ticket`` decides the kind, so the
+    sweep's normalized cards (issues only, no kind) read as issues;
+    None reads as empty.
+    """
+    return tuple(card for card in cards or () if board.is_ticket(card) and card.state != "closed")
 
 
 def poll_cards(found) -> list:
@@ -349,23 +362,28 @@ def reconcile(
     complete poll also clears verdicts for rows that are neither on
     the board nor open in the store (history or gone), and for present
     cards when the status step is inactive (an unmapped project cannot
-    drift). Only live claims derive Claimed: ``live`` holds the
-    ``(repo, number)`` keys with a live agent (None reads every
-    claim as live), so a stale Claimed card drifts back to Done
-    (merged pull), Available or In review. ``held`` holds the keys the
+    drift). Claims are read for open cards only: a closed card derives
+    Done whatever its claim says. Only live claims derive Claimed:
+    ``live`` holds the ``(repo, number)`` keys with a live agent (None
+    reads every claim as live), so a stale Claimed card drifts back to
+    Done (merged pull), Available or In review. ``held`` holds the keys the
     maintainer holds: a held card is never Claimed. A failed poll never
     reaches here, so nothing is recorded on partial knowledge. The
     first sighting wins: a card that stays drifted keeps its original
     ``since``, seeded from the card's last change, so the recorded age
     agrees with the plan's drift age.
     """
-    claims = set()
-    records = {}
-    for card in cards:
-        if store.claim_of(card.repo, card.number) is not None:
-            claims.add((card.repo, card.number))
-        records[(card.repo, card.number)] = store.status_set_of(card.repo, card.number)
-    claims = live_claims(claims, live)
+    claims = live_claims(
+        {
+            (card.repo, card.number)
+            for card in open_issues(cards)
+            if store.claim_of(card.repo, card.number) is not None
+        },
+        live,
+    )
+    records = {
+        (card.repo, card.number): store.status_set_of(card.repo, card.number) for card in cards
+    }
     moves: list = []
     notes: list = []
     if status_active:

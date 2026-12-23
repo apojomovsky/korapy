@@ -9,8 +9,10 @@ dir.
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from korapy import board, boardsweep, boardstatus
+from tests.test_tracker import reading
 
 
 REPO = "example/demo"
@@ -42,6 +44,28 @@ def moves_for(cards, **over):
     }
     params.update(over)
     return boardsweep.status_moves(list(cards), **params)
+
+
+class OpenIssuesTest(unittest.TestCase):
+    """The one open-issue reading set behind every Status claim read."""
+
+    def test_keeps_only_open_issues_among_cards_with_one_status(self):
+        cards = [
+            reading(number=7, state="open"),
+            reading(number=8, state="closed"),
+            reading(number=9, state="open", kind="pr"),
+            reading(number=10, state="closed", kind="pr"),
+            reading(number=11, state="open"),
+        ]
+        self.assertEqual([found.number for found in boardsweep.open_issues(cards)], [7, 11])
+
+    def test_a_card_without_a_kind_reads_as_an_issue(self):
+        cards = [card(7, status="Available"), card(8, state="closed", status="Available")]
+        self.assertEqual(boardsweep.open_issues(cards), (cards[0],))
+
+    def test_an_empty_or_missing_board_reads_as_no_cards(self):
+        self.assertEqual(boardsweep.open_issues([]), ())
+        self.assertEqual(boardsweep.open_issues(None), ())
 
 
 class PollCardsTest(unittest.TestCase):
@@ -508,6 +532,31 @@ class ReconcileTest(unittest.TestCase):
         moves, _ = self.reconcile([card(7, status="Available")], live=set())
         self.assertEqual(moves, ())
         self.assertEqual(self.store.drift_flags(), [])
+
+    def test_claims_are_read_for_open_cards_only(self):
+        self.seed(7, agent="agent-1")
+        self.seed(8, state="closed")
+        cards = [card(7, status="Available"), card(8, state="closed", status="Available")]
+        with mock.patch.object(self.store, "claim_of", wraps=self.store.claim_of) as claim_of:
+            moves, _ = self.reconcile(cards)
+        self.assertEqual(claim_of.call_args_list, [mock.call(REPO, 7)])
+        self.assertEqual(
+            [(move.number, move.want) for move in moves], [(7, "Claimed"), (8, "Done")]
+        )
+
+    def test_closed_only_and_empty_polls_read_no_claims(self):
+        with mock.patch.object(self.store, "claim_of", side_effect=AssertionError("claim read")):
+            moves, _ = self.reconcile([card(8, state="closed", status="Available")])
+            self.assertEqual([(move.number, move.want) for move in moves], [(8, "Done")])
+            self.assertEqual(self.reconcile([]), ((), ()))
+
+    def test_a_card_that_closes_between_polls_stops_reading_its_claim(self):
+        self.seed(7, agent="agent-1")
+        moves, _ = self.reconcile([card(7, status="Available")])
+        self.assertEqual([move.want for move in moves], ["Claimed"])
+        with mock.patch.object(self.store, "claim_of", side_effect=board.StoreError("corrupt")):
+            moves, _ = self.reconcile([card(7, state="closed", status="Claimed")])
+        self.assertEqual([move.want for move in moves], ["Done"])
 
 
 if __name__ == "__main__":

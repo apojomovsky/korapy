@@ -6,10 +6,12 @@ runners through ``build_tracker`` defaults.
 """
 
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
-from korapy import settings
+from korapy import board, settings, sync
 from korapy import tracker as iface
 from korapy import trackers
 from korapy.github import gh
@@ -230,6 +232,27 @@ class BackedItemTest(unittest.TestCase):
         tracker.board_schema()
         self.assertEqual(len(graphql_calls(run, "BoardSchemaByNumber")), 1)
         self.assertEqual(len(graphql_calls(run, SINGLE_MARKER)), 2)
+
+    def test_items_cost_one_live_schema_call_beside_a_warm_store_cache(self):
+        """The item path never reads the store cache: the bound is one
+        live schema call per instance, however many items it reads."""
+        with tempfile.TemporaryDirectory(prefix="korapy-item-schema-") as tmp:
+            with board.open_store(os.path.join(tmp, "board.sqlite")) as store:
+                warm = BoardFakeRun()
+                script_schema(warm)
+                sync.cached_board_schema(store, backed_tracker(warm), REPO, now=0.0, max_age=60)
+                run = BoardFakeRun()
+                script_schema(run)
+                nodes = [single_node("PVT_1", number) for number in (7, 8)]
+                run.script(SINGLE_MARKER, [single_payload([node]) for node in nodes])
+                rest_issue(run, 7, repo=REPO)
+                rest_issue(run, 8, repo=REPO)
+                tracker = backed_tracker(run)
+                sync.cached_board_schema(store, tracker, REPO, now=1.0, max_age=60)
+                self.assertEqual(graphql_calls(run, "BoardSchemaByNumber"), [])
+                tracker.item(REPO, 7)
+                tracker.item(REPO, 8)
+                self.assertEqual(len(graphql_calls(run, "BoardSchemaByNumber")), 1)
 
     def test_reads_and_writes_share_the_one_fetch(self):
         from tests.test_board_writes import script_item as script_poll_item
