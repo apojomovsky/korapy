@@ -96,12 +96,12 @@ it stopped at; a new head with green checks derives `head green`
 for that row only, moving `stuck` back to `sent_back` with the
 count reset, so the next pass looks at it again. The same head
 never releases, whatever the checks say, and a new head with red
-or pending checks stays stuck. Rows that predate the recording
-carry no head, so the first green head releases them once. This
-one-time amnesty covers review-findings rows too: without a
-recorded head the pass cannot tell a findings stick from a checks
-stick, so the first green head releases either kind once, and the
-recorded-head rule applies after that. Each pass runs the stuck
+or pending checks stays stuck. Rows that predate the recording carry no head and never
+release on it: the pass adopts the head it reads as the row's
+recorded head and keeps `stuck`, so only a later new head with
+green checks releases them. Without a baseline the pass cannot tell
+a review-findings stick from a checks stick, and a findings stick
+needs a new head. Each pass runs the stuck
 sweep after the no-checks repair: the gate listing skips
 `needs-decision` rows, so first the pass lists the missing stuck
 keys through the same one-listing-per-repo map inside what is left

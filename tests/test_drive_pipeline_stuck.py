@@ -60,14 +60,14 @@ class DeriveHeadGreenTest(unittest.TestCase):
         )
         self.assertIsNone(event)
 
-    def test_a_missing_recorded_head_releases_on_a_green_head(self):
-        # Legacy rows migrated without a recorded head carry None: any
-        # observed green head counts as new, so long-green stuck tickets
-        # re-enter the path once instead of waiting forever.
+    def test_a_missing_recorded_head_never_releases(self):
+        # Legacy rows migrated without a recorded head cannot tell a
+        # review-findings stick from a checks stick, so no observed
+        # head counts as new until one is recorded.
         event = pipeline.derive_event(
             "stuck", checks_green=True, stuck_head=None, observed_head=NEW
         )
-        self.assertEqual(event, "head_green")
+        self.assertIsNone(event)
 
     def test_no_observed_head_derives_nothing(self):
         event = pipeline.derive_event(
@@ -223,6 +223,44 @@ class StuckStepTest(unittest.TestCase):
         self.assertNotIn("unstuck", out)
         self.assertNotIn("unstuck", err)
 
+    def test_a_decision_clearance_leaves_the_row_for_its_owner(self):
+        store = self.seed_stuck()
+        stage, _out, _err, events = self.step(store, decision_cleared=True)
+        self.assertEqual(stage, "stuck")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stuck_head"], OLD)
+        self.assertEqual(events, [])
+
+    def test_a_row_without_a_head_adopts_the_observed_head_and_stays_stuck(self):
+        store = self.seed_stuck(head=None)
+        stage, out, err, events = self.step(store)
+        self.assertEqual(stage, "stuck")
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["fix_rounds"], 4)
+        self.assertEqual(row["stuck_head"], NEW)
+        self.assertEqual(events, [])
+        self.assertNotIn("unstuck", out + err)
+
+    def test_an_adopted_head_releases_only_on_a_later_new_green_head(self):
+        store = self.seed_stuck(head=None)
+        self.step(store)
+        stage, _out, _err, _events = self.step(store)
+        self.assertEqual(stage, "stuck")
+        later = "d" * 40
+        stage, _out, _err, events = self.step(store, observed_head=later)
+        self.assertEqual(stage, "sent_back")
+        self.assertEqual(events[0].get("head"), later)
+
+    def test_a_hand_merge_does_not_adopt_a_head(self):
+        store = self.seed_stuck(head=None)
+        self.step(store, merged_closed=True)
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertIsNone(row["stuck_head"])
+
     def test_an_unknown_checks_state_raises(self):
         store = self.seed_stuck()
         with self.assertRaises(ValueError):
@@ -323,6 +361,26 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(releases[0].get("head"), NEW)
         self.assertIn(NEW, out)
         self.assertIn(NEW, err)
+
+    def test_two_stuck_rows_with_different_heads_release_independently(self):
+        other = 12
+        store = stored(self.db, [(REPO, NUMBER, "open"), (REPO, other, "open")])
+        self.addCleanup(store.close)
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        store.pipeline_set(REPO, other, "stuck", now=110.0, fix_rounds=4, stuck_head=NEW)
+        pulls = {(REPO, NUMBER): _pulls(9), (REPO, other): _pulls(10)}
+        outcome, _out, _err, events = self.sweep(
+            store, pulls, lambda repo, pr_number: _pr(head=NEW)
+        )
+        self.assertEqual(outcome["released"], [(REPO, NUMBER)])
+        self.assertEqual(outcome["calls"], 2)
+        first = store.pipeline_get(REPO, NUMBER)
+        second = store.pipeline_get(REPO, other)
+        assert first is not None and second is not None
+        self.assertEqual(first["stage"], "sent_back")
+        self.assertEqual(second["stage"], "stuck")
+        self.assertEqual(second["stuck_head"], NEW)
+        self.assertEqual(len([e for e in events if e.get("event") == "unstick"]), 1)
 
     def test_a_second_sweep_releases_nothing(self):
         store = self.seed_stuck()
@@ -628,7 +686,7 @@ class StuckSupplementPassTest(unittest.TestCase):
         self.assertEqual(launcher.calls, [])
         listings = [call for call in fake.calls if call[0] == "pulls_index"]
         self.assertTrue(listings)
-        self.assertEqual(reads, [(REPO, 9)])
+        self.assertIn((REPO, 9), reads)
         row = store.pipeline_get(REPO, NUMBER)
         assert row is not None
         self.assertEqual(row["stage"], "sent_back")

@@ -212,6 +212,7 @@ def derive_event(
     if (
         _truthy(checks_green)
         and observed_head
+        and stuck_head
         and observed_head != stuck_head
         and (stage, "head_green") in _TRANSITIONS
     ):

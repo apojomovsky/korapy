@@ -771,6 +771,29 @@ def pipeline_stuck_step(
         **checks,
     )
     if event != "head_green":
+        if (
+            row.get("stuck_head") is None
+            and observed_head
+            and not merged_closed
+            and not decision_cleared
+        ):
+            # A row that predates the recording has no head to compare
+            # against, so it cannot tell a review-findings stick from a
+            # checks stick. Adopt the head seen now as its baseline and
+            # keep the stage; only a later new head releases it.
+            store.pipeline_set(
+                repo,
+                number,
+                "stuck",
+                now=now,
+                fix_rounds=row["fix_rounds"],
+                stuck_head=observed_head,
+            )
+            if err is not None:
+                print(
+                    f"korapy drive: {ref} stuck head recorded at {observed_head}; stage kept",
+                    file=err,
+                )
         return "stuck"
     next_stage, _ = pipeline.advance("stuck", event)
     store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=0)
