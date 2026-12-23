@@ -233,6 +233,10 @@ and an underline, each formatting only what the snapshot sent:
   lives (errors in the error tone), mouse hint (`mouse off`,
   dropped first). A poll error prefixes the key bar with its short
   reason. No segment guesses: a missing field omits its segment.
+  The accepted cost of the unified loop wording: on an 80-column
+  down screen the running countdown no longer fits beside the
+  pinned outage text, so the loop segment drops and the outage
+  text stays (the title chip still names the loop).
   The hint bar generation from the key table is unchanged.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost
@@ -1038,7 +1042,7 @@ from the web, unchanged:
   row title. The kind keeps the needs-you diamond and tone.
 - `Nothing needs you.` for the empty list, plus the rest of the
   verdict sentence.
-- `Loop running, next pass in <pane words>` (`1 h 5 m`), `Loop
+- `Loop running, next pass in 65 min` (whole minutes), `Loop
   running, next pass due now` for a wait at or past zero, and
   `Loop paused` / `Loop frozen` for the shared loop wording (frozen
   wins over paused).
