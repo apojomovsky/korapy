@@ -455,7 +455,9 @@ def _backup_candidate_is_database(path):
     target must prove it is the winner's database before it stays.
     """
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1000)
+        conn = sqlite3.connect(
+            paths.sqlite_read_only_uri(path), uri=True, timeout=_BUSY_TIMEOUT_MS / 1000
+        )
     except sqlite3.Error:
         return False
     with contextlib.closing(conn):

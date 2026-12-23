@@ -534,7 +534,7 @@ def _write_state(state, root=None):
     paths.ensure_dir(os.path.dirname(path))
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".wake-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with paths.open_fd(fd, "w", encoding="utf-8") as handle:
             json.dump(state, handle, indent=2, sort_keys=True)
             handle.write("\n")
         os.replace(tmp, path)
