@@ -263,19 +263,6 @@ def _usable_round(value):
     return value
 
 
-#: Short waiting kinds the loop records in a ticket's wait reason:
-#: the refusal vocabulary from its single home (`starve`), read here
-#: so the agent table and the Doing line name the same kinds the loop
-#: records.
-_WAIT_KINDS = starve.REFUSED_KINDS
-
-#: Waiting kinds rendered verbatim in the agent table and the Doing
-#: line. `slot` (an unrecognized refusal shape) is absent on purpose,
-#: like `starve`'s waiting causes and notes: it reads the generic
-#: `waiting for a free slot` instead of `waiting for a slot (slot)`.
-_DISPLAY_KINDS = tuple(kind for kind in _WAIT_KINDS if kind != "slot")
-
-
 def _waiting_sentence(wait) -> str:
     """The waiting stage words for a queued ticket's wait reason. Pure.
 
@@ -285,11 +272,9 @@ def _waiting_sentence(wait) -> str:
     unrecognized refusal shape (`slot`) and any other wait read
     `waiting for a free slot`, as before.
     """
-    if isinstance(wait, str):
-        lowered = wait.lower()
-        for kind in _DISPLAY_KINDS:
-            if f"waiting for a slot ({kind})" in lowered:
-                return f"waiting for a slot ({kind})"
+    kind = starve.waiting_kind(wait)
+    if kind in starve.NAMED_REFUSED_KINDS:
+        return f"waiting for a slot ({kind})"
     return "waiting for a free slot"
 
 

@@ -117,6 +117,15 @@ def resolve_renotify_s(raw):
     return _positive_int(raw, "starvation.renotify")
 
 
+#: The refusal kinds that name a cause, in the order `waiting_kind`
+#: resolves them. Shown verbatim (`waiting for a slot (share)`).
+NAMED_REFUSED_KINDS = ("share", "cap", "load", "pause", "disk")
+
+#: The fallback kind for an unrecognized refusal shape. It names no
+#: cause, so the dashboard reads the generic `waiting for a free slot`
+#: for it, and the tables below leave it out.
+FALLBACK_REFUSED_KIND = "slot"
+
 #: Short refusal kinds for refused resumes and launches. Stable strings:
 #: the pass records them, the waiting line renders them, and the docs
 #: name them, so a rename is a user-visible change. The single home for
@@ -126,12 +135,12 @@ def resolve_renotify_s(raw):
 #: capacity gate); it pressures as `load` like the launch disk text
 #: but keeps no waiting note, so a disk wait never promises a
 #: self-clearing slot.
-REFUSED_KINDS = ("share", "cap", "load", "pause", "disk", "slot")
+REFUSED_KINDS = NAMED_REFUSED_KINDS + (FALLBACK_REFUSED_KIND,)
 
 #: The parenthesized kind in a backoff-wait reason (`waiting for a
-#: slot (share)`), as the drive records it. The only parser for it: the
-#: drive renders the kind, every classifier here reads it back.
-_WAITING_KIND_RE = _re.compile(r"waiting for a slot \(([a-z]+)\)", _re.IGNORECASE)
+#: slot (share)`), as the drive records it, matched on lowered text.
+#: Read only through `waiting_kind`.
+_WAITING_KIND_RE = _re.compile(r"waiting for a slot \(([a-z]+)\)")
 
 #: The backoff kinds a `waiting` skip names, to the watchdog cause for
 #: `classify_refusal`. `disk` pressures as `load`, matching the launch
@@ -159,13 +168,18 @@ _WAITING_NOTES = {
 }
 
 
-def _waiting_kind(reason) -> str | None:
-    """The parenthesized backoff kind in a waiting reason, or None. Pure."""
-    text = reason if isinstance(reason, str) else ""
-    match = _WAITING_KIND_RE.search(text)
-    if match is None:
-        return None
-    return match.group(1).lower()
+def waiting_kind(reason) -> str | None:
+    """The known backoff kind a waiting reason names, or None. Pure.
+
+    The only parser for it: the watchdog and the dashboard both read
+    the kind here, so they never disagree. A real reason names one
+    kind; one naming several reads the first in `REFUSED_KINDS` order,
+    wherever it stands in the text, so the fallback never hides a
+    named kind.
+    """
+    text = reason.lower() if isinstance(reason, str) else ""
+    found = set(_WAITING_KIND_RE.findall(text))
+    return next((kind for kind in REFUSED_KINDS if kind in found), None)
 
 
 def classify_refusal(code, reason) -> str | None:
@@ -210,7 +224,7 @@ def classify_refusal(code, reason) -> str | None:
             return "share"
         return "no-eligible-work"
     if code == "waiting":
-        return _WAITING_CAUSES.get(_waiting_kind(reason), "no-eligible-work")
+        return _WAITING_CAUSES.get(waiting_kind(reason), "no-eligible-work")
     return None
 
 
@@ -307,7 +321,7 @@ def transient_note(code, reason) -> str | None:
     if code == "launch":
         return transient_text(reason)
     if code == "waiting":
-        return _WAITING_NOTES.get(_waiting_kind(reason))
+        return _WAITING_NOTES.get(waiting_kind(reason))
     return None
 
 
