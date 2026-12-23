@@ -547,6 +547,280 @@ class BranchGreenPassTest(unittest.TestCase):
         self.assertEqual(unknown_events[0]["repos"], [])
 
 
+class BranchReadingsJournalTest(unittest.TestCase):
+    """The pass journals the per-repo readings the status bar shows.
+
+    Ticket 2307: the TUI status bar omits the default-branch segment
+    because no snapshot field carries per-project branch state. The
+    pass journals one `branch_readings` event with the word per repo
+    (green/red/unreadable/unknown/running); `drive_status` surfaces
+    it and the drive section carries it to the snapshot.
+    """
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-branch-readings-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        os.environ["KORAPY_SESSIONS"] = os.path.join(self.tmp, "sessions")
+        os.environ["KORAPY_STATE"] = os.path.join(self.tmp, "state")
+        os.environ["KORAPY_CONFIG"] = os.path.join(self.tmp, "config")
+        self.db = os.path.join(self.tmp, "board.sqlite")
+        self.lock = os.path.join(self.tmp, "drive.lock")
+        self.policies = os.path.join(self.tmp, "policies")
+        os.makedirs(self.policies)
+
+    def journaled_readings(self, rows, wants, fake_tracker, forge):
+        store = stored(self.db, rows)
+        self.addCleanup(store.close)
+        self.journal_seq = getattr(self, "journal_seq", 0) + 1
+        journal_path = os.path.join(self.tmp, f"journal-{self.journal_seq}.jsonl")
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", wants)],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=FakeLauncher(),
+            forge=forge,
+            journal_path=journal_path,
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        with open(journal_path, encoding="utf-8") as handle:
+            events = [json.loads(line) for line in handle if line.strip()]
+        readings = [entry for entry in events if entry.get("event") == "branch_readings"]
+        self.assertEqual(len(readings), 1)
+        return readings[0]["readings"]
+
+    def readings_of(self, **forge_kwargs):
+        fake_tracker = FakeTracker(
+            [
+                reading(repo=REPO, number=7, updated_at=1900.0),
+                reading(repo=OTHER, number=8, updated_at=1900.0),
+            ]
+        )
+        forge = FakeBranchForge(**forge_kwargs)
+        return self.journaled_readings(
+            [(REPO, 7, "open"), (OTHER, 8, "open")],
+            [(REPO, 7, "start"), (OTHER, 8, "start")],
+            fake_tracker,
+            forge,
+        )
+
+    def test_red_and_green_journal_their_words(self):
+        self.assertEqual(
+            self.readings_of(red={REPO}, green={OTHER}),
+            {REPO: "red", OTHER: "green"},
+        )
+
+    def test_unreadable_unknown_and_running_journal_their_words(self):
+        fake_tracker = FakeTracker(
+            [
+                reading(repo=REPO, number=7, updated_at=1900.0),
+                reading(repo=OTHER, number=8, updated_at=1900.0),
+            ]
+        )
+        forge = FakeBranchForge(unreadable={REPO}, running={OTHER})
+        got = self.journaled_readings(
+            [(REPO, 7, "open"), (OTHER, 8, "open")],
+            [(REPO, 7, "start"), (OTHER, 8, "start")],
+            fake_tracker,
+            forge,
+        )
+        self.assertEqual(got, {REPO: "unreadable", OTHER: "running"})
+        unknown_forge = FakeBranchForge(unknown={REPO}, green={OTHER})
+        got = self.journaled_readings(
+            [(REPO, 7, "open"), (OTHER, 8, "open")],
+            [(REPO, 7, "start"), (OTHER, 8, "start")],
+            FakeTracker(
+                [
+                    reading(repo=REPO, number=7, updated_at=1900.0),
+                    reading(repo=OTHER, number=8, updated_at=1900.0),
+                ]
+            ),
+            unknown_forge,
+        )
+        self.assertEqual(got, {REPO: "unknown", OTHER: "green"})
+
+    def test_branch_readings_maps_every_gate_verdict(self):
+        self.assertEqual(drive.branch_readings(None), {})
+        self.assertEqual(drive.branch_readings({}), {})
+        self.assertEqual(
+            drive.branch_readings(
+                {
+                    REPO: True,
+                    OTHER: False,
+                    "acme/null": None,
+                    "acme/que": drive.BRANCH_UNKNOWN,
+                    "acme/run": drive.BRANCH_RUNNING,
+                }
+            ),
+            {
+                REPO: "green",
+                OTHER: "red",
+                "acme/null": "unreadable",
+                "acme/que": "unknown",
+                "acme/run": "running",
+            },
+        )
+
+    def test_branch_readings_names_an_unexpected_verdict_unreadable(self):
+        self.assertEqual(drive.branch_readings({REPO: "bogus"}), {REPO: "unreadable"})
+
+
+class BranchReadingsStatusTest(unittest.TestCase):
+    """`drive_status` surfaces the last journaled readings map."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-branch-status-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.day = os.path.join(self.tmp, "starts.json")
+        self.lock = os.path.join(self.tmp, "drive.lock")
+        self.pause = os.path.join(self.tmp, "drive.pause")
+        self.hard_pause = os.path.join(self.tmp, "drive.pause.hard")
+
+    def write_journal(self, events):
+        with open(self.journal, "w", encoding="utf-8") as handle:
+            for event in events:
+                handle.write(json.dumps(event) + "\n")
+
+    def status(self):
+        from korapy import drivestate
+
+        return drivestate.drive_status(
+            now=4600.0,
+            max_starts=50,
+            journal_path=self.journal,
+            pause_path=self.pause,
+            hard_pause_path=self.hard_pause,
+            freeze_path=None,
+            day_path=self.day,
+            lock_path=self.lock,
+        )
+
+    def test_status_carries_no_readings_without_an_event(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {"event": "pass_end", "at": 1001.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {})
+
+    def test_status_carries_the_last_readings_event(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "green"},
+                    "at": 1001.0,
+                },
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "red", OTHER: "green"},
+                    "at": 1002.0,
+                },
+                {"event": "pass_end", "at": 1003.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {REPO: "red", OTHER: "green"})
+
+    def test_status_ignores_a_malformed_readings_event(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "green"},
+                    "at": 1001.0,
+                },
+                {"event": "branch_readings", "readings": ["not", "a", "map"], "at": 1002.0},
+                {"event": "pass_end", "at": 1003.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {REPO: "green"})
+
+    def test_status_ignores_non_string_readings(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {"event": "branch_readings", "readings": {REPO: 5}, "at": 1001.0},
+                {"event": "pass_end", "at": 1002.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {})
+
+    def test_status_drops_readings_from_an_earlier_pass(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "red"},
+                    "at": 1001.0,
+                },
+                {"event": "pass_end", "at": 1002.0, "exit": 0},
+                {"event": "pass_start", "at": 2000.0},
+                {"event": "pass_end", "at": 2001.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {})
+
+    def test_status_prefers_the_current_pass_readings(self):
+        self.write_journal(
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "red"},
+                    "at": 1001.0,
+                },
+                {"event": "pass_end", "at": 1002.0, "exit": 0},
+                {"event": "pass_start", "at": 2000.0},
+                {
+                    "event": "branch_readings",
+                    "readings": {REPO: "green"},
+                    "at": 2001.0,
+                },
+                {"event": "pass_end", "at": 2002.0, "exit": 0},
+            ]
+        )
+        self.assertEqual(self.status()["branch_readings"], {REPO: "green"})
+
+
+class BranchWordsAgreementTest(unittest.TestCase):
+    """The TUI renders the server's reading words verbatim.
+
+    `drive.BRANCH_READING_WORDS` owns the vocabulary; the status bar
+    repeats it in Rust with a fail-closed fallback. This pins the two
+    copies to agree, the way other cross-artifact copies are pinned:
+    change the words on both sides together.
+    """
+
+    def test_tui_segment_repeats_the_server_words(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parent.parent
+        text = (root / "tui" / "src" / "statusbar.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            '"green" | "red" | "running" | "unknown" | "unreadable" => word,',
+            text,
+        )
+        self.assertEqual(
+            set(drive.BRANCH_READING_WORDS.values()),
+            {"green", "red", "running", "unknown", "unreadable"},
+        )
+
+
 class BranchGreenAutoMergeTest(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ)

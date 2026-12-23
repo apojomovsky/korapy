@@ -148,6 +148,7 @@ PROVIDERS = (
     "korapy.starve",
     "korapy.sync",
     "korapy.takeoff",
+    "korapy.triagerelease",
     "korapy.units",
     "korapy.wake",
 )

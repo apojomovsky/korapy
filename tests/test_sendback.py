@@ -233,6 +233,44 @@ class AdvanceCountedTest(unittest.TestCase):
         )
         self.assertEqual(rounds, 0)
 
+    def test_a_green_head_forgives_prior_red_rounds(self):
+        stage, action, rounds, limited = pipeline.advance_counted(
+            "verdict_ready",
+            "checks_green",
+            stored_head=SHA_A,
+            stored_rounds=2,
+            observed_head=SHA_B,
+            max_fix_rounds=MAX_FIX,
+        )
+        self.assertEqual((stage, action), ("merging", "request_merge"))
+        self.assertEqual(rounds, 0)
+        self.assertFalse(limited)
+
+    def test_a_fix_round_at_a_new_head_counts_only_itself(self):
+        stage, action, rounds, limited = pipeline.advance_counted(
+            "verdict_ready",
+            "checks_red",
+            stored_head=SHA_A,
+            stored_rounds=2,
+            observed_head=SHA_B,
+            max_fix_rounds=MAX_FIX,
+        )
+        self.assertEqual((stage, action), ("sent_back", "request_fix_round"))
+        self.assertEqual(rounds, 1)
+        self.assertFalse(limited)
+
+    def test_same_head_reds_keep_counting_toward_the_limit(self):
+        _stage, _action, rounds, limited = pipeline.advance_counted(
+            "verdict_ready",
+            "checks_red",
+            stored_head=SHA_A,
+            stored_rounds=MAX_FIX,
+            observed_head=SHA_A,
+            max_fix_rounds=MAX_FIX,
+        )
+        self.assertEqual(rounds, MAX_FIX + 1)
+        self.assertTrue(limited)
+
     def test_bad_counts_and_impossible_events_raise(self):
         with self.assertRaises(ValueError):
             pipeline.advance_counted(

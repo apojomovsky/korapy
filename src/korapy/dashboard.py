@@ -306,7 +306,9 @@ def describe_ticket(ticket, *, reviewer_live=False, ci=None):
     recorded pull reads its CI clause beside its stage. A queued
     ticket the loop waits on reads `waiting for a free slot`, or
     `waiting for a slot (kind)` when its wait names a known refusal
-    kind (share, cap, load, pause, disk);
+    kind (share, cap, load, pause, disk); the fallback kind
+    `slot` reads the generic `waiting for a free slot`, like any other
+    wait;
     an in review ticket with a live reviewer reads `reviewer running`
     beside the pull, or `in review, reviewer running` with none.
     Every shape keeps the pull number early; the sentence reads at

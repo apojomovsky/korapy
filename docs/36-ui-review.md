@@ -55,7 +55,8 @@ what the snapshot sent:
 - The Log tab ladder for the ticket tells the true story: every
   shown step matches the ticket's state, exactly one step reads
   current, past the queue no earlier step reads waiting, and the
-  UI review step reads required (never `na`) while it waits.
+  UI review step reads `? unknown` with the `required, no record
+  kind yet` detail (never `na`) while it waits.
 - Peek shows the selected ticket's text, scrolled with the
   movement keys, with the saved-copy first row when a copy is
   shown and the one outage sentence when down.

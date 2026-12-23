@@ -75,13 +75,20 @@ from korapy import (
     starve,
     sync,
     trackers,
+    triagerelease,
     units,
     worktrees,
 )
 from korapy import drivestate, repomaps, syncli
 from korapy import tracker as iface
-from korapy.eligibility import LinkedPull
-from korapy.ordering import GateInput, milestone_suffix, order
+from korapy.ordering import GateInput, milestone_suffix, milestone_title, order
+from korapy.eligibility import (
+    MERGED_SINCE_HORIZON_DAYS,
+    MERGED_SINCE_MAX_DAYS,
+    LinkedPull,
+    claim_starts,
+    merged_since_for,
+)
 
 OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
@@ -115,6 +122,7 @@ hard_pause_path = drivestate.hard_pause_path
 day_path = drivestate.day_path
 starve_path = drivestate.starve_path
 backfill_day_path = drivestate.backfill_day_path
+triage_release_day_path = drivestate.triage_release_day_path
 starve_state_path = drivestate.starve_state_path
 dashboard_api_state_path = drivestate.dashboard_api_state_path
 read_starvation_path = drivestate.read_starvation_path
@@ -1607,6 +1615,418 @@ def run_no_checks_repair(
     }
 
 
+def clean_pr_review_holdup(row, pr, *, operators, record) -> str | None:
+    """Why a read pull request gets no reviewer, or None when due. Pure.
+
+    The reason string behind `clean_pr_review_due`: the pass decides
+    through that wrapper and calls this only for the skip line, and it
+    is true exactly when this returns None, so the skip lines and the
+    review decision never disagree. Each reason names the blocking fact
+    (the holder, the fork, the outside author, the failing checks, the
+    reviewed head) so the pass log shows the cause without reading the
+    code. The caller pre-filters the pulls shape before spending a
+    forge read; this rechecks it, so the two cannot disagree.
+    """
+    if row is None or pr is None:
+        return "no linked pull read"
+    if getattr(row, "state", "") != "open" or bool(getattr(row, "external", False)):
+        return "ticket is not open"
+    if iface.RESEARCH in (getattr(row, "labels", None) or ()):
+        return "research tickets never take a reviewer"
+    holder = getattr(row, "agent", "") or ""
+    if holder:
+        return f"worker `{holder}` still holds the claim, review waits for release"
+    pulls = getattr(row, "pulls", ())
+    if pulls is None:
+        return "linked pulls unreadable"
+    try:
+        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+    except TypeError:
+        return "linked pulls unreadable"
+    if len(opened) != 1:
+        return "needs exactly one open linked pull"
+    try:
+        pr_number = int(getattr(pr, "number", 0))
+        opened_number = int(getattr(opened[0], "number", 0))
+    except (TypeError, ValueError):
+        return "linked pull number unreadable"
+    if pr_number != opened_number:
+        return "linked pull number changed under the pass"
+    if getattr(pr, "state", "") != forge.OPEN:
+        return f"pull #{pr_number} is not open"
+    author = str(getattr(pr, "author", "") or "")
+    if board.is_external(author, operators, getattr(pr, "from_fork", False)):
+        if getattr(pr, "from_fork", False):
+            return f"pull #{pr_number} is from a fork, never reviewed"
+        return f"pull #{pr_number} author `{author or 'unknown'}` is outside the maintainers"
+    checks = getattr(pr, "checks_state", "")
+    if checks != "passing":
+        return f"pull #{pr_number} checks are {checks or 'unknown'}, waiting for green"
+    head = str(getattr(pr, "head_sha", "") or "").strip().lower()
+    if not head:
+        return f"pull #{pr_number} has no head commit"
+    base = str(getattr(pr, "base_sha", "") or "").strip().lower()
+    if not base or base == head:
+        return f"pull #{pr_number} is empty, nothing to review"
+    if isinstance(record, dict):
+        commit = str(record.get("commit") or "").strip().lower()
+        if commit and commit == head:
+            return f"pull #{pr_number} already reviewed at {commit[:12]}, merge-ready"
+    return None
+
+
+def clean_pr_review_due(row, pr, *, operators, record) -> bool:
+    """Whether an unclaimed clean pull request needs a reviewer. Pure.
+
+    `row` is the pass's ticket row with linked pulls, `pr` the forge
+    pull request for its open link, `operators` the maintainer logins
+    for the repo, and `record` the ticket's latest proven review record
+    (or None). True when the row is open and unclaimed, carries exactly
+    one open linked pull matching `pr`, the forge pull is open at a
+    passing head from a maintainer-owned branch with a commit on it,
+    and no proven record names that head. A fork, an outside author, a
+    missing or failing head, an empty diff, a research row, or a record
+    already naming the head reads as not due, so the loop never reviews
+    forks, outside work, red or empty heads, research tickets, or
+    reviewed heads again.
+    """
+    return clean_pr_review_holdup(row, pr, operators=operators, record=record) is None
+
+
+def _clean_hold_refusal(read_labels, row, *, label) -> str | None:
+    """Why the clean review path must not review `row`, or None. Pure reads.
+
+    With the `read_labels` seam this is the gate's hold check on the
+    ticket and its linked pulls, through the same helper; without the
+    seam only the ticket's own labels judge. A refusal names the ticket
+    and the label, like the gate's skip.
+    """
+    repo = getattr(row, "repo", "")
+    number = getattr(row, "number", 0)
+    if read_labels is None:
+        if hold.labels_held(getattr(row, "labels", None) or (), label):
+            return f"{repo}#{number} carries {label}: held for the maintainer, no resume"
+        return None
+    linked = [(repo, pull.number) for pull in getattr(row, "pulls", None) or ()]
+    return hold.reason(read_labels, (repo, number), linked, hold_label=label)
+
+
+def _clean_quota_shut(owners, quota_for, ledger, moment) -> dict:
+    """Projects whose quota gate is shut, mapped to the gate's roles text. Pure.
+
+    `owners` maps ticket keys to project names; each project's quota
+    input resolves exactly as the gate resolves it (the shared empty
+    input when the project declares none), and the shut verdict comes
+    from the same `quota.gate` helper with the same roles. An
+    unreadable input fails closed, so a misconfigured project never
+    launches past its quota.
+    """
+    shut = {}
+    try:
+        projects = sorted(set((owners or {}).values()))
+    except TypeError:
+        return shut
+    for project in projects:
+        if not project:
+            continue
+        try:
+            source = (quota_for or {}).get(project, EMPTY_QUOTA)
+            verdict = quota.gate(
+                roles=sorted(source.chains),
+                chains=source.chains,
+                ledger=ledger,
+                now=moment,
+                stale_after=source.stale_after,
+                low_pct=source.low_pct,
+                unknown_blocks=source.unknown_blocks,
+            )
+        except Exception as problem:
+            shut[project] = f"quota unreadable ({problem})"
+            continue
+        if verdict["shut"]:
+            blocked = verdict["blocked"]
+            roles = ", ".join(
+                f"role {name!r} ({blocked[name]['state']})" for name in sorted(blocked)
+            )
+            shut[project] = roles
+    return shut
+
+
+def run_clean_pr_reviews(
+    *,
+    rows_by_key,
+    projects_for,
+    operators,
+    forge,
+    launcher,
+    reviews,
+    finished,
+    store,
+    host,
+    now,
+    out=None,
+    err=None,
+    events=None,
+    idle=(),
+    skip_keys=(),
+    forge_max_calls=None,
+    read_labels=None,
+    hold_label=None,
+    hold_labels=None,
+    hold_disagreements=None,
+    quota_for=None,
+    ledger=None,
+    held_worktrees=None,
+):
+    """Review clean pull requests the loop did not start. Never raises.
+
+    `rows_by_key` maps `(repo, number)` to the pass's rows with linked
+    pulls; `projects_for` maps each key to its owning project;
+    `operators` maps tracker repos to maintainer logins (or carries the
+    shared list, through the mirror helper); `forge` reads one pull
+    request per ticket; `launcher` starts reviewers through the shared
+    launch wrapper; `reviews` maps each key to its latest proven
+    record; `finished` maps each key to its newest finished entry, but
+    only reviewer-role entries skip this path: a finished reviewer
+    owns the normal review (the review-missing suppression and the
+    already-reviewed merge-ready verdict), while a finished worker or
+    research entry on an unclaimed row is the rescue case this path
+    exists for; the claim check, `skip_keys`, the record check, and
+    the research guard in `clean_pr_review_due` carry the rest, so a
+    released research row still never takes a reviewer. `store`
+    claims each reviewed ticket and `host`/`now` stamp the claim.
+    `skip_keys` holds pairs this pass already launched, so a ticket the
+    claim path started is never reviewed twice. `forge_max_calls`
+    caps the pull reads (None spends uncapped); past the cap the rest
+    stays unchecked and `limited` reads True. `read_labels`,
+    `hold_label`, `hold_labels` and `hold_disagreements` refuse held
+    tickets exactly as the gate does: each ticket judges against its
+    own project's label from the one `hold_labels_for` resolver, a
+    project whose entries disagree is skipped loudly, and without the
+    seam only the ticket's own labels judge; `quota_for` with `ledger`
+    refuses projects whose quota gate is shut, so this path never
+    launches past the refusals a normal review takeover meets. A
+    `needs-decision` label refuses the same way unless the pull is
+    otherwise due: a stuck ticket whose open pull is clean, green and
+    unreviewed gets a reviewer anyway, since the review is the missing
+    piece; any other skipped ticket logs the blocking reason, so the
+    cause reads off the log without reading the code. `held_worktrees` maps
+    `(repo, number)` to the live unit holding the worktree, resolved
+    exactly as the gate resolves it; a held row is skipped like the
+    gate skips it. Each due ticket claims a fresh reviewer id and
+    launches a review with the pull author as its author through the
+    shared wrapper, so an unreachable service manager reports
+    `blocked` and a lost race keeps the fresh claim. Any other failed
+    launch releases the fresh claim and skips the ticket. Returns
+    `{"started", "forge_calls", "limited", "blocked"}`.
+    """
+    started: list = []
+    calls = 0
+    limited = False
+    blocked = False
+    table = rows_by_key or {}
+    owners = projects_for or {}
+    skip = set(skip_keys or ())
+    done = {
+        key
+        for key, entry in (finished or {}).items()
+        if _finished_role(entry) == reviewrecord.REVIEWER_ROLE
+    }
+    shared_label = hold_label if hold_label is not None else hold.HOLD_LABEL
+    labels = hold_labels if isinstance(hold_labels, dict) else {}
+    disagreed = hold_disagreements if isinstance(hold_disagreements, dict) else {}
+    held = held_worktrees if isinstance(held_worktrees, dict) else {}
+    if forge is None or launcher is None or store is None:
+        return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
+    try:
+        moment = float(now)
+    except (TypeError, ValueError):
+        return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
+    shut_projects = _clean_quota_shut(owners, quota_for, ledger, moment)
+    if forge_max_calls is None:
+        cap = None
+    elif isinstance(forge_max_calls, bool) or not isinstance(forge_max_calls, int):
+        cap = 0
+    else:
+        cap = max(0, forge_max_calls)
+    for key in sorted(table):
+        repo, number = key
+        if key in skip or key in done:
+            continue
+        project = owners.get(key, "")
+        if not project:
+            continue
+        row = table.get(key)
+        if row is None or getattr(row, "state", "") != "open":
+            continue
+        if getattr(row, "external", False):
+            continue
+        if project in disagreed:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: project {project} "
+                    "has conflicting board.hold_label entries, no review",
+                    file=err,
+                )
+            continue
+        project_label = labels.get(project, shared_label)
+        refusal = _clean_hold_refusal(read_labels, row, label=project_label)
+        if refusal is not None:
+            if err is not None:
+                print(f"korapy drive: clean review {repo}#{number}: {refusal}", file=err)
+            continue
+        holder = held.get(key)
+        if holder is not None:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: claimed by a foreign "
+                    f"launcher, unit `{holder}` holds the worktree, start refused",
+                    file=err,
+                )
+            continue
+        if project in shut_projects:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: "
+                    f"quota refuses {shut_projects[project]}: skipped",
+                    file=err,
+                )
+            continue
+        pulls = getattr(row, "pulls", ())
+        if pulls is None:
+            if err is not None:
+                cause = getattr(row, "pulls_error", "") or ""
+                detail = f" ({cause})" if cause else ""
+                print(
+                    f"korapy drive: clean review {repo}#{number}: linked pulls unreadable{detail}",
+                    file=err,
+                )
+            continue
+        try:
+            opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        except TypeError:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: linked pulls unreadable",
+                    file=err,
+                )
+            continue
+        if len(opened) != 1:
+            stuck = iface.NEEDS_DECISION in (getattr(row, "labels", None) or ())
+            if (opened or stuck) and err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: "
+                    f"{len(opened)} open linked pulls, need exactly one",
+                    file=err,
+                )
+            continue
+        try:
+            pr_number = int(getattr(opened[0], "number", 0))
+        except (TypeError, ValueError):
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: linked pull number unreadable",
+                    file=err,
+                )
+            continue
+        claimer = getattr(row, "agent", "") or ""
+        if claimer:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: worker `{claimer}` "
+                    "still holds the claim, review waits for release",
+                    file=err,
+                )
+            continue
+        if cap is not None and calls >= cap:
+            limited = True
+            break
+        try:
+            pr = forge.pull_request(repo, pr_number)
+            calls += 1
+        except Exception as problem:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: pull read failed ({problem})",
+                    file=err,
+                )
+            continue
+        ops = list(mirror._ops_for(operators, repo))
+        record = (reviews or {}).get(key)
+        if not clean_pr_review_due(row, pr, operators=ops, record=record):
+            holdup = clean_pr_review_holdup(row, pr, operators=ops, record=record)
+            if err is not None:
+                line = f"korapy drive: clean review {repo}#{number}: {holdup}"
+                if iface.NEEDS_DECISION in (getattr(row, "labels", None) or ()):
+                    line += f"; carries {iface.NEEDS_DECISION}, waiting on the maintainer"
+                print(line, file=err)
+            continue
+        if iface.NEEDS_DECISION in (getattr(row, "labels", None) or ()):
+            if out is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: carries "
+                    f"{iface.NEEDS_DECISION} but the pull is due for review, "
+                    "reviewing anyway",
+                    file=out,
+                )
+        try:
+            agent = mint_agent(repo, number, host=host, now=moment)
+            claimed = store.claim(repo, number, agent, host, now=moment)
+        except Exception as problem:
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: claim refused ({problem})",
+                    file=err,
+                )
+            continue
+        title = getattr(row, "title", "") or f"{repo}#{number}"
+        exc_box: list = []
+        unit, note, _code, unreachable, race = _start_unit(
+            launcher,
+            project=project,
+            repo=repo,
+            number=number,
+            kind="review",
+            agent=claimed.agent,
+            title=title,
+            now=moment,
+            author=str(getattr(pr, "author", "") or ""),
+            idle=idle,
+            exc_box=exc_box,
+        )
+        blocked = blocked or unreachable
+        if unit is None:
+            if not race:
+                try:
+                    store.release(repo, number, claimed.agent, claimed.epoch, now=moment)
+                except Exception:
+                    pass
+            if err is not None:
+                print(
+                    f"korapy drive: clean review {repo}#{number}: review refused ({note})",
+                    file=err,
+                )
+            continue
+        started.append(key)
+        if events is not None:
+            events.append(
+                {
+                    "event": "start",
+                    "at": moment,
+                    "project": project,
+                    "ticket": f"{repo}#{number}",
+                    "kind": "review",
+                    "reason": f"{repo}#{number}: clean pull #{pr_number} needs a review",
+                }
+            )
+        if out is not None:
+            print(
+                f"korapy drive: clean review {repo}#{number}: reviewer started for pull #{pr_number}",
+                file=out,
+            )
+    return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
+
+
 def _run_answer_settlement(
     items,
     *,
@@ -2440,6 +2860,36 @@ BRANCH_UNKNOWN = "unknown"
 #: returns (``forge.RUNNING``); this is the gate map's spelling.
 BRANCH_RUNNING = forge.RUNNING
 
+#: The journaled word per default-branch gate verdict: the one
+#: vocabulary the pass journals, `drivestate.drive_status` surfaces
+#: as the drive section's `branch_readings`, and the TUI status bar
+#: renders. An unexpected verdict journals as unreadable, so the
+#: status bar fails closed instead of guessing.
+BRANCH_READING_WORDS = {
+    True: "green",
+    False: "red",
+    None: "unreadable",
+    BRANCH_UNKNOWN: "unknown",
+    BRANCH_RUNNING: "running",
+}
+
+
+def branch_readings(branch_green) -> dict:
+    """The journaled per-repo default-branch readings. Pure.
+
+    `{repo: word}` with the `BRANCH_READING_WORDS` word per gate
+    verdict, sorted by repo; None (gate disabled) or an empty map
+    reads as no readings. The pass journals this map beside the
+    unknown/running lists, and `drivestate.drive_status` surfaces the
+    last event for the snapshot's drive section.
+    """
+    if not branch_green:
+        return {}
+    return {
+        repo: BRANCH_READING_WORDS.get(reading, "unreadable")
+        for repo, reading in sorted(branch_green.items())
+    }
+
 
 def branch_green_map(repos, gate_forge, cache=None) -> tuple:
     """``({repo: True | False | None | BRANCH_UNKNOWN | BRANCH_RUNNING}, calls)``.
@@ -2521,16 +2971,7 @@ def branch_reading_line(branch_green) -> str | None:
     """
     if not branch_green:
         return None
-    words = {
-        True: "green",
-        False: "red",
-        None: "unreadable",
-        BRANCH_UNKNOWN: "unknown",
-        BRANCH_RUNNING: "running",
-    }
-    parts = [
-        f"{repo} {words.get(green, 'unreadable')}" for repo, green in sorted(branch_green.items())
-    ]
+    parts = [f"{repo} {word}" for repo, word in sorted(branch_readings(branch_green).items())]
     return "default branch: " + ", ".join(parts)
 
 
@@ -4094,57 +4535,6 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     return is_managed_agent(holder)
 
 
-#: How far back the merged-pull listing pages with no older live
-#: claim behind the tickets, in days. The cutoff reads as the older
-#: of the oldest live claim start and this horizon behind the pass's
-#: ``now``, so a merge newer than a live claim lists even when the
-#: claim is older than the horizon, except merges older than the
-#: hard maximum.
-MERGED_SINCE_HORIZON_DAYS = 30
-
-#: How far back the merged-pull listing ever pages, in days. A stale
-#: claim older than this would page through history every pass: the
-#: cutoff never reaches past this maximum behind the pass's ``now``.
-MERGED_SINCE_MAX_DAYS = 365
-
-
-def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
-    """The closed-pull listing cutoff for these tickets. Pure.
-
-    The cutoff reads as the older of the oldest live claim start
-    behind the tickets and the horizon behind the pass, so a merge
-    newer than a live claim lists (except merges older than the hard
-    maximum; a merge older than every live claim, which the
-    merged-pull scope could never fire on, costs no pages); a repo
-    with no live claim falls back to the
-    horizon behind the pass, so an unclaimed ticket whose pull
-    merged recently still lists that merge instead of starting a
-    fresh round on landed work. The cutoff never reaches past the
-    hard maximum behind the pass, so a stale claim cannot make the
-    read unbounded. ``now`` carries the pass time and is required:
-    a missing pass time raises ``TypeError`` instead of paging
-    history without a bound.
-    """
-    # Defense in depth against untyped callers passing None despite
-    # the annotation: fail closed instead of paging history unbounded.
-    if now is None:
-        raise TypeError("merged_since_for needs the pass time: no bound without now")
-    starts = []
-    for number in numbers:
-        if claims_by_key is None:
-            continue
-        claimed_at = claims_by_key.get((repo, number))
-        if isinstance(claimed_at, (int, float)) and not isinstance(claimed_at, bool):
-            starts.append(claimed_at)
-    if not starts:
-        return now - MERGED_SINCE_HORIZON_DAYS * 86400
-    oldest = min(starts)
-    return max(
-        min(oldest, now - MERGED_SINCE_HORIZON_DAYS * 86400),
-        now - MERGED_SINCE_MAX_DAYS * 86400,
-    )
-
-
 def linked_pulls_map(keys, index_for, *, max_calls, errors=None, claims_by_key=None, now: float):
     """{(repo, number): linked pulls} for these tickets, one listing per repo.
 
@@ -4741,14 +5131,25 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0, backfill=None):
+def render_json(
+    rows,
+    *,
+    label,
+    pulls_calls=0,
+    pulls_limited=False,
+    branch_calls=0,
+    backfill=None,
+    triage_release=None,
+):
     """The candidate table as a JSON document, same rows as `render`.
 
     One object per row in table order, plus the pulls accounting and
     the default-branch gate reads the summary line carries, so a
     coordinator parses one shape instead of the table text. `backfill`
     carries the plan preview document when the plan evaluated the
-    backfill (absent otherwise, so older readers keep working). Pure.
+    backfill (absent otherwise, so older readers keep working).
+    `triage_release` carries the self-release preview document the
+    same way. Pure.
     """
     document = {
         "label": label,
@@ -4769,6 +5170,8 @@ def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls
     }
     if backfill is not None:
         document["backfill"] = backfill
+    if triage_release is not None:
+        document["triage_release"] = triage_release
     return json.dumps(document, sort_keys=True) + "\n"
 
 
@@ -4854,22 +5257,6 @@ def _read_inputs(
         quota_for,
         pool,
     ), None
-
-
-def claim_starts(store, items):
-    """{(repo, number): claim start} for the claimed items. One query each.
-
-    The one builder of the claim-start map the rows carry: the store
-    keeps claims outside the items, and `claim_of` is its one resolver
-    for them. Unclaimed items map to None, which reads the same as
-    missing: no current claim. A store failure raises, and the caller
-    fails the pass instead of gating blind.
-    """
-    starts = {}
-    for item in items:
-        claim = store.claim_of(item.repo, item.number)
-        starts[(item.repo, item.number)] = claim.claimed_at if claim is not None else None
-    return starts
 
 
 def board_review_keys(store, items):
@@ -5136,6 +5523,57 @@ def backfill_config_for_pass(registered, driven, host=None):
     return found.pop(), None
 
 
+def triage_release_config_for_pass(registered, driven, host=None):
+    """`(config, problem)`: the self-release setup this pass releases through.
+
+    The one assembly for the pass and its plan preview: each driven
+    project resolves through the one resolver
+    (`triagerelease.resolve_config` over the host config plus its own
+    ops root), so a project file and the host file never resolve two
+    ways in one pass. Projects that drive no repo resolve nothing:
+    the pass would never read their files. Every driven project
+    resolving to the same setup returns it; a project whose settings
+    fail to load, a mislayered key, or driven projects that disagree
+    is a problem string naming it, and the caller refuses with exit 4
+    instead of releasing under a setup half the projects did not
+    name. With no driven project the host layer alone decides through
+    the caller's already-loaded host settings, so a broken host value
+    still fails the pass closed without reading the host file twice.
+    """
+    names = {name for name, repos in (driven or {}).items() if repos}
+    configs = {}
+    for project in registered or ():
+        if project.name not in names:
+            continue
+        try:
+            configs[project.name] = triagerelease.resolve_config(root=project.root)
+        except (
+            triagerelease.TriageReleaseError,
+            settings.SettingsError,
+            paths.PathError,
+        ) as problem:
+            return None, f"project {project.name}: {problem}"
+    if not configs:
+        try:
+            if host is None:
+                return triagerelease.resolve_config(), None
+            return triagerelease.resolve_config(host), None
+        except (
+            triagerelease.TriageReleaseError,
+            settings.SettingsError,
+            paths.PathError,
+        ) as problem:
+            return None, str(problem)
+    found = set(configs.values())
+    if len(found) != 1:
+        return None, (
+            "drive.triage_release settings disagree across driven projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every driven project the same values"
+        )
+    return found.pop(), None
+
+
 def _gate_all(
     items,
     registered,
@@ -5231,7 +5669,12 @@ def _gate_all(
     for the pass. The map is built
     lazily: a pulls-less eligibility run first finds which tickets any
     project wants, then only the fetchable ones (open, unheld or
-    managed-held, and in a repository the pass drives) trigger one
+    managed-held, and in a repository the pass drives) plus every open
+    managed-claimed row the pass drives (for the stale-claim recovery,
+    so a dead claim no policy wants still lists its pulls) plus every
+    open unclaimed needs-decision row the pass drives (for the clean
+    review of stuck tickets, so a released stuck row no policy wants
+    still lists its pulls) trigger one
     listing per repository; with none to check the tracker is never
     contacted. A pass that hits the cap
     prints "pulls lookup limited" and refuses the unchecked starts,
@@ -5400,6 +5843,28 @@ def _gate_all(
                         continue
                     if eligibility.area_paths(area_row.labels, prefix=prefix):
                         fetch_keys.add(key)
+        if claims_by_key:
+            for key, start in claims_by_key.items():
+                if start is None or key[0] not in union:
+                    continue
+                stale_row = pre_by_key.get(key)
+                if stale_row is None:
+                    continue
+                if stale_row.state != "open" or stale_row.external:
+                    continue
+                if not is_managed_agent(getattr(stale_row, "agent", "")):
+                    continue
+                fetch_keys.add(key)
+        for key, stuck_row in pre_by_key.items():
+            if key[0] not in union:
+                continue
+            if stuck_row.state != "open" or stuck_row.external:
+                continue
+            if getattr(stuck_row, "agent", ""):
+                continue
+            if iface.NEEDS_DECISION not in (getattr(stuck_row, "labels", None) or ()):
+                continue
+            fetch_keys.add(key)
         if fetch_keys:
             if pulls_max_calls is None:
                 try:
@@ -5977,6 +6442,9 @@ def _pass(
     backfill_config=None,
     backfill_day_path=None,
     backfill_today=None,
+    triage_release_config=None,
+    triage_release_day_path=None,
+    triage_release_today=None,
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
@@ -6032,7 +6500,12 @@ def _pass(
     count without touching the host); the preview prints what the
     next pass would release plus the summary line, and `--plan
     --json` carries the same preview as the document's `backfill`
-    key, all without releasing anything.
+    key, all without releasing anything. `triage_release_config`
+    (None prints no preview) is the needs-triage self-release setup
+    the preview decides through, with `triage_release_day_path` and
+    `triage_release_today` feeding its daily count read the same
+    way; its preview prints what the next pass would release plus
+    its own summary line, all without releasing anything.
     """
     table, problems, pulls_calls, pulls_limited, branch_calls, branch_map, fatal = plan_rows(
         store,
@@ -6105,6 +6578,37 @@ def _pass(
         )
         if previewed is not None:
             preview_lines, preview_doc = previewed
+    if triage_release_config is not None:
+        triage_previewed = plan_triage_release_preview(
+            store=store,
+            out=out,
+            err=err,
+            now=now,
+            projects_fn=projects_fn,
+            live=live,
+            limits=limits,
+            quotas=quotas,
+            ledger=ledger,
+            read_labels=read_labels,
+            hold_label=hold_label,
+            pool=pool,
+            repo_map=repo_map,
+            driven=driven,
+            index_for=index_for,
+            pulls_max_calls=pulls_max_calls,
+            pulls_calls=pulls_calls,
+            claims_by_key=None,
+            config=triage_release_config,
+            day_path=triage_release_day_path,
+            today=triage_release_today,
+        )
+        if triage_previewed is not None:
+            triage_lines, triage_doc = triage_previewed
+            preview_lines.extend(triage_lines)
+        else:
+            triage_doc = None
+    else:
+        triage_doc = None
     if as_json:
         out.write(
             render_json(
@@ -6114,6 +6618,7 @@ def _pass(
                 pulls_limited=pulls_limited,
                 branch_calls=branch_calls,
                 backfill=preview_doc,
+                triage_release=triage_doc,
             )
         )
     else:
@@ -7084,9 +7589,14 @@ def release_stale_claims(
     repo, like the orphan and stuck paths: their rows are unverified
     this pass. A finished research row awaiting settlement is never
     released here, whatever its age: its Findings comment settles it,
-    like the orphan scan. A failed comment or a lost release race
-    keeps the row for a later pass. Returns the released count.
+    like the orphan scan. A row whose repo its owning project no
+    longer drives prints one line and is kept, like the stuck path.
+    A failed comment, a lost release race, or a store failure
+    releasing one row keeps that row for a later pass and continues
+    with the rest. Returns the released count.
     """
+    if driven is None:
+        driven = {}
     window = boardsweep.claimed_window_or_default(max_age_s)
     pulls_map = pulls_by_key if isinstance(pulls_by_key, Mapping) else {}
     candidates = []
@@ -7131,9 +7641,14 @@ def release_stale_claims(
             pull_keys.add(key)
             continue
         owner = stuck_project(item.repo, item.number) if stuck_project is not None else None
-        if owner is not None and driven is not None:
+        if owner is not None:
             allowed = driven.get(owner)
             if allowed is None or item.repo not in allowed:
+                print(
+                    f"{item.repo}#{item.number}: repository {item.repo!r} "
+                    f"is not driven by project {owner!r}, left held",
+                    file=out,
+                )
                 continue
         if owner is not None and owner in (hold_disagreements or {}):
             print(
@@ -7199,16 +7714,22 @@ def release_stale_claims(
                 tracker = tracker_factory(item.repo)
             except KeyError:
                 tracker = None
-        release_stale_claim(
-            store,
-            claim,
-            tracker,
-            age_s=found.age_s,
-            last_event=found.last_event,
-            now=now,
-            out=out,
-            events=events,
-        )
+        try:
+            release_stale_claim(
+                store,
+                claim,
+                tracker,
+                age_s=found.age_s,
+                last_event=found.last_event,
+                now=now,
+                out=out,
+                events=events,
+            )
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(
+                f"{key[0]}#{key[1]}: stale-claim release refused ({problem}), left held", file=out
+            )
+            continue
         try:
             kept = store.claim_of(item.repo, item.number)
         except (board.StoreError, sqlite3.Error):
@@ -12536,6 +13057,16 @@ def _record_paused_starvation(*, log_path, state_path, reason, now, passes, reno
     )
 
 
+def live_occupants(live_set) -> set:
+    """The distinct live occupants one pass counts. Pure.
+
+    The one set behind the live totals the backfill room and the
+    triage-release gate decide against, so the two never count
+    different occupants: each live triple counts once.
+    """
+    return {tuple(entry) for entry in list(live_set or ())}
+
+
 def backfill_free_slots(live_set, limits, driven) -> dict:
     """Free slots per driven project under its ceiling and the host cap. Pure.
 
@@ -12543,15 +13074,15 @@ def backfill_free_slots(live_set, limits, driven) -> dict:
     pass and the plan preview share it, so the preview names the
     same numbers the next pass would act on.
     """
-    live = list(live_set or ())
-    live_total = len({tuple(entry) for entry in live})
+    occupants = live_occupants(live_set)
+    live_total = len(occupants)
     total_cap = getattr(limits, "total", None)
     ceilings = getattr(limits, "projects", None)
     if not isinstance(ceilings, dict):
         ceilings = {}
     free_slots = {}
     for project in driven or ():
-        live_project = sum(1 for entry in live if list(entry)[:1] == [project])
+        live_project = sum(1 for entry in occupants if list(entry)[:1] == [project])
         entry = ceilings.get(project)
         ceiling = entry.get("ceiling") if isinstance(entry, dict) else None
         free_slots[project] = backfill.free_slots(
@@ -13049,6 +13580,462 @@ def run_backfill(
     return released
 
 
+def triage_release_keys(items, *, driven) -> list:
+    """`(repo, number)` keys that may self-release, in sorted order. Pure.
+
+    Open, internally owned rows carrying `needs-triage` in a driven
+    repository: the only rows the self-release ever lists pulls for,
+    so the extra listing stays bounded by the waiting triage pool.
+    """
+    union = _driven_union(driven)
+    keys = set()
+    for item in items or ():
+        repo = getattr(item, "repo", "")
+        if repo not in union:
+            continue
+        if getattr(item, "state", "") != "open":
+            continue
+        if getattr(item, "external", False):
+            continue
+        labels = getattr(item, "labels", None) or ()
+        if iface.NEEDS_TRIAGE not in list(labels):
+            continue
+        try:
+            number = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        keys.add((repo, number))
+    return sorted(keys)
+
+
+def triage_release_candidates(items, *, driven, hold_label, hold_labels, states, pulls_by_key):
+    """The self-release candidates from store rows. Pure.
+
+    One `TriageTicket` per open, internally owned `needs-triage` row
+    in a driven repository: blockers read through the same stored
+    `blocked_by` refs the gate refuses on, pulls read through the
+    pass's linked-pull map (a missing entry reads as unreadable and
+    fails closed), priority reads through the shared priority class,
+    and the milestone reads through the shared milestone title. The
+    ticket's age proxy is its last tracker update, the way the
+    backfill orders by update time: the store carries no creation
+    stamp.
+    """
+    labels_by_project = hold_labels if isinstance(hold_labels, dict) else {}
+    by_pull = pulls_by_key if isinstance(pulls_by_key, dict) else {}
+    tickets = []
+    for item in items or ():
+        repo = getattr(item, "repo", "")
+        project = driving_project(driven, repo)
+        if not project:
+            continue
+        try:
+            number = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        if getattr(item, "state", "") != "open":
+            continue
+        if getattr(item, "external", False):
+            continue
+        item_labels = list(getattr(item, "labels", None) or ())
+        if iface.NEEDS_TRIAGE not in item_labels:
+            continue
+        label = labels_by_project.get(project, hold_label)
+        if not isinstance(label, str) or not label:
+            label = hold_label
+        extra = getattr(item, "extra", None)
+        extra_map = extra if isinstance(extra, dict) else None
+        label_priority = getattr(item, "priority", "")
+        pulls = by_pull.get((repo, number))
+        if pulls is None:
+            has_open_pull = None
+        else:
+            try:
+                has_open_pull = any(getattr(pull, "state", "") == "open" for pull in pulls)
+            except TypeError:
+                has_open_pull = None
+        updated = getattr(item, "tracker_updated_at", 0.0)
+        tickets.append(
+            triagerelease.TriageTicket(
+                project=project,
+                repo=repo,
+                number=number,
+                labels=tuple(item_labels),
+                priority=iface.priority_class(
+                    item_labels,
+                    label_priority if isinstance(label_priority, str) else "",
+                    extra_map,
+                ),
+                has_open_blocker=blocked_refusal(item, states) is not None,
+                has_open_pull=has_open_pull,
+                milestone=milestone_title(extra_map),
+                created_at=updated,
+                updated_at=updated,
+                hold=label if isinstance(label, str) else "",
+            )
+        )
+    return tickets
+
+
+def decide_triage_release(
+    items,
+    *,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    pulls_by_key,
+    config,
+    used_today,
+):
+    """`(found, live_total, total_cap)`: one self-release decision. Pure reads.
+
+    The decision the claiming pass releases through and the plan
+    preview prints: same candidates, same live count, same cap, so
+    the preview names what the next pass would do. Never releases.
+    The live count is the distinct live triples the registry and the
+    units report, the same occupants admission counts.
+    """
+    live_total = len(live_occupants(live_set))
+    total_cap = getattr(limits, "total", None)
+    states = {}
+    for item in items or ():
+        try:
+            states[(item.repo, int(item.number))] = item.state
+        except (TypeError, ValueError, AttributeError):
+            continue
+    tickets = triage_release_candidates(
+        items,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        states=states,
+        pulls_by_key=pulls_by_key,
+    )
+    found = triagerelease.pick(
+        tickets,
+        config=config,
+        live_total=live_total,
+        total_cap=total_cap,
+        used_today=used_today,
+        hold_label=hold_label,
+    )
+    return found, live_total, total_cap
+
+
+def plan_triage_release_preview(
+    *,
+    store,
+    out,
+    err,
+    now,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    repo_map,
+    driven,
+    index_for,
+    pulls_max_calls,
+    pulls_calls,
+    claims_by_key,
+    config,
+    day_path,
+    today,
+):
+    """`(lines, doc)`: the read-only `--plan` self-release preview, or None.
+
+    One `would release` line per ticket the next pass would release
+    plus the summary line with the skip counts, or None when the
+    preview is unavailable (the cause is already on `err`). Pure
+    reads through the same resolvers as the claiming pass: the store
+    rows, the host settings and the day count. Linked pulls list
+    read-only through the shared per-repo index, capped by the
+    remaining pulls budget, the way the gate caps its own listing.
+    Never the tracker write seam, never the journal, never a write.
+    """
+    ctx, fatal = _read_inputs(
+        store,
+        out,
+        err,
+        now=now,
+        projects_fn=projects_fn,
+        live=live,
+        limits=limits,
+        quotas=quotas,
+        ledger=ledger,
+        read_labels=read_labels,
+        hold_label=hold_label,
+        pool=pool,
+        repo_map=repo_map,
+    )
+    if fatal is not None or ctx is None:
+        return None
+    items, registered, live_set, resolved_limits, resolved_hold_label, _, _, _, _ = ctx
+    if day_path is not None and today is not None:
+        try:
+            used_today = triagerelease.read_used(day_path, today)
+        except (triagerelease.TriageReleaseError, OSError) as problem:
+            print(f"korapy drive: triage-release: cannot read the day count: {problem}", file=err)
+            return None
+    else:
+        used_today = 0
+    hold_labels, _ = hold_labels_for(registered)
+    keys = triage_release_keys(items, driven=driven) if config.enabled else []
+    pulls_by_key: dict = {}
+    if keys and index_for is not None:
+        budget = max(0, sync._pulls_budget(pulls_max_calls) - (pulls_calls or 0))
+        if budget <= 0:
+            print(
+                "korapy drive: triage-release: pulls lookup limited, unlisted tickets stay waiting",
+                file=err,
+            )
+        else:
+            try:
+                pulls_by_key, _, limited = linked_pulls_map(
+                    keys,
+                    index_for,
+                    max_calls=budget,
+                    claims_by_key=claims_by_key,
+                    now=now,
+                )
+            except TypeError as problem:
+                print(
+                    f"korapy drive: triage-release: cannot list pulls: {problem}",
+                    file=err,
+                )
+                return None
+            if limited:
+                print(
+                    "korapy drive: triage-release: pulls lookup limited, "
+                    "unlisted tickets stay waiting",
+                    file=err,
+                )
+    found, live_total, total_cap = decide_triage_release(
+        items,
+        live_set=live_set,
+        limits=resolved_limits,
+        driven=driven,
+        hold_label=resolved_hold_label,
+        hold_labels=hold_labels,
+        pulls_by_key=pulls_by_key,
+        config=config,
+        used_today=used_today,
+    )
+    lines = []
+    for ticket in found.picked:
+        lines.append(
+            f"triage-release: preview: would release {ticket.repo}#{ticket.number} "
+            f"priority {ticket.priority}"
+        )
+    lines.append(
+        triagerelease.summary_line(
+            found,
+            live_total=live_total,
+            total_cap=total_cap,
+            config=config,
+            used_today=used_today,
+            preview=True,
+        )
+    )
+    doc = {
+        "would_release": [
+            {"project": ticket.project, "repo": ticket.repo, "number": ticket.number}
+            for ticket in found.picked
+        ],
+        "summary": triagerelease.summary_event(
+            found,
+            live_total=live_total,
+            total_cap=total_cap,
+            config=config,
+            used_today=used_today,
+            released=0,
+            at=now,
+        ),
+    }
+    return lines, doc
+
+
+def run_triage_release(
+    *,
+    config,
+    items,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    pulls_by_key,
+    index_for,
+    pulls_max_calls,
+    pulls_calls,
+    claims_by_key,
+    tracker_factory,
+    triage_path,
+    today,
+    now,
+    out,
+    err,
+    note,
+) -> int:
+    """Release waiting needs-triage tickets into spare capacity. Impure.
+
+    Returns the releases this pass made. Every pass that evaluates
+    the self-release logs one summary line (waiting, released, the
+    skip counts per reason, the live count with the threshold and the
+    cap, and the daily bound with its count) and journals the same
+    decision as a `triage-release-summary` event, even when it
+    releases nothing, so a silent no-op never hides why. Released
+    tickets become startable on the next pass; this pass never starts
+    them, and the exit code never changes. Tracker failures warn on
+    `err` and continue with the next ticket, so one bad repo never
+    blocks the rest; a day-count write failure stops the pass's
+    releases instead, so a filesystem error never releases past the
+    daily bound uncounted.
+    """
+    if config is None:
+        return 0
+    if triage_path is not None and today is not None:
+        try:
+            used_today = triagerelease.read_used(triage_path, today)
+        except (triagerelease.TriageReleaseError, OSError) as problem:
+            print(
+                f"korapy drive: triage-release: cannot read the day count: {problem}",
+                file=err,
+            )
+            return 0
+    else:
+        used_today = 0
+    keys = triage_release_keys(items, driven=driven)
+    merged = dict(pulls_by_key or {})
+    missing = [key for key in keys if key not in merged]
+    if config.enabled and missing and index_for is not None:
+        budget = max(0, sync._pulls_budget(pulls_max_calls) - (pulls_calls or 0))
+        if budget > 0:
+            try:
+                extra, _, limited = linked_pulls_map(
+                    missing,
+                    index_for,
+                    max_calls=budget,
+                    claims_by_key=claims_by_key,
+                    now=now,
+                )
+            except TypeError as problem:
+                print(
+                    f"korapy drive: triage-release: cannot list pulls: {problem}",
+                    file=err,
+                )
+                return 0
+            merged.update(extra)
+            if limited:
+                print(
+                    "korapy drive: triage-release: pulls lookup limited, "
+                    "unlisted tickets stay waiting",
+                    file=err,
+                )
+    found, live_total, total_cap = decide_triage_release(
+        items,
+        live_set=live_set,
+        limits=limits,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        pulls_by_key=merged,
+        config=config,
+        used_today=used_today,
+    )
+    print(
+        triagerelease.summary_line(
+            found,
+            live_total=live_total,
+            total_cap=total_cap,
+            config=config,
+            used_today=used_today,
+        ),
+        file=out,
+    )
+
+    def summarize(released):
+        note(
+            triagerelease.summary_event(
+                found,
+                live_total=live_total,
+                total_cap=total_cap,
+                config=config,
+                used_today=used_today,
+                released=released,
+                at=now,
+            )
+        )
+
+    if tracker_factory is None:
+        print("korapy drive: triage-release: no tracker factory, releases skipped", file=err)
+        summarize(0)
+        return 0
+    released = 0
+    for ticket in found.picked:
+        try:
+            tracker = tracker_factory(ticket.repo)
+        except KeyError:
+            print(
+                f"korapy drive: triage-release: {ticket.repo}: no tracker for this repo, skipped",
+                file=err,
+            )
+            continue
+        live_here = live_total + released
+        try:
+            outcome = triagerelease.release(
+                tracker,
+                ticket.repo,
+                ticket.number,
+                live_total=live_here,
+                below=config.below,
+            )
+        except (iface.TrackerError, ValueError) as problem:
+            print(
+                f"korapy drive: triage-release: cannot release "
+                f"{ticket.repo}#{ticket.number}: {problem}",
+                file=err,
+            )
+            continue
+        if outcome != "released":
+            continue
+        released += 1
+        print(
+            f"triage-release: released {ticket.repo}#{ticket.number} "
+            f"priority {ticket.priority} "
+            f"with {live_here} live agents (acts below {config.below})",
+            file=out,
+        )
+        note(
+            {
+                "event": "triage-release",
+                "ticket": f"{ticket.repo}#{ticket.number}",
+                "project": ticket.project,
+                "priority": ticket.priority,
+                "live": live_here,
+                "below": config.below,
+                "at": now,
+            }
+        )
+        if triage_path is not None and today is not None:
+            try:
+                triagerelease.record_release(triage_path, today)
+            except (triagerelease.TriageReleaseError, OSError) as problem:
+                print(
+                    f"korapy drive: triage-release: cannot record the release: {problem}",
+                    file=err,
+                )
+                break
+    summarize(released)
+    return released
+
+
 def _launching_pass(
     store,
     out,
@@ -13138,6 +14125,9 @@ def _launching_pass(
     backfill_config=None,
     backfill_day_path=None,
     backfill_today=None,
+    triage_release_config=None,
+    triage_release_day_path=None,
+    triage_release_today=None,
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
@@ -13263,6 +14253,9 @@ def _launching_pass(
             backfill_config=backfill_config,
             backfill_day_path=backfill_day_path,
             backfill_today=backfill_today,
+            triage_release_config=triage_release_config,
+            triage_release_day_path=triage_release_day_path,
+            triage_release_today=triage_release_today,
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
@@ -13393,6 +14386,9 @@ def _launching_pass_body(
     backfill_config=None,
     backfill_day_path=None,
     backfill_today=None,
+    triage_release_config=None,
+    triage_release_day_path=None,
+    triage_release_today=None,
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
@@ -14124,6 +15120,13 @@ def _launching_pass_body(
         if journal is not None:
             journal.append({"event": "branch_unknown", "repos": unknown_branches, "at": now})
             journal.append({"event": "branch_running", "repos": running_branches, "at": now})
+            journal.append(
+                {
+                    "event": "branch_readings",
+                    "readings": branch_readings(branch_green),
+                    "at": now,
+                }
+            )
     hold_labels, hold_disagreements = hold_labels_for(registered)
     gated_rows, problems, eligible_keys, pulls_calls, pulls_limited, pulls_by_key, pull_errors = (
         _gate_all(
@@ -14382,6 +15385,35 @@ def _launching_pass_body(
         err=err,
         note=note,
     )
+    run_triage_release(
+        config=triage_release_config,
+        items=_items,
+        live_set=live_set,
+        limits=limits,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        pulls_by_key=pulls_by_key,
+        index_for=index_for,
+        pulls_max_calls=pulls_max_calls,
+        pulls_calls=pulls_calls,
+        claims_by_key=claims_by_key,
+        tracker_factory=tracker_factory,
+        triage_path=(
+            triage_release_day_path
+            if triage_release_day_path is not None
+            else drivestate.triage_release_day_path()
+        ),
+        today=(
+            triage_release_today
+            if triage_release_today is not None
+            else (day_today if day_today is not None else drivestate._day_string(now))
+        ),
+        now=now,
+        out=out,
+        err=err,
+        note=note,
+    )
     skipped = _skipped_by_reason(journal if journal is not None else [])
     if starve_log is not None or starve_state is not None:
         try:
@@ -14513,6 +15545,58 @@ def _launching_pass_body(
             print(
                 f"korapy drive: no-checks repair limited at "
                 f"{no_checks_budget} call(s), some tickets left unchecked",
+                file=err,
+            )
+    if forge is not None and launcher is not None:
+        clean_projects = {}
+        for gated in final_rows:
+            clean_projects.setdefault((gated.repo, gated.number), gated.project)
+        clean_rows = _released_rows(
+            _items,
+            freed,
+            pulls_by_key=pulls_by_key,
+            pulls_errors=pull_errors,
+            claims_by_key=claims_by_key,
+        )
+        for key in clean_rows:
+            if key not in clean_projects:
+                owner = driving_project(driven, key[0])
+                if owner:
+                    clean_projects[key] = owner
+        clean_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
+        clean_outcome = run_clean_pr_reviews(
+            rows_by_key=clean_rows,
+            projects_for=clean_projects,
+            operators=operators,
+            forge=forge,
+            launcher=launcher,
+            reviews=reviews,
+            finished=finished,
+            store=store,
+            host=host,
+            now=now,
+            out=out,
+            err=err,
+            events=journal,
+            idle=idle,
+            skip_keys={(repo, number) for (_, repo, number) in launched},
+            forge_max_calls=clean_budget,
+            read_labels=read_labels,
+            hold_label=hold_label,
+            hold_labels=hold_labels,
+            hold_disagreements=hold_disagreements,
+            quota_for=quota_for,
+            ledger=ledger_data,
+            held_worktrees=held_worktrees,
+        )
+        started += len(clean_outcome["started"])
+        blocked = blocked or clean_outcome.get("blocked", False)
+        pulls_calls += clean_outcome["forge_calls"]
+        if clean_outcome["limited"]:
+            pulls_limited = True
+            print(
+                f"korapy drive: clean review limited at "
+                f"{clean_budget} call(s), some tickets left unchecked",
                 file=err,
             )
     table = [
@@ -14659,6 +15743,9 @@ def run_pass(
     backfill_config=None,
     backfill_day_path=None,
     backfill_today=None,
+    triage_release_config=None,
+    triage_release_day_path=None,
+    triage_release_today=None,
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
@@ -14966,6 +16053,9 @@ def run_pass(
             backfill_config=backfill_config,
             backfill_day_path=backfill_day_path,
             backfill_today=backfill_today,
+            triage_release_config=triage_release_config,
+            triage_release_day_path=triage_release_day_path,
+            triage_release_today=triage_release_today,
             index_for=index_for,
             pulls_max_calls=pulls_max_calls,
             **args,

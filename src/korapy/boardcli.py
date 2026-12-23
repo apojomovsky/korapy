@@ -18,7 +18,7 @@ import sqlite3
 import sys
 import time
 
-from korapy import board, boardsweep, boardstatus, settings, sync
+from korapy import board, boardsweep, boardstatus, eligibility, settings, sync
 from korapy import tracker as iface
 from korapy import trackers
 from korapy import syncli
@@ -176,8 +176,23 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
         return (), (), f"{repo}: {err}", "outage"
     # NOTE: the store reads below raise board.StoreError on corrupt
     # rows; sweep_root turns those into the repo's usage error.
+    claims_by_key = eligibility.claim_starts(
+        store,
+        [
+            card
+            for card in cards or ()
+            if getattr(card, "kind", "issue") == "issue" and card.state != "closed"
+        ],
+    )
     resolved = sync.status_pulls(
-        entry_tracker, schema, repo, cards, pulls_max_calls=pulls_max_calls, uncapped=True
+        entry_tracker,
+        schema,
+        repo,
+        cards,
+        pulls_max_calls=pulls_max_calls,
+        uncapped=True,
+        claims_by_key=claims_by_key,
+        now=now,
     )
     normed = boardsweep.poll_cards(cards)
     present = {(card.repo, card.number) for card in normed}
@@ -185,7 +200,7 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
     records = {}
     for card in normed:
         key = (card.repo, card.number)
-        if store.claim_of(card.repo, card.number) is not None:
+        if card.state != "closed" and store.claim_of(card.repo, card.number) is not None:
             claims.add(key)
         records[key] = store.status_set_of(card.repo, card.number)
     claims = boardsweep.live_claims(claims, live)
@@ -198,12 +213,13 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
     ids = dict(setup[2])
     limited = resolved.rate_limited
     if limited is not None:
-        pulls, pulls_error = (
+        pulls, merged, pulls_error = (
+            None,
             None,
             (f"board pulls rate limited, retry after {limited.retry_after:g}s ({limited})"),
         )
     else:
-        pulls, pulls_error = resolved.pulls, resolved.pulls_error
+        pulls, merged, pulls_error = resolved.pulls, resolved.merged, resolved.pulls_error
     moves, notes = boardsweep.status_moves(
         normed,
         names=names,
@@ -212,6 +228,7 @@ def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, 
         records=records,
         pulls=pulls,
         pulls_error=pulls_error,
+        merged=merged,
         now=now,
         held=sync._held_keys(cards, hold_label),
     )

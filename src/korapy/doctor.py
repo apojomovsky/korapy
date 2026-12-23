@@ -71,6 +71,7 @@ from korapy import (
     syncli,
     ticketlint,
     tracker,
+    triagerelease,
     units,
 )
 from korapy import board as store
@@ -462,6 +463,13 @@ class Env(NamedTuple):
     #: count, or None. None means the settings never resolved, and
     #: then the report carries no `backfill` row.
     backfill_view: Mapping[str, object] | None = None
+    #: The triage-release report reading: the dict
+    #: `load_triage_release_view` returns (with the config, today's
+    #: used count and cap), the `{"error": ...}` refusal for an
+    #: unreadable config or day count, or None. None means the
+    #: settings never resolved, and then the report carries no
+    #: `triage-release` row.
+    triage_release_view: Mapping[str, object] | None = None
     #: Per-project short-to-tracker maps for the `worker-stalled` row's
     #: store join, or None for the raw spelling join. None means the
     #: caller has no reading, and then known short spellings never match
@@ -2432,6 +2440,197 @@ def check_backfill(view, journal_tail) -> list[Check]:
     return [Check("backfill", "ok", detail, "")]
 
 
+#: How many consecutive zero-release self-release summaries trigger
+#: the quiet warning while waiting tickets and spare capacity coexist.
+TRIAGE_RELEASE_QUIET_PASSES = 3
+
+
+def check_triage_release(view, journal_tail) -> list[Check]:
+    """The `triage-release` attention row: enabled or not, last pass, quiet streak.
+
+    No view means no row. An error view fails naming it. A disabled
+    self-release reads ok (needs-triage tickets wait for the
+    maintainer). An enabled one reads ok naming the last pass's
+    release count and the daily bound with its count, and warns when
+    the last `TRIAGE_RELEASE_QUIET_PASSES` summaries released nothing
+    while the latest shows waiting tickets and spare capacity
+    coexisting, naming the top skip bucket with the
+    `drive --plan` fix line. Warn-only otherwise ok, so the
+    row never flips the exit code on its own except for an unreadable
+    reading.
+    """
+    if view is None:
+        return []
+    if not isinstance(view, dict):
+        return []
+    error = view.get("error")
+    if error is not None:
+        return [
+            Check(
+                "triage-release",
+                "fail",
+                f"triage-release reading unavailable: {error}",
+                "fix the named triage-release setting or day count, then run `korapy doctor` again",
+            )
+        ]
+    if not view.get("enabled", False):
+        return [
+            Check(
+                "triage-release",
+                "ok",
+                "triage-release disabled: needs-triage tickets wait for the maintainer"
+                " (enable `drive.triage_release.enabled` to release them into spare capacity)",
+                "",
+            )
+        ]
+    used = view.get("used", 0)
+    cap = view.get("max_per_day", 0)
+    daily = (
+        f"{used}/{cap}"
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+        else f"{used}/off"
+    )
+    summaries = [
+        entry
+        for entry in journal_tail or ()
+        if isinstance(entry, dict) and entry.get("event") == triagerelease.SUMMARY_EVENT
+    ]
+    window = summaries[-TRIAGE_RELEASE_QUIET_PASSES:] if summaries else []
+    if not window:
+        return [
+            Check(
+                "triage-release",
+                "ok",
+                f"triage-release enabled, no pass has reported a summary yet (daily {daily})",
+                "",
+            )
+        ]
+    latest = window[-1]
+    released = _backfill_int(latest.get("released"))
+    waiting = _backfill_int(latest.get("waiting"))
+    live = _backfill_int(latest.get("live"))
+    below = _backfill_int(latest.get("below"))
+    host_cap = _backfill_int(latest.get("host_cap"))
+    spare = (
+        live is not None
+        and below is not None
+        and live >= 0
+        and live < below
+        and (host_cap is None or host_cap < 0 or live < host_cap)
+    )
+    top = latest.get("top")
+    if (
+        released == 0
+        and all(_backfill_int(entry.get("released")) == 0 for entry in window)
+        and waiting is not None
+        and waiting > 0
+        and spare
+    ):
+        count = len(window)
+        passes = "1 pass" if count == 1 else f"{count} passes"
+        return [
+            Check(
+                "triage-release",
+                "warn",
+                f"triage-release released nothing for the last {passes} while {waiting} "
+                f"waiting tickets wait and spare capacity remains (live={live} below={below});"
+                f" top skip: {top}",
+                "run `korapy drive --plan` to preview the triage-release verdict",
+            )
+        ]
+    detail = f"triage-release enabled, last pass released {released} (daily {daily})"
+    skipped = latest.get("skipped")
+    if released == 0 and isinstance(top, str) and top:
+        count = skipped.get(top) if isinstance(skipped, dict) else None
+        detail += f"; top skip: {top}" + (f" ({count})" if isinstance(count, int) else "")
+    return [Check("triage-release", "ok", detail, "")]
+
+
+def _triage_release_config_for_roots(roots):
+    """`(error, config)`: the self-release setup agreed across ops roots.
+
+    Each root resolves through the one resolver
+    (`triagerelease.resolve_config`, the same layers the pass reads
+    per driven project), so the report never drifts off the pass: a
+    mislayered key or an unloadable project file is an error naming
+    it, and roots that disagree are an error naming them, since the
+    pass refuses both with exit 4. No roots reads the host layer
+    alone, like the pass with no driven project.
+    """
+    configs = {}
+    for root in roots or ():
+        try:
+            configs[root] = triagerelease.resolve_config(root=root)
+        except (
+            triagerelease.TriageReleaseError,
+            settings.SettingsError,
+            paths.PathError,
+        ) as err:
+            return str(err), None
+    if not configs:
+        try:
+            return None, triagerelease.resolve_config()
+        except (
+            triagerelease.TriageReleaseError,
+            settings.SettingsError,
+            paths.PathError,
+        ) as err:
+            return str(err), None
+    found = set(configs.values())
+    if len(found) != 1:
+        return (
+            "drive.triage_release settings disagree across projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every project the same values",
+            None,
+        )
+    return None, found.pop()
+
+
+def load_triage_release_view(resolved=None, *, roots=None, day_path=None, today=None):
+    """The triage-release report reading: config, today's used count and cap.
+
+    `{"enabled", "below", "max_per_pass", "max_per_day",
+    "milestones", "used", "cap", "day"}` on success,
+    `{"error": ...}` when the config or the day count is unreadable,
+    None when neither settings source resolved (the settings or
+    project rows own that failure). `roots` is the registered ops
+    roots (the production read): each resolves through the one
+    resolver the pass and the plan preview share, so this row reports
+    what the pass would act on. `resolved` is an already-loaded
+    settings object (the test seam); a plain mapping without origins
+    skips the mislayered-key check. Only the CLI calls this; tests
+    inject the view directly.
+    """
+    if roots is not None:
+        error, config = _triage_release_config_for_roots(roots)
+        if error is not None:
+            return {"error": error}
+    elif resolved is not None:
+        try:
+            config = triagerelease.resolve_config(resolved)
+        except triagerelease.TriageReleaseError as err:
+            return {"error": str(err)}
+    else:
+        return None
+    path = day_path if day_path is not None else drivestate.triage_release_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    try:
+        used = triagerelease.read_used(path, day)
+    except (triagerelease.TriageReleaseError, OSError) as err:
+        return {"error": f"triage-release day count {path} is unreadable: {err}"}
+    return {
+        "enabled": config.enabled,
+        "below": config.below,
+        "max_per_pass": config.max_per_pass,
+        "max_per_day": config.max_per_day,
+        "milestones": list(config.milestones),
+        "used": used,
+        "cap": config.max_per_day,
+        "day": day,
+    }
+
+
 def _backfill_config_for_roots(roots):
     """`(error, config)`: the backfill setup agreed across ops roots.
 
@@ -3198,6 +3397,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         ),
         *check_priority_labels(env.board_open_store),
         *check_backfill(env.backfill_view, env.journal_tail),
+        *check_triage_release(env.triage_release_view, env.journal_tail),
         *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -5372,6 +5572,7 @@ def production_env() -> Env:
         journal_tail=load_journal_tail(),
         repo_maps=repo_maps,
         backfill_view=load_backfill_view(roots=registered_roots),
+        triage_release_view=load_triage_release_view(roots=registered_roots),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,

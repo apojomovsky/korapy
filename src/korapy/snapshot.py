@@ -102,6 +102,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 17 adds the `ship_gave_up` rows to `attention`: one row
 #: per ticket branch whose suite failed twice, each naming its ref,
 #: ticket, branch, failed tests, log path, age and retry verdict.
+#: The drive section's `branch_readings` map joined additively
+#: (no bump): the last journaled per-repo default-branch words
+#: (`drivestate.drive_status` over the pass's `branch_readings`
+#: event) for the TUI status segment, {} when the gate never ran.
 #: Version 18 adds the `ui_reviews` rows to `attention`: one row
 #: per `tui`-scoped ticket whose latest approving review head has
 #: no UI approval, each naming its ref and the head it waits for.

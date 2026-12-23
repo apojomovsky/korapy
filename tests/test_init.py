@@ -346,6 +346,11 @@ TAIL = """# Defaults: uncomment to override.
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.triage_release.below = 3  # release while fewer than this many live agents run (the fleet-is-idle line)
+# drive.triage_release.enabled = false  # release needs-triage tickets into spare agent capacity without a hand release
+# drive.triage_release.max_per_day = 10  # needs-triage tickets one UTC day releases at most (0 means no daily cap)
+# drive.triage_release.max_per_pass = 2  # needs-triage tickets one pass releases at most (0 releases nothing)
+# drive.triage_release.milestones = ""  # comma-separated milestone titles the release restricts itself to (empty releases any milestone)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #
@@ -595,6 +600,11 @@ commits.conventional = false
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.triage_release.below = 3  # release while fewer than this many live agents run (the fleet-is-idle line)
+# drive.triage_release.enabled = false  # release needs-triage tickets into spare agent capacity without a hand release
+# drive.triage_release.max_per_day = 10  # needs-triage tickets one UTC day releases at most (0 means no daily cap)
+# drive.triage_release.max_per_pass = 2  # needs-triage tickets one pass releases at most (0 releases nothing)
+# drive.triage_release.milestones = ""  # comma-separated milestone titles the release restricts itself to (empty releases any milestone)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #

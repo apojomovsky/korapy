@@ -1156,6 +1156,63 @@ class DayCountTest(unittest.TestCase):
             self.assertEqual(backfill.read_used(path, "2026-12-04"), 0)
 
 
+class DayCountFailClosedTest(unittest.TestCase):
+    def run_pick(self, **over):
+        tickets = [held(7), held(8)]
+        ctx = base(**over)
+        return backfill.pick(
+            tickets, [backfill.open_of(t) for t in tickets], config=config(), **ctx
+        )
+
+    def test_day_known_truth_table(self):
+        for bad in ("x", -1, True, None, 1.5):
+            with self.subTest(used_today=bad):
+                self.assertFalse(backfill._day_known(bad))
+        for good in (0, 1, 20):
+            with self.subTest(used_today=good):
+                self.assertTrue(backfill._day_known(good))
+
+    def test_unreadable_day_count_releases_nothing(self):
+        for bad in ("x", -1, True, None, 1.5):
+            with self.subTest(used_today=bad):
+                found = self.run_pick(used_today=bad)
+                self.assertEqual(found.picked, ())
+                self.assertEqual(len(found.skipped), 2)
+                for _, reason in found.skipped:
+                    self.assertIn("day count unreadable", reason)
+                self.assertEqual(backfill.skip_category(found.skipped[0][1]), "day-unknown")
+
+    def test_unreadable_day_count_blocks_even_with_daily_cap_off(self):
+        tickets = [held(7)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(max_per_day=0),
+            **base(used_today="x"),
+        )
+        self.assertEqual(found.picked, ())
+        self.assertIn("day count unreadable", found.skipped[0][1])
+
+    def test_unreadable_day_count_summary_names_unknown_daily(self):
+        found = self.run_pick(used_today="x")
+        line = backfill.summary_line(found, free_slots={"acme": 8}, config=config(), used_today="x")
+        self.assertIn("day-unknown", line)
+        self.assertIn("daily=-/20", line)
+        event = backfill.summary_event(
+            found,
+            free_slots={"acme": 8},
+            config=config(),
+            used_today="x",
+            released=0,
+            at=1796236800.0,
+        )
+        self.assertEqual(event["used"], -1)
+
+    def test_unreadable_day_count_why_line_names_unknown(self):
+        line = backfill.why_line(held(7), config=config(), **base(used_today="x"))
+        self.assertIn("day count unreadable", line)
+
+
 class BodyHashTest(unittest.TestCase):
     def test_body_hash_is_stable_hex(self):
         self.assertEqual(backfill.body_hash("same"), hashlib.sha256(b"same").hexdigest())
@@ -1269,6 +1326,7 @@ class SkipCategoryTest(unittest.TestCase):
             "with 5 proceeding rows, backfill needs 1": "no-room",
             "project acme has 0 free slots, backfill needs 1": "no-free-slot",
             "daily bound exhausted (used 20 of 20)": "daily-bound",
+            "day count unreadable, backfill waits": "day-unknown",
             "duplicate of another open ticket, reported once as a group": "duplicate",
             "not held by 'hold'": "not-held",
             "class 'normal' not in backfill classes (low)": "label-class",

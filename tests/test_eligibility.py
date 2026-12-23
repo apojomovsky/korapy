@@ -1323,5 +1323,72 @@ class TwoRootsNamespacePackageTest(unittest.TestCase):
         self.assertNotIn(root, sys.path)
 
 
+class SharedClaimStartsTest(unittest.TestCase):
+    """claim_starts is the one builder of the claim-start map.
+
+    Both the dispatch gate and the board Status path resolve claim
+    starts through this helper, so a scope fix applied to one copy
+    cannot silently leave the other behind.
+    """
+
+    def test_maps_claimed_and_unclaimed_items(self):
+        from types import SimpleNamespace
+
+        store = mock.Mock()
+        store.claim_of.side_effect = lambda repo, number: (
+            SimpleNamespace(claimed_at=2000.0) if number == 7 else None
+        )
+        starts = eligibility.claim_starts(store, [item(number=7), item(number=9)])
+        self.assertEqual(starts, {("app", 7): 2000.0, ("app", 9): None})
+
+    def test_tolerates_no_items(self):
+        store = mock.Mock()
+        self.assertEqual(eligibility.claim_starts(store, []), {})
+        self.assertEqual(eligibility.claim_starts(store, None), {})
+        store.claim_of.assert_not_called()
+
+
+class MergedInScopeTest(unittest.TestCase):
+    """merged_in_scope holds the one merged-scope rule both paths share.
+
+    merged_pull (the dispatch gate) and the board Status path scope a
+    merged pull the same way: unclaimed promotes, a merge at or after
+    the claim start promotes, an older merge does not, and a pull with
+    no readable time promotes fail-closed.
+    """
+
+    def check(self, pull, claimed_at, expected):
+        self.assertEqual(eligibility.merged_in_scope(pull, claimed_at), expected)
+        row = eligibility.TicketRow(repo="app", number=7, claimed_at=claimed_at, pulls=(pull,))
+        self.assertEqual((eligibility.merged_pull(row) is pull), expected)
+
+    def test_unclaimed_promotes(self):
+        pull = eligibility.LinkedPull(number=9, state="merged", updated_at=1000.0)
+        self.check(pull, None, True)
+
+    def test_newer_merge_promotes(self):
+        pull = eligibility.LinkedPull(number=9, state="merged", updated_at=3000.0)
+        self.check(pull, 2000.0, True)
+
+    def test_older_merge_does_not_promote(self):
+        pull = eligibility.LinkedPull(number=9, state="merged", updated_at=1000.0)
+        self.check(pull, 2000.0, False)
+
+    def test_merge_at_the_claim_start_promotes_fail_closed(self):
+        pull = eligibility.LinkedPull(number=9, state="merged", updated_at=2000.0)
+        self.check(pull, 2000.0, True)
+
+    def test_unreadable_time_promotes_fail_closed(self):
+        from types import SimpleNamespace
+
+        pull = SimpleNamespace(state="merged", merged_at="bad", updated_at="bad")
+        self.check(pull, 2000.0, True)
+
+    def test_non_merged_state_never_promotes(self):
+        pull = eligibility.LinkedPull(number=9, state="open", updated_at=3000.0)
+        self.check(pull, None, False)
+        self.check(pull, 2000.0, False)
+
+
 if __name__ == "__main__":
     unittest.main()
