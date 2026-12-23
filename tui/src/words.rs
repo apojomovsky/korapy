@@ -69,11 +69,65 @@ pub fn merge_refusal_title(reason: &str, count: Option<i64>) -> String {
 pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you.";
 /// The chip line words.
 pub const LOOP_RUNNING_PREFIX: &str = "Loop running, next pass in ";
+/// The running loop text when the next pass is due now.
+pub const LOOP_RUNNING_DUE_NOW: &str = "Loop running, next pass due now";
 pub const LOOP_PAUSED: &str = "Loop paused";
-/// The frozen loop text the server repeats inside `limits.verdict`:
-/// the loop chip reads it as the pause, so the chip line skips the
-/// verbatim server text while the pause shows.
+/// The frozen loop text: frozen wins over paused everywhere (a freeze
+/// holds the pause as fallback), so both the title chip and the
+/// status bar name it. The chip line skips the server's verbatim
+/// `limits.verdict` loop texts while either shows.
 pub const LOOP_FROZEN: &str = "Loop frozen";
+
+/// The one loop wording both the title chip and the status bar read,
+/// so a frozen loop never reads two ways on one screen. Frozen wins
+/// over paused (a freeze holds the pause as fallback), else the plan
+/// countdown in whole minutes (`LOOP_RUNNING_DUE_NOW` when the wait
+/// is at or past zero), else no loop text.
+pub fn loop_text(snapshot: &crate::model::Snapshot) -> Option<String> {
+    // Frozen wins over paused across both records: a freeze holds
+    // the pause as fallback, so any frozen reading beats any paused
+    // one, whichever record names it.
+    let holds_frozen = snapshot
+        .holds
+        .as_ref()
+        .is_some_and(|holds| holds.loop_state.frozen == Some(true));
+    let drive_frozen = snapshot.drive.as_ref().is_some_and(|drive| {
+        matches!(
+            drive,
+            crate::model::Section::Data(value)
+                if value.get("frozen").and_then(|v| v.as_bool()) == Some(true)
+        )
+    });
+    if holds_frozen || drive_frozen {
+        return Some(LOOP_FROZEN.to_string());
+    }
+    let holds_paused = snapshot
+        .holds
+        .as_ref()
+        .is_some_and(|holds| holds.loop_state.paused == Some(true));
+    let drive_paused = snapshot.drive.as_ref().is_some_and(|drive| {
+        matches!(
+            drive,
+            crate::model::Section::Data(value)
+                if value.get("paused").and_then(|v| v.as_bool()) == Some(true)
+        )
+    });
+    if holds_paused || drive_paused {
+        return Some(LOOP_PAUSED.to_string());
+    }
+    if let Some(plan) = snapshot.plan.as_ref() {
+        if let Some(next_s) = plan.next_pass_in_s {
+            if next_s.is_finite() {
+                if next_s <= 0.0 {
+                    return Some(LOOP_RUNNING_DUE_NOW.to_string());
+                }
+                let mins = (next_s / 60.0).round().max(1.0) as u64;
+                return Some(format!("{LOOP_RUNNING_PREFIX}{mins} min"));
+            }
+        }
+    }
+    None
+}
 /// Freshness words.
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
@@ -1200,6 +1254,8 @@ mod tests {
         let table = [
             SKELETON_TITLE,
             NOTHING_NEEDS_YOU,
+            LOOP_RUNNING_PREFIX,
+            LOOP_RUNNING_DUE_NOW,
             LOOP_PAUSED,
             LOOP_FROZEN,
             DATA_AS_OF,
@@ -1350,9 +1406,10 @@ mod tests {
             "quota ok".to_string(),
             "quota provider-a low 88% github 59/60".to_string(),
             "disk state 95% full".to_string(),
-            format!("last pass {} ago, started 2", compact_age(3)),
-            "Loop paused".to_string(),
-            "Loop frozen".to_string(),
+            format!("{LOOP_RUNNING_PREFIX}3 min"),
+            LOOP_RUNNING_DUE_NOW.to_string(),
+            LOOP_PAUSED.to_string(),
+            LOOP_FROZEN.to_string(),
             "direct read failed".to_string(),
             "bad answer".to_string(),
             "down".to_string(),

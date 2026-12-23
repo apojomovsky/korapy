@@ -37,4 +37,4 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 
 
 down | q quit Tab panes a agents j/k move Enter details y yank / search : command ? help
-Cannot reach the server; showing data from 40s. | last pass 2m ago, started 1 | provider-b low 88% github 1240/5000
+Cannot reach the server; showing data from 40s. | Loop running, next pass in 3 min | provider-b low 88% github 1240/5000

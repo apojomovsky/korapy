@@ -37,4 +37,4 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 
 
 q quit Tab panes a agents j/k move Enter details y yank / search : command ? help
-host-1  data as of 19:42:16, 3 s ago | last pass 2m ago, started 1 | provider-b low 88% github 1240/5000 | mouse off
+host-1  data as of 19:42:16, 3 s ago | Loop running, next pass in 3 min | provider-b low 88% github 1240/5000

@@ -229,30 +229,12 @@ pub fn ensure_selection(
     };
 }
 
-/// The loop chip from the snapshot's own records, mirroring the
-/// web's `loopChip`: paused reads paused, else the plan countdown in
-/// whole minutes, else no chip. Limits chips arrive with T4.
+/// The loop chip from the snapshot's own records: the one shared
+/// loop wording in [`words::loop_text`], so the title chip and the
+/// status bar can never disagree. Frozen wins over paused, else the
+/// plan countdown, else no chip. Limits chips arrive with T4.
 pub fn loop_chip(snapshot: &Snapshot) -> Option<String> {
-    if let Some(holds) = &snapshot.holds {
-        let loop_state = &holds.loop_state;
-        if loop_state.paused == Some(true) || loop_state.frozen == Some(true) {
-            return Some(words::LOOP_PAUSED.to_string());
-        }
-    }
-    if let Some(Section::Data(drive)) = snapshot.drive.as_ref() {
-        if drive.get("paused").and_then(|v| v.as_bool()) == Some(true) {
-            return Some(words::LOOP_PAUSED.to_string());
-        }
-    }
-    if let Some(plan) = snapshot.plan.as_ref() {
-        if let Some(next_s) = plan.next_pass_in_s {
-            if next_s.is_finite() {
-                let mins = (next_s / 60.0).round().max(1.0) as u64;
-                return Some(format!("{}{} min", words::LOOP_RUNNING_PREFIX, mins));
-            }
-        }
-    }
-    None
+    words::loop_text(snapshot)
 }
 
 /// The sections the Home data-problem list checks, in web Home
@@ -1734,9 +1716,9 @@ fn title_row(
         return HeaderLine::plain(left, Tone::Dim);
     };
     // The loop glyph beside the loop words: running reads its dot in
-    // ok, paused its held bars in warn (the chip line below carries
-    // the limits chips with their own glyphs).
-    let (key, tone) = if chip == words::LOOP_PAUSED {
+    // ok, a held loop its held bars in warn (the chip line below
+    // carries the limits chips with their own glyphs).
+    let (key, tone) = if chip == words::LOOP_PAUSED || chip == words::LOOP_FROZEN {
         ("held", Tone::Warn)
     } else {
         ("running", Tone::Ok)
@@ -1815,14 +1797,17 @@ fn chip_mark(tone: &str) -> Option<&'static str> {
 /// The chip line: every `limits.verdict[]` chip the server sent, each
 /// beside its tone glyph, in document order. The loop chip rides the
 /// title row, so the screen names each chip once. The server repeats
-/// the loop pause inside the verdict, so when the derived pause chip
-/// shows those two server texts stay off the line and the pause still
+/// the loop hold inside the verdict, so when the derived held chip
+/// shows those two server texts stay off the line and the hold still
 /// reads once. Chips carry no counts the server did not send. The
 /// glyph reads its tone (ok, warn, or idle for held) with the word
 /// in text.
 fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<HeaderLine> {
     let limits = snapshot.limits.as_ref()?;
-    let paused = loop_chip(snapshot).as_deref() == Some(words::LOOP_PAUSED);
+    let held = matches!(
+        loop_chip(snapshot).as_deref(),
+        Some(words::LOOP_PAUSED) | Some(words::LOOP_FROZEN)
+    );
     let mut line = String::new();
     let mut spans = Vec::new();
     for chip in &limits.verdict {
@@ -1833,11 +1818,11 @@ fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<HeaderLine> {
         if text.trim().is_empty() {
             continue;
         }
-        // The duplication only exists when the pause shows: a
+        // The duplication only exists when the hold shows: a
         // running countdown never coincides with a server loop
-        // chip, so a verbatim pause text then stays on the line
+        // chip, so a verbatim hold text then stays on the line
         // like any other server-sent chip.
-        if paused && (text == words::LOOP_PAUSED || text == words::LOOP_FROZEN) {
+        if held && (text == words::LOOP_PAUSED || text == words::LOOP_FROZEN) {
             continue;
         }
         let mark = match crate::glyphs::glyph(key) {
@@ -7990,9 +7975,10 @@ mod tests {
     }
 
     #[test]
-    fn a_server_frozen_chip_never_doubles_the_derived_pause() {
-        // Frozen reads as the derived `Loop paused` chip, so the
-        // server's frozen verdict text stays off the chip row.
+    fn a_server_frozen_chip_never_doubles_the_derived_freeze() {
+        // Frozen wins over paused in the shared wording, so the
+        // server's frozen verdict text stays off the chip row while
+        // the freeze shows once on the title row.
         let mut doc = fixture_doc();
         doc.holds.as_mut().unwrap().loop_state.paused = None;
         doc.holds.as_mut().unwrap().loop_state.frozen = Some(true);
@@ -8001,12 +7987,87 @@ mod tests {
                 tone: Some("held".to_string()),
                 text: Some(words::LOOP_FROZEN.to_string()),
             });
+            limits.verdict.push(crate::model::VerdictChip {
+                tone: Some("held".to_string()),
+                text: Some(words::LOOP_PAUSED.to_string()),
+            });
         }
-        assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_FROZEN.to_string()));
         let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            !line.text.contains(words::LOOP_FROZEN),
-            "frozen names the pause once, got {line:?}"
+            !line.text.contains(words::LOOP_FROZEN) && !line.text.contains(words::LOOP_PAUSED),
+            "the freeze names once per screen, got {line:?}"
+        );
+        let frame = home_frame(
+            &HomeState::default(),
+            Some(&doc),
+            selected_none(),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            24,
+            false,
+            &[],
+            "",
+            true,
+        );
+        let header = frame.header_text();
+        assert_eq!(
+            header.matches(words::LOOP_FROZEN).count(),
+            1,
+            "the freeze names once per screen, got {header:?}"
+        );
+        assert!(
+            !header.contains(words::LOOP_PAUSED),
+            "frozen never reads as paused, got {header:?}"
+        );
+    }
+
+    #[test]
+    fn a_drive_freeze_beats_a_holds_pause() {
+        // Frozen wins across records: holds naming paused while the
+        // drive names frozen still chips the freeze, per the words
+        // table rule.
+        let mut doc = fixture_doc();
+        doc.holds.as_mut().unwrap().loop_state.paused = Some(true);
+        doc.holds.as_mut().unwrap().loop_state.frozen = Some(false);
+        if let Some(Section::Data(drive)) = doc.drive.as_mut() {
+            drive["paused"] = serde_json::json!(true);
+            drive["frozen"] = serde_json::json!(true);
+        }
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_FROZEN.to_string()));
+        assert_eq!(
+            crate::words::loop_text(&doc),
+            Some(words::LOOP_FROZEN.to_string()),
+            "the shared resolver agrees with the chip"
+        );
+    }
+
+    #[test]
+    fn a_frozen_drive_without_holds_chips_frozen() {
+        // The drive freeze names the freeze with no holds section:
+        // frozen wins over the pause it holds as fallback.
+        let mut doc = fixture_doc();
+        doc.holds = None;
+        if let Some(Section::Data(drive)) = doc.drive.as_mut() {
+            drive["paused"] = serde_json::json!(true);
+            drive["frozen"] = serde_json::json!(true);
+        }
+        assert!(doc.holds.is_none(), "holds reads as missing");
+        assert_eq!(loop_chip(&doc), Some(words::LOOP_FROZEN.to_string()));
+    }
+
+    #[test]
+    fn a_due_countdown_chips_due_now() {
+        // A wait at or past zero reads due, never a zero-minute
+        // countdown, matching the web chip and the words table.
+        let mut doc = fixture_doc();
+        if let Some(plan) = doc.plan.as_mut() {
+            plan.next_pass_in_s = Some(0.0);
+        }
+        assert_eq!(
+            loop_chip(&doc),
+            Some(words::LOOP_RUNNING_DUE_NOW.to_string())
         );
     }
 

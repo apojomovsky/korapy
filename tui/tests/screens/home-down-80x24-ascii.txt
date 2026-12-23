@@ -21,4 +21,4 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | NAME         | READING                                                       |
 +--------------+---------------------------------------------------------------+
 down | q quit Tab panes a j/k move Enter details y yank / search : command ? he~
-Cannot reach the server; showing data from 40s. | last pass 2m ago, started 1
+Cannot reach the server; showing data from 40s.

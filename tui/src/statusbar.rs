@@ -107,66 +107,17 @@ fn feed_segment(app: &App) -> Option<Segment> {
     })
 }
 
-/// The loop segment: the pause/freeze word when the drive or holds
-/// record reads paused or frozen, else the last pass age with the
-/// started count. A segment with no data is omitted, never guessed.
+/// The loop segment: the one shared loop wording from
+/// [`crate::words::loop_text`], so the status bar and the title chip
+/// can never disagree. A snapshot with no loop text omits the
+/// segment, never guessed.
 fn loop_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
-    if let Some(holds) = snapshot.holds.as_ref() {
-        if holds.loop_state.frozen == Some(true) {
-            return Some(Segment {
-                keep: 1,
-                pinned: false,
-                error: false,
-                text: crate::words::LOOP_FROZEN.to_string(),
-            });
-        }
-        if holds.loop_state.paused == Some(true) {
-            return Some(Segment {
-                keep: 1,
-                pinned: false,
-                error: false,
-                text: crate::words::LOOP_PAUSED.to_string(),
-            });
-        }
-    }
-    if let Some(crate::model::Section::Data(drive)) = snapshot.drive.as_ref() {
-        if drive.get("frozen").and_then(|v| v.as_bool()) == Some(true) {
-            return Some(Segment {
-                keep: 1,
-                pinned: false,
-                error: false,
-                text: crate::words::LOOP_FROZEN.to_string(),
-            });
-        }
-        if drive.get("paused").and_then(|v| v.as_bool()) == Some(true) {
-            return Some(Segment {
-                keep: 1,
-                pinned: false,
-                error: false,
-                text: crate::words::LOOP_PAUSED.to_string(),
-            });
-        }
-        let last = drive.get("last_pass_at").and_then(|v| v.as_f64());
-        let started = drive
-            .get("started")
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)));
-        let now = snapshot.fleet_header.as_ref().and_then(|header| header.now);
-        if let (Some(last), Some(started), Some(now)) = (last, started, now) {
-            if last.is_finite() && now.is_finite() && now >= last {
-                let age = (now - last) as u64;
-                return Some(Segment {
-                    keep: 1,
-                    pinned: false,
-                    error: false,
-                    text: format!(
-                        "last pass {} ago, started {started}",
-                        crate::words::compact_age(age)
-                    ),
-                });
-            }
-        }
-    }
-    None
+    crate::words::loop_text(snapshot).map(|text| Segment {
+        keep: 1,
+        pinned: false,
+        error: false,
+        text,
+    })
 }
 
 /// The quota-gate verdict with the GitHub budget reading, from fields
@@ -650,6 +601,53 @@ mod tests {
                 "{width}x{height}: status fits, got {status:?}"
             );
         }
+    }
+
+    #[test]
+    fn loop_segment_matches_the_title_chip() {
+        // The one shared wording: frozen wins over paused, else the
+        // plan countdown, so the status bar and the title chip read
+        // the same loop on one screen.
+        use crate::model::Snapshot;
+        use std::path::PathBuf;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let text = std::fs::read_to_string(root.join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut doc: Snapshot = serde_json::from_str(&text).expect("fixture deserializes");
+        let chip = crate::home::loop_chip(&doc).expect("fixture chips a loop");
+        let segment = loop_segment(&doc).expect("fixture segments a loop");
+        assert_eq!(segment.text, chip, "running reads the chip countdown");
+        assert!(
+            segment.text.contains("next pass in"),
+            "running names the countdown, got {:?}",
+            segment.text
+        );
+        doc.holds.as_mut().expect("holds reads").loop_state.frozen = Some(true);
+        doc.holds.as_mut().expect("holds reads").loop_state.paused = None;
+        assert_eq!(
+            loop_segment(&doc).expect("frozen segments").text,
+            crate::words::LOOP_FROZEN,
+            "frozen never reads as paused"
+        );
+        assert_eq!(
+            crate::home::loop_chip(&doc).expect("frozen chips"),
+            crate::words::LOOP_FROZEN,
+            "chip and status agree on frozen"
+        );
+        doc.holds.as_mut().expect("holds reads").loop_state.frozen = Some(false);
+        doc.holds.as_mut().expect("holds reads").loop_state.paused = Some(true);
+        assert_eq!(
+            loop_segment(&doc).expect("paused segments").text,
+            crate::words::LOOP_PAUSED,
+        );
+        assert_eq!(
+            crate::home::loop_chip(&doc).expect("paused chips"),
+            crate::words::LOOP_PAUSED,
+            "chip and status agree on paused"
+        );
     }
 
     #[test]
