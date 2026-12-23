@@ -707,6 +707,33 @@ class StuckSupplementPassTest(unittest.TestCase):
         self.assertEqual(row["stuck_head"], OLD)
         self.assertNotIn("unstuck", err)
 
+    def test_a_headless_labeled_stuck_row_adopts_the_head_then_releases_on_a_new_one(self):
+        store = self.seed()
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4)
+        forge, _reads = self.forge(head=NEW)
+        code, _out, err, launcher = self.run_claiming(store, self.tracker(), forge)
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], NEW)
+        self.assertEqual(row["fix_rounds"], 4)
+        self.assertNotIn("unstuck", err)
+        again, _reads = self.forge(head=NEW)
+        self.run_claiming(store, self.tracker(), again)
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        later, _reads = self.forge(head="d" * 40)
+        code, _out, err, _launcher = self.run_claiming(store, self.tracker(), later)
+        self.assertEqual(code, 0)
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 0)
+        self.assertIn("d" * 40, err)
+
 
 class SendbackLimitBoundaryPassTest(unittest.TestCase):
     """The claim-based fix path never counts toward the pipeline limit.
