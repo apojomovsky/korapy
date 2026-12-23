@@ -611,7 +611,7 @@ a.ref:hover { color: var(--accent); }
 .status[data-status="warn"] { color: var(--warn); }
 .status[data-status="warn"]::before { content: "\25B2"; content: "\25B2" / ""; font-size: 0.625rem; }
 
-/* unknown: a status word the UI does not know, or none sent. */
+/* unknown: no status word, or one the UI does not know. */
 .status[data-status="unknown"] { color: var(--text-2); }
 .status[data-status="unknown"]::before { content: "?"; content: "?" / ""; font-weight: var(--fw-bold); }
 
@@ -1202,7 +1202,7 @@ a.tile:hover { border-color: var(--border-strong); text-decoration: none; color:
 .log__line:hover { background: var(--surface-3); }
 
 .log__line time { color: var(--text-3); }
-/* Pinned to the text column: a line with no time leaves its time blank. */
+/* A line with no time leaves the time column blank. */
 .log__text { grid-column: 2; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .log__line[data-tone="run"] .log__text { color: var(--run); }

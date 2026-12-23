@@ -152,15 +152,6 @@ export function bandFor(frac) {
   return "high";
 }
 
-// A fraction clamped to the bar domain. Null stays null so the bar
-// renders unknown instead of empty.
-export function clamp01(frac) {
-  if (typeof frac !== "number" || !Number.isFinite(frac)) {
-    return null;
-  }
-  return Math.min(1, Math.max(0, frac));
-}
-
 // A quota window reset as local wall-clock time plus the wait in
 // words. The clock is local time; the countdown says how far away.
 export function formatResetLine(resetsAt, nowMs) {

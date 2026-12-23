@@ -228,10 +228,9 @@ function parseLogQuery(raw) {
   };
 }
 
-// One id segment off the hash (an agent id, a ticket's repo): the
-// link builders encode it, so the router decodes it back. A
-// hand-typed hash no encoder ever wrote keeps its raw slice instead
-// of missing its view.
+// One id segment off the hash (an agent id, a ticket's repo): links
+// encode it, so the router decodes it back. A hand-typed hash no
+// encoder ever wrote keeps its raw slice instead of missing its view.
 function decodeSegment(raw) {
   try {
     return decodeURIComponent(raw);
@@ -976,12 +975,8 @@ function focusBand(doc) {
     label.appendChild(textEl("span", "Focus"));
     label.lastChild.className = "eyebrow";
     const title = document.createElement("strong");
-    const parsed = blockerRef(band.project, band.ticket);
-    title.appendChild(
-      parsed === null
-        ? textEl("span", band.ticket)
-        : linkEl(band.ticket, ticketHash(parsed.repo, parsed.number)),
-    );
+    const [repo, number] = band.ticket.split("#");
+    title.appendChild(linkEl(band.ticket, ticketHash(repo, number)));
     if (row && row.title) {
       title.appendChild(textEl("span", " " + row.title));
     }
