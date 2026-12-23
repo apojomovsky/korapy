@@ -454,9 +454,17 @@ def is_group_or_world_writable(path):
 def open_fd(fd, mode, encoding=None):
     """A file object owning the raw descriptor `fd`. The one `os.fdopen` caller.
 
-    `os.fdopen` leaves `fd` open when it raises, so this closes it
-    before the error goes on. The caller's own cleanup (its temp file)
-    stays with the caller.
+    `os.fdopen` leaves `fd` open when it fails early: a bad mode, a
+    directory, or a binary mode with an encoding. This closes it before
+    the error goes on. When it fails late, after the raw file took
+    ownership (an unknown encoding, `w+` on a pipe), Python has already
+    closed `fd`: the second close here then fails with EBADF, which is
+    ignored, or closes another file that reused the number.
+
+    So callers keep to arguments that cannot fail late: `fd` is a
+    regular file, `mode` is the literal `w` or `wb`, and `encoding` is
+    `utf-8` or omitted (always omitted with `wb`). The caller's own
+    cleanup (its temp file) stays with the caller.
     """
     try:
         return os.fdopen(fd, mode, encoding=encoding)
