@@ -134,12 +134,23 @@ and an underline, each formatting only what the snapshot sent:
   kind `doctor`, with its detail as `why` and its fix text as
   `do`; the TUI does no doctor aggregation of its own. (The
   `attention` section keeps carrying `doctor_failing` and
-  `held_attention` rows for the web; the TUI reads neither.)
+  `held_attention` rows for the web; the TUI reads neither, but it
+  reads the `merge_refusals` rows below.)
   Empty reads `Nothing needs you.` plus the rest of the verdict
   sentence. A Decision row's `do` names the answer step; the
   row's ticket detail and its `options` list (new in #1402) go in
   the detail line, where the Decision detail and answer tickets
   build on them.
+- **Merge refusals.** The `attention.merge_refusals` rows (one per
+  pull request the merge gate has refused longer than
+  `merge.refusal_max_age_s`) list at the foot of Needs you through
+  the same ledger table: a spanning `Merge refusals (N)` heading,
+  then one row per refusal with `KIND` `Merge refused`, `REF` the
+  refused `repo#pr` (the pull request and the ticket in one ref),
+  `TITLE` the refusing gate row with its count (`tests+checks (8
+  refusals)`), and `AGE` the refused-for age (`2h`, the empty dot
+  with no reading). No stale refusal reads no row and no empty
+  heading. The row keys are `ref`, `reason`, `age_s` and `count`.
 - **REF sizing.** In both tables the `REF` column is sized to the
   longest ref in the snapshot, up to a width cap: the cap is generous at
   100 columns and wider (a full repo name plus a four-digit
@@ -1018,6 +1029,10 @@ from the web, unchanged:
   as the web's `kindTitle` derives them: `Decision`,
   `Agent lost`, `Agent failed`, `Stuck`, `CI failed`,
   `Limit blocked`, `Doctor`. No new word.
+- Merge-refusal words (ticket 2312): `Merge refused` for the
+  refusal kind (the brief kind `merge-refused`), `Merge refusals
+  (N)` for the block heading, and `reason (N refusals)` for the
+  row title. The kind keeps the needs-you diamond and tone.
 - `Nothing needs you.` for the empty list, plus the rest of the
   verdict sentence.
 - `Loop running, next pass in <pane words>` (`1 h 5 m`), `Loop

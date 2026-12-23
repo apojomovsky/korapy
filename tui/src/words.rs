@@ -39,6 +39,32 @@ pub const NEEDS_YOU_KINDS: [(&str, &str); 7] = [
     ("doctor", "Doctor"),
 ];
 
+/// The merge-refusal kind key, owned by the snapshot `attention`
+/// panel (`merge_refusals` rows, schema 16): the brief kind is
+/// `merge-refused` on the server, and Home lists these rows under
+/// the same key. Kept out of `NEEDS_YOU_KINDS` (the web's table
+/// carries no such kind) so the web-words pin still holds.
+pub const MERGE_REFUSED_KIND: &str = "merge-refused";
+/// The merge-refusal kind title on Home: the title words for the
+/// refusal key, the way `kind_title` titles needs-you kinds.
+pub const MERGE_REFUSED_TITLE: &str = "Merge refused";
+/// The merge-refusals block heading stem on Home.
+pub const MERGE_REFUSALS_TITLE: &str = "Merge refusals";
+/// The merge-refusals block heading with its count.
+pub fn merge_refusals_heading(count: usize) -> String {
+    format!("{MERGE_REFUSALS_TITLE} ({count})")
+}
+/// The merge-refusal row title: the refusing gate row with the
+/// refusal count beside it, so both layouts name how often the
+/// gate has refused.
+pub fn merge_refusal_title(reason: &str, count: Option<i64>) -> String {
+    match count {
+        Some(n) if n > 1 => format!("{reason} ({n} refusals)"),
+        Some(1) => format!("{reason} (1 refusal)"),
+        _ => reason.to_string(),
+    }
+}
+
 /// The empty-list sentence plus the rest of the verdict sentence.
 pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you.";
 /// The chip line words.
@@ -891,6 +917,36 @@ pub fn age_phrase(secs: u64, unit: &str) -> String {
 /// A duration phrase mirroring the web's `formatDuration` (`40s`).
 pub fn duration_phrase(secs: u64, unit: &str) -> String {
     format!("{secs}{unit}")
+}
+
+/// The guarded refused-for age: no reading, just now, or rounded
+/// seconds past the just-now cutoff. Both refusal layouts share
+/// this guard and cutoff, so the plain head and the ledger cell
+/// never diverge; each call site keeps only its phrase shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedFor {
+    /// No reading: missing, non-finite or negative.
+    Missing,
+    /// Under five seconds.
+    JustNow,
+    /// Rounded seconds at or past the cutoff.
+    Secs(u64),
+}
+
+/// The one refused-for rule: finite and non-negative seconds round
+/// to whole seconds, under five reads just now.
+pub fn refused_for(age_s: Option<f64>) -> RefusedFor {
+    let Some(secs) = age_s else {
+        return RefusedFor::Missing;
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return RefusedFor::Missing;
+    }
+    let rounded = secs.round() as u64;
+    if rounded < 5 {
+        return RefusedFor::JustNow;
+    }
+    RefusedFor::Secs(rounded)
 }
 
 /// The rest of the verdict sentence past its `Nothing needs you.`
@@ -1983,5 +2039,17 @@ mod tests {
             direct_failed_cold_line("korapy not found on PATH", 5),
             "Snapshot read failed (korapy not found on PATH); retrying in 5 s."
         );
+    }
+
+    #[test]
+    fn the_refused_for_rule_is_one_resolver() {
+        assert_eq!(refused_for(None), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(f64::NAN)), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(f64::INFINITY)), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(-1.0)), RefusedFor::Missing);
+        assert_eq!(refused_for(Some(0.0)), RefusedFor::JustNow);
+        assert_eq!(refused_for(Some(4.4)), RefusedFor::JustNow);
+        assert_eq!(refused_for(Some(4.6)), RefusedFor::Secs(5));
+        assert_eq!(refused_for(Some(7200.0)), RefusedFor::Secs(7200));
     }
 }
