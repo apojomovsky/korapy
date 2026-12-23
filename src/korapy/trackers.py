@@ -159,6 +159,16 @@ class BoardBackedTracker(BoardTracker):
         closed REST item instead of failing every pass as
         ``UNKNOWN_BOARD_ITEM``. An open issue missing from the board still
         raises: the adopt step owns that path.
+
+        The schema comes from the per-instance memo, not from
+        ``sync.cached_board_schema``: ``board.schema_max_age_s`` paces
+        the board step only. The memo is enough because every caller
+        builds its tracker inside one pass or one command, so the
+        single-item reads fetch the schema live once per instance,
+        however many items they read, and the write path shares that
+        same fetch. The store cache would also hand this
+        read a schema up to the setting's age, where a claim decision
+        wants a live one.
         """
         schema = self.board_schema()
         try:

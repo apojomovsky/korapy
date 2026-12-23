@@ -572,17 +572,12 @@ def status_pulls(
     setup = _status_setup(reader, schema, uncapped=uncapped)
     if setup is None:
         return StatusPulls(None, set(), set(), "", None)
-    if not any(
-        getattr(card, "kind", "issue") == "issue" and card.state != "closed" for card in cards
-    ):
+    open_cards = boardsweep.open_issues(cards)
+    if not open_cards:
         return StatusPulls(setup, set(), set(), "", None)
     merged_since = None
     if now is not None:
-        numbers = [
-            card.number
-            for card in cards
-            if getattr(card, "kind", "issue") == "issue" and card.state != "closed"
-        ]
+        numbers = [card.number for card in open_cards]
         merged_since = eligibility.merged_since_for(repo, numbers, claims_by_key, now=now)
     try:
         pulls, merged_by_issue, pulls_error = _resolve_status_pulls(
@@ -674,10 +669,8 @@ def sync_board_status(
     claimed_keys = boardsweep.live_claims(
         {
             (card.repo, card.number)
-            for card in cards
-            if getattr(card, "kind", "issue") == "issue"
-            and card.state != "closed"
-            and store.claim_of(card.repo, card.number) is not None
+            for card in boardsweep.open_issues(cards)
+            if store.claim_of(card.repo, card.number) is not None
         },
         live,
     )
@@ -804,14 +797,7 @@ def _sync_board_status(
     twice; a halted listing resolves to unknown, and the recording
     rests the open cards too.
     """
-    claims_by_key = eligibility.claim_starts(
-        store,
-        [
-            card
-            for card in cards or ()
-            if getattr(card, "kind", "issue") == "issue" and card.state != "closed"
-        ],
-    )
+    claims_by_key = eligibility.claim_starts(store, boardsweep.open_issues(cards))
     resolved = status_pulls(
         reader,
         schema,

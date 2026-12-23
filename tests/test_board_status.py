@@ -1611,6 +1611,31 @@ class DriftRecordingTest(unittest.TestCase):
         self.assertEqual(result.status_written, ())
         self.assertEqual(self.store.drift_flags(), [(REPO, 7, T0 - 100)])
 
+    def test_drift_recording_tolerates_a_corrupt_closed_claim_row(self):
+        self.seed(7)
+        self.store.claim(REPO, 7, "agent-1", "host-1", now=T0 - 100)
+        self.seed(8, state="closed")
+        real_claim_of = self.store.claim_of
+
+        def flaky(repo, number):
+            if number == 8:
+                raise board.StoreError("corrupt claim row")
+            return real_claim_of(repo, number)
+
+        reader = RecordingReader(
+            [
+                card(7, status="Available", updated_at=T0 - 100),
+                card(8, state="closed", status="Available", updated_at=T0 - 100),
+            ],
+            limit=0,
+        )
+        with mock.patch.object(self.store, "claim_of", side_effect=flaky):
+            result = self.run_board_step(reader)
+        self.assertEqual(result.store_errors, ())
+        self.assertEqual(
+            sorted(self.store.drift_flags()), [(REPO, 7, T0 - 100), (REPO, 8, T0 - 100)]
+        )
+
 
 class SyncBoardStatusClaimScopeTest(unittest.TestCase):
     """The pass Status step only reads claims behind open issues.
