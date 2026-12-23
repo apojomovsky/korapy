@@ -242,8 +242,8 @@ REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 def fold_repo(repo: str) -> str:
     """`owner/name` folded for a key or a comparison, never for a call.
 
-    Lookups ignore case, so case variants name one repository: every
-    per-repo file (the merge lock, a read cache entry) keys on this.
+    Lookups ignore case, so case variants name one repository: the
+    merge lock and the read cache key on this.
     """
     return repo.lower()
 
