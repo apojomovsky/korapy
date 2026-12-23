@@ -217,6 +217,23 @@ class CostTest(unittest.TestCase):
         self.assertEqual(ghshim.cost_for(["-Ro/r", "api", "repos/x"]), 1.0)
         self.assertEqual(ghshim.cost_for(["-Ro/r", "api", "repos/x", "-X", "DELETE"]), 5.0)
 
+    def test_api_words_strip_exactly_the_leading_globals(self):
+        # One resolver for the leading globals, in any mix of spellings.
+        api = ["api", "repos/x", "-X", "DELETE"]
+        for leading in (
+            [],
+            ["--repo", "o/r"],
+            ["-Ro/r"],
+            ["--hostname=example.com", "-R", "o/r"],
+            ["-R", "o/r", "-Hexample.com"],
+        ):
+            with self.subTest(leading=leading):
+                words = [*leading, *api]
+                self.assertEqual(ghshim._api_words(words, ghshim._command_words(words)), api)
+        for words in (["pr", "view", "1"], ["--unknown", "x", "api", "repos/x"], ["-R"], []):
+            with self.subTest(words=words):
+                self.assertIsNone(ghshim._api_words(words, ghshim._command_words(words)))
+
     def test_local_commands_are_not_paced(self):
         self.assertIsNone(ghshim.cost_for([]))
         self.assertIsNone(ghshim.cost_for(["--version"]))
@@ -1590,6 +1607,7 @@ class AllowListTest(unittest.TestCase):
         ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["-Ro/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["-H", "github.com", "api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["-Ro/r", "--hostname", "github.com", "api", "repos/o/r/issues/12", "-X", "DELETE"],
         ["api", "graphql", "-f", "query=mutation { x }"],
         ["api", "graphql", "-F", "query=@q.graphql"],
     ]

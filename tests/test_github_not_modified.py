@@ -302,6 +302,34 @@ class ChargedTotalsTest(unittest.TestCase):
             self.assertEqual(state["charged_core"], 1.0)
             self.assertEqual(state["charged_graphql"], 0.0)
 
+    def test_a_corrupt_charged_total_resets_the_whole_bucket(self):
+        # Fail closed: one corrupt total distrusts the whole file, so the
+        # pacer backs off once instead of zeroing that total alone. The
+        # recorder only writes numbers, so a boolean is corrupt too.
+        for key in ("charged_core", "charged_graphql"):
+            for bad in (True, "garbage", None, []):
+                with self.subTest(key=key, bad=bad), tempfile.TemporaryDirectory() as tmp:
+                    state = {
+                        "tokens": 5.0,
+                        "updated": 1000.0,
+                        "cooldown_until": 0.0,
+                        "backoff_s": 0.0,
+                        "core_tokens": 5.0,
+                        "graphql_tokens": 5.0,
+                        "charged_core": 40.0,
+                        "charged_graphql": 12.0,
+                    }
+                    state[key] = bad
+                    with open(os.path.join(tmp, "pacing.json"), "w") as handle:
+                        json.dump(state, handle)
+                    pacer = self.make_pacer(tmp, capacity=100.0)
+                    self.assertEqual(pacer.cooldown_remaining(), gh.GRAPHQL_COOLDOWN_S)
+                    after = self.read_state(tmp)
+                    for balance in ("tokens", "core_tokens", "graphql_tokens"):
+                        self.assertEqual(after[balance], 100.0)
+                    self.assertEqual(after["charged_core"], 0.0)
+                    self.assertEqual(after["charged_graphql"], 0.0)
+
     def test_charged_totals_read_from_the_state_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "pacing.json")

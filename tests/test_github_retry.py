@@ -686,6 +686,27 @@ class GraphqlWithResetWaitTest(unittest.TestCase):
         self.assertIs(caught.exception, boom)
         self.assertEqual(len(run.calls), 1)
 
+    def test_a_non_dict_answer_is_an_error(self):
+        # `data` is present, so the GraphQL read itself succeeds: only
+        # the narrowing after the retry refuses the answer.
+        for data in ([1], "text", 7, None):
+            with self.subTest(data=data):
+                clock = Clock()
+                run = GraphqlRun(clock, [json.dumps({"data": data})])
+                with self.assertRaises(gh.GhError) as caught:
+                    gh.graphql_with_reset_wait(
+                        self.QUERY,
+                        run=run,
+                        pacer=StubPacer(),
+                        budget_s=1800.0,
+                        now=clock.now,
+                        sleep=clock.sleep,
+                    )
+                self.assertEqual(caught.exception.kind, "other")
+                self.assertIn("unusable graphql answer", str(caught.exception))
+                self.assertEqual(len(run.calls), 1)
+                self.assertEqual(clock.sleeps, [])
+
     def test_a_secondary_limit_has_no_reset_to_wait_for(self):
         clock = Clock()
         run = GraphqlRun(

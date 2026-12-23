@@ -240,6 +240,12 @@ class KeyLayout(unittest.TestCase):
             readcache.labels_path(self.ROOT, LOGIN, OTHER_REPO, NUMBER),
         )
 
+    def test_case_variants_of_one_repo_share_a_file(self):
+        for key in (readcache.pr_path, readcache.labels_path):
+            self.assertEqual(
+                key(self.ROOT, LOGIN, "Acme/App", NUMBER), key(self.ROOT, LOGIN, REPO, NUMBER)
+            )
+
     def test_two_logins_never_share_a_file(self):
         self.assertNotEqual(
             readcache.pr_path(self.ROOT, LOGIN, REPO, NUMBER),
@@ -420,6 +426,27 @@ class PrStateCache(CacheBase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(cached), json.loads(live))
         self.assertEqual(forge.calls, [])
+
+    def test_a_case_variant_hits_and_matches_the_live_reading(self):
+        forge = FakeForge(make_pr())
+        # The provider answers its own spelling, whatever the caller typed.
+        _, live, _ = run_pr_state("Acme/App", NUMBER, forge=forge, cache=self.cache, json_mode=True)
+        forge.calls.clear()
+        for spelling in ("Acme/App", "ACME/app", REPO):
+            code, out, _ = run_pr_state(
+                spelling, NUMBER, forge=forge, cache=self.cache, json_mode=True
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(out, live)
+        self.assertEqual(forge.calls, [])
+
+    def test_a_case_variant_invalidates_the_shared_entry(self):
+        self.cache.put_pr(LOGIN, REPO, NUMBER, {"state": "open"})
+        self.cache.put_labels(LOGIN, REPO, NUMBER, ["ready"])
+        self.cache.invalidate_pr("Acme/App", NUMBER)
+        self.cache.invalidate_labels("Acme/App", NUMBER)
+        self.assertIsNone(self.cache.get_pr(LOGIN, REPO, NUMBER))
+        self.assertIsNone(self.cache.get_labels(LOGIN, REPO, NUMBER))
 
     def test_expiry_re_reads(self):
         forge = FakeForge(make_pr())

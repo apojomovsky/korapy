@@ -249,26 +249,14 @@ def _command_words(argv):
 def _api_words(words, cmd):
     """The argv `api` analysis reads, or None when this is no `api` call.
 
-    Plain `gh api ...` reads as-is. A leading `-R`/`--repo` or
-    `-H`/`--hostname` pair (the value flags `gh` accepts at root) is
-    stripped, attached short form included, so `gh --repo o/r api ...`
-    and `gh -Ro/r api ...` both read from the `api` word on. Anything
-    else before `api` is a shape `gh` itself rejects, so there is no
-    analysis for it.
+    Leading root globals are stripped (`_strip_leading_globals`), so
+    `gh --repo o/r api ...` and `gh -Ro/r api ...` both read from the
+    `api` word on. Anything else before `api` is a shape `gh` itself
+    rejects, so there is no analysis for it.
     """
     if not cmd or cmd[0] != "api":
         return None
-    if words and words[0] == "api":
-        return list(words)
-    rest = list(words or [])
-    while len(rest) > 1 and rest[0] in ("-R", "--repo", "-H", "--hostname"):
-        del rest[:2]
-    while rest and (
-        rest[0].startswith("--repo=")
-        or rest[0].startswith("--hostname=")
-        or (len(rest[0]) > 2 and rest[0][:2] in ("-R", "-H") and not rest[0].startswith("--"))
-    ):
-        del rest[:1]
+    rest = _strip_leading_globals(words or [])
     if rest and rest[0] == "api":
         return rest
     return None
