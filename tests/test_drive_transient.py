@@ -118,6 +118,7 @@ class WaitingCodeTest(unittest.TestCase):
             "cap": "ceiling",
             "load": "load",
             "pause": "pause",
+            "disk": "load",
         }
         for kind, cause in cases.items():
             with self.subTest(kind=kind):
@@ -146,7 +147,11 @@ class WaitingCodeTest(unittest.TestCase):
                 self.assertEqual(starve.transient_note("waiting", reason), note)
 
     def test_waiting_code_without_a_known_kind_reads_no_note(self):
-        for reason in ("app#7: waiting for a slot (slot), next try in 2m", ""):
+        for reason in (
+            "app#7: waiting for a slot (slot), next try in 2m",
+            "app#7: waiting for a slot (disk), next try in 2m: disk critically low, try later",
+            "",
+        ):
             with self.subTest(reason=reason):
                 self.assertIsNone(starve.transient_note("waiting", reason))
 

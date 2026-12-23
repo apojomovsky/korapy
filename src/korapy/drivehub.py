@@ -850,6 +850,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if backfill_problem is not None:
                 print(f"korapy drive: {backfill_problem}", file=sys.stderr)
                 return drive.USAGE
+            triage_release_config, triage_release_problem = drive.triage_release_config_for_pass(
+                registered, inputs["driven"], host_settings
+            )
+            if triage_release_problem is not None:
+                print(f"korapy drive: {triage_release_problem}", file=sys.stderr)
+                return drive.USAGE
             # The plan lists pulls read-only through the same per-repo
             # trackers as the claiming pass, so its rows gate on the
             # same open-pull check instead of deciding on less. No
@@ -900,6 +906,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 backfill_config=backfill_config,
                 backfill_day_path=drive.backfill_day_path(),
                 backfill_today=drivestate._day_string(moment),
+                triage_release_config=triage_release_config,
+                triage_release_day_path=drive.triage_release_day_path(),
+                triage_release_today=drivestate._day_string(moment),
             )
         try:
             registered = projects.load_all()
@@ -953,6 +962,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
         )
         if backfill_problem is not None:
             print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+            return drive.USAGE
+        triage_release_config, triage_release_problem = drive.triage_release_config_for_pass(
+            registered, driven, host_settings
+        )
+        if triage_release_problem is not None:
+            print(f"korapy drive: {triage_release_problem}", file=sys.stderr)
             return drive.USAGE
         by_name = {project.name: project for project in registered}
         active = {name for name, repos in driven.items() if repos}
@@ -1117,6 +1132,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             read_starvation_path=drive.read_starvation_path(),
             pacer_starvation_path=drive.pacer_starvation_path(),
             backfill_config=backfill_config,
+            triage_release_config=triage_release_config,
             reclaim_make_remove=diskcli.production_remove,
             reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,

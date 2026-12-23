@@ -649,6 +649,41 @@ class DecideSignalsTest(unittest.TestCase):
         self.assertEqual(verdict["triggers"][0]["kind"], "branch-red")
         self.assertIn("example/demo", verdict["triggers"][0]["detail"])
 
+    def test_failed_branch_checks_name_each_job_with_its_run(self):
+        verdict = self.wake.decide(
+            quiet_snapshot(
+                branch_jobs=[
+                    {
+                        "ref": "example/demo ci/tests",
+                        "check": "tests",
+                        "workflow": "ci",
+                        "head_sha": "a" * 40,
+                        "run_url": "https://example.com/example/demo/actions/runs/101",
+                        "conclusion": "failure",
+                    },
+                    {
+                        "ref": "example/demo ci/lint",
+                        "check": "lint",
+                        "workflow": "ci",
+                        "head_sha": "a" * 40,
+                        "run_url": "https://example.com/example/demo/actions/runs/102",
+                        "conclusion": "timed_out",
+                    },
+                ]
+            ),
+        )
+        self.assertEqual(verdict["state"], "awake")
+        (trigger,) = verdict["triggers"]
+        self.assertEqual(trigger["kind"], "branch-red")
+        self.assertEqual(
+            trigger["refs"],
+            ["example/demo ci/tests", "example/demo ci/lint"],
+        )
+        self.assertIn("example/demo ci/tests", trigger["detail"])
+        self.assertIn("failure", trigger["detail"])
+        self.assertIn("actions/runs/101", trigger["detail"])
+        self.assertIn("aaaaaaa", trigger["detail"])
+
     def test_a_green_branch_stays_quiet(self):
         verdict = self.wake.decide(quiet_snapshot(branch_jobs=[]))
         self.assertEqual(verdict["state"], "parked-empty")
@@ -817,6 +852,48 @@ class RemoteReadersTest(unittest.TestCase):
                 return green
 
         return FakeForge()
+
+    def _checking_forge(self, green, checks):
+        """A forge double with the per-job `branch_checks` enumeration."""
+
+        class CheckingForge:
+            def default_branch_green(self, repo, _green=green):
+                if isinstance(_green, Exception):
+                    raise _green
+                return _green
+
+            def branch_checks(self, repo, _checks=checks):
+                if isinstance(_checks, Exception):
+                    raise _checks
+                return _checks
+
+        return CheckingForge()
+
+    def _branch_check(
+        self,
+        workflow="ci",
+        check="tests",
+        conclusion="failure",
+        head_sha="a" * 40,
+        run_id=101,
+    ):
+        from korapy import forge as forge_iface
+
+        return forge_iface.BranchCheck(
+            repo="example/demo",
+            head_sha=head_sha,
+            workflow=workflow,
+            check=check,
+            conclusion=conclusion,
+            run_url=f"https://example.com/example/demo/actions/runs/{run_id}",
+            run_id=run_id,
+            completed_at="2026-12-01T00:00:00+00:00",
+        )
+
+    def _branch_checks(self, checks, complete=True):
+        from korapy import forge as forge_iface
+
+        return forge_iface.BranchChecks(checks=tuple(checks), complete=complete)
 
     def test_a_failing_pr_read_through_the_seams_fires(self):
         from korapy import forge as forge_iface
@@ -1089,6 +1166,143 @@ class RemoteReadersTest(unittest.TestCase):
         )
         self.assertEqual(partial["branch_jobs"], [])
         self.assertTrue(partial["unreadable"])
+
+    def test_a_red_branch_with_failing_jobs_names_each_job(self):
+        checks = self._branch_checks(
+            [
+                self._branch_check(workflow="ci", check="tests", run_id=101),
+                self._branch_check(workflow="ci", check="lint", conclusion="timed_out", run_id=102),
+            ]
+        )
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, checks),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        self.assertEqual(partial["unreadable"], [])
+        by_check = {row["check"]: row for row in partial["branch_jobs"]}
+        self.assertEqual(sorted(by_check), ["lint", "tests"])
+        row = by_check["tests"]
+        self.assertEqual(row["workflow"], "ci")
+        self.assertEqual(row["head_sha"], "a" * 40)
+        self.assertEqual(row["run_url"], "https://example.com/example/demo/actions/runs/101")
+        self.assertEqual(row["conclusion"], "failure")
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+        (trigger,) = verdict["triggers"]
+        self.assertEqual(trigger["kind"], "branch-red")
+        self.assertIn("example/demo ci/tests", trigger["detail"])
+        self.assertIn("example/demo ci/lint", trigger["detail"])
+        self.assertIn("actions/runs/101", trigger["detail"])
+        self.assertNotIn("default-branch", trigger["detail"])
+
+    def test_a_red_branch_with_same_job_name_across_workflows_names_both(self):
+        checks = self._branch_checks(
+            [
+                self._branch_check(workflow="ci-a", check="tests", run_id=101),
+                self._branch_check(workflow="ci-b", check="tests", run_id=202),
+            ]
+        )
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, checks),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        refs = sorted(row["ref"] for row in partial["branch_jobs"])
+        self.assertEqual(refs, ["example/demo ci-a/tests", "example/demo ci-b/tests"])
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+        self.assertIn("ci-a/tests", verdict["triggers"][0]["detail"])
+        self.assertIn("ci-b/tests", verdict["triggers"][0]["detail"])
+
+    def test_a_status_red_branch_with_no_failed_jobs_falls_back_to_the_repo_row(self):
+        checks = self._branch_checks([])
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, checks),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        self.assertEqual(partial["unreadable"], [])
+        (row,) = partial["branch_jobs"]
+        self.assertEqual(row["ref"], "example/demo")
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+        self.assertEqual(verdict["triggers"][0]["kind"], "branch-red")
+
+    def test_a_truncated_branch_listing_reads_unreadable_with_red_seen_so_far(self):
+        checks = self._branch_checks(
+            [self._branch_check(workflow="ci", check="tests", run_id=101)],
+            complete=False,
+        )
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, checks),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        self.assertEqual(len(partial["branch_jobs"]), 1)
+        self.assertTrue([row for row in partial["unreadable"] if "truncated" in row["detail"]])
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+
+    def test_a_truncated_branch_listing_with_no_rows_seen_still_falls_back(self):
+        checks = self._branch_checks([], complete=False)
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, checks),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        (row,) = partial["branch_jobs"]
+        self.assertEqual(row["ref"], "example/demo")
+        self.assertTrue([row for row in partial["unreadable"] if "truncated" in row["detail"]])
+        verdict = self.wake.decide(quiet_snapshot(branch_jobs=partial["branch_jobs"]))
+        self.assertEqual(verdict["state"], "awake")
+        self.assertEqual(verdict["triggers"][0]["kind"], "branch-red")
+
+    def test_a_failed_branch_enumeration_keeps_the_proven_red_row(self):
+        from korapy.forge import ForgeError
+
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(False, ForgeError("down")),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        (row,) = partial["branch_jobs"]
+        self.assertEqual(row["ref"], "example/demo")
+        self.assertTrue(partial["unreadable"])
+
+    def test_a_green_branch_never_lists_jobs(self):
+        from korapy.forge import ForgeError
+
+        partial = self.wake.read_remote(
+            None,
+            ["example/demo"],
+            tracker_factory=lambda repo: self._tracker({}),
+            forge_factory=lambda repo: self._checking_forge(
+                True, ForgeError("must not enumerate a green branch")
+            ),
+            live_keys=set(),
+            now=1000000.0,
+        )
+        self.assertEqual(partial["branch_jobs"], [])
+        self.assertEqual(partial["unreadable"], [])
 
     def test_needs_decision_and_unstarted_come_from_the_store(self):
         from korapy import board

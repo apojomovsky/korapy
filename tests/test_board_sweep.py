@@ -541,7 +541,17 @@ class SharedPullsAccessorTest(SweepCase):
         seen = []
         real = sync.status_pulls
 
-        def spy(reader, field_schema, repo, cards, *, pulls_max_calls, uncapped=False):
+        def spy(
+            reader,
+            field_schema,
+            repo,
+            cards,
+            *,
+            pulls_max_calls,
+            uncapped=False,
+            claims_by_key=None,
+            now=None,
+        ):
             seen.append((reader, repo, uncapped))
             return real(
                 reader,
@@ -550,6 +560,8 @@ class SharedPullsAccessorTest(SweepCase):
                 cards,
                 pulls_max_calls=pulls_max_calls,
                 uncapped=uncapped,
+                claims_by_key=claims_by_key,
+                now=now,
             )
 
         store = self.open_store()
@@ -594,11 +606,63 @@ class SharedPullsAccessorTest(SweepCase):
         self.assertIn(f"{REPO}#7: state open, set Status to 'In review'", self.out.getvalue())
         self.assertEqual(len(tracker.pulls_calls), 1)
 
+    def test_plan_with_a_merged_pull_lists_done(self):
+        self.seed(7)
+        tracker = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Done'", self.out.getvalue())
+        self.assertEqual(len(tracker.pulls_calls), 1)
+
+    def test_plan_and_apply_share_the_merged_derivation(self):
+        self.seed(7)
+        planned = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        code = self.sweep([entry()], [planned], plan=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Done'", self.out.getvalue())
+        applied = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr", state="merged")]},
+        )
+        code = self.sweep([entry()], [applied], plan=False)
+        self.assertEqual(code, 0)
+        self.assertIn("set Status on example/demo#7", self.out.getvalue())
+        self.assertEqual(applied.writes, [(REPO, 7, "opt-d")])
+
     def test_plan_stale_claimed_card_lists_available_with_no_live_agent(self):
         self.seed(7)
         self.claim(7)
         tracker = FakeBoardTracker([card(7, status="Claimed")])
         code = self.sweep([entry()], [tracker], plan=True, live=set())
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_plan_held_card_lists_available_despite_a_live_claim(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Claimed", labels=["hold"])])
+        code = self.sweep([entry()], [tracker], plan=True, live={(REPO, 7)})
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_plan_custom_hold_label_derives_available(self):
+        with open(os.path.join(self.tmp.name, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\n[repo.tracker]\nrepo = "example/demo"\n'
+                '[repo.clone]\npath = "app"\n'
+                '[repo.board]\nproject_owner = "example"\nproject_number = 7\n'
+                'hold_label = "paused"\n'
+            )
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Claimed", labels=["paused"])])
+        code = self.sweep([entry()], [tracker], plan=True, live={(REPO, 7)})
         self.assertEqual(code, 1)
         self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
 
@@ -915,6 +979,81 @@ class LiveAgreementCase(SweepCase):
         self.assertEqual(code, 1)
         self.assertIn("live state unreadable", err.getvalue())
         self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+
+class PlanClaimScopeTest(SweepCase):
+    """The sweep plan only reads claims behind open issues."""
+
+    def plan_with_store(self, items, store):
+        tracker = FakeBoardTracker(list(items))
+        return boardcli._plan_repo(
+            entry(),
+            tracker,
+            store=store,
+            now=T0,
+            pulls_max_calls=20,
+            live=None,
+            root=self.tmp.name,
+        )
+
+    def test_plan_skips_closed_and_pr_claim_lookups(self):
+        store = board.open_store(self.path)
+        try:
+            real_claim_of = store.claim_of
+            seen = []
+            with mock.patch.object(
+                store,
+                "claim_of",
+                side_effect=lambda repo, number: seen.append(number) or real_claim_of(repo, number),
+            ):
+                self.plan_with_store(
+                    [
+                        card(7, status="Available"),
+                        card(8, state="closed", status="Available"),
+                        card(9, status="Available", kind="pr"),
+                    ],
+                    store,
+                )
+        finally:
+            store.close()
+        self.assertIn(7, seen)
+        self.assertNotIn(8, seen)
+        self.assertNotIn(9, seen)
+
+    def test_plan_closed_only_poll_makes_no_claim_reads(self):
+        store = board.open_store(self.path)
+        try:
+            with mock.patch.object(store, "claim_of", side_effect=AssertionError("no claim read")):
+                moves, notes, blocked, _ = self.plan_with_store(
+                    [card(8, state="closed", status="Available")], store
+                )
+        finally:
+            store.close()
+        self.assertEqual(blocked, "")
+        self.assertTrue(any(move.number == 8 for move in moves))
+
+    def test_plan_tolerates_corrupt_closed_claim_row(self):
+        store = board.open_store(self.path)
+        try:
+            real_claim_of = store.claim_of
+
+            def flaky(repo, number):
+                if number == 8:
+                    raise board.StoreError("corrupt claim row")
+                return real_claim_of(repo, number)
+
+            with mock.patch.object(store, "claim_of", side_effect=flaky):
+                moves, notes, blocked, _ = self.plan_with_store(
+                    [
+                        card(7, status="Available"),
+                        card(8, state="closed", status="Available"),
+                    ],
+                    store,
+                )
+        finally:
+            store.close()
+        self.assertEqual(blocked, "")
+        self.assertTrue(any(move.number == 8 for move in moves))
 
 
 if __name__ == "__main__":

@@ -145,6 +145,6 @@ tui: ## Build the TUI natively with cargo when it is on PATH (DOCKER=1 forces th
 	uv run --locked $(LANE_TESTS) python -m korapy.tuibuild $(TUI_BUILD_CONTEXTS)
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test
-	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
+	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline --all-targets -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
 	uv run --locked $(LANE_TESTS) sh -c 'command -v docker >/dev/null || { echo "tui-check: no docker on this host, image stage skipped"; exit 0; }; $(TUI_PRUNE_PRE); docker buildx build -f tui/Dockerfile $(TUI_BUILD_CONTEXTS) --target build -t korapy-tui:local --load tui; code=$$?; if [ "$$code" != "0" ]; then exit $$code; fi; $(TUI_PRUNE_POST)'
 	uv run --locked $(LANE_TESTS) python -m unittest tests.test_tui_smoke -v

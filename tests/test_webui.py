@@ -23,7 +23,22 @@ import unittest
 from importlib import resources
 
 from korapy import serve
-from tests.test_web_next import STYLE_ATTR, next_bytes
+from tests.test_web_next import STYLE_ATTR, next_bytes, strip_full_line_comments
+
+
+def shared_storage_remainder(text):
+    # Single resolver for the shared-module storage catch-all's
+    # strip-then-check sequence: full-line comments first, then the
+    # allowed set/remove calls through TOKEN_KEY. The guard and its
+    # pin both route through here, so a later inline broad strip
+    # cannot bypass the pin.
+    code = strip_full_line_comments(text)
+    return re.sub(
+        r"localStorage\.(?:setItem|removeItem)\s*\(\s*TOKEN_KEY",
+        "",
+        code,
+    )
+
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -508,12 +523,11 @@ class SourceDiscipline(unittest.TestCase):
             self.assertNotIn("sessionStorage", text, name)
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
-            code = re.sub(r"//[^\n]*", "", text)
-            code = re.sub(
-                r"localStorage\.(?:setItem|removeItem)\s*\(\s*TOKEN_KEY",
-                "",
-                code,
-            )
+            # Keep routing through shared_storage_remainder: an inline
+            # broad "//..." strip here would hide a same-line
+            # "http://..." localStorage use that the pin below keeps
+            # visible.
+            code = shared_storage_remainder(text)
             self.assertNotIn("localStorage", code, name)
         self.assertEqual(
             direct,
@@ -524,6 +538,25 @@ class SourceDiscipline(unittest.TestCase):
                 ]
             },
         )
+
+    def test_shared_storage_strip_keeps_same_line_url_use(self):
+        # The shared-module catch-all runs the guard's full
+        # strip-then-check sequence (not the strip helper alone): a
+        # full-line comment goes, an allowed same-line "http://..."
+        # setItem use is blanked as allowed, but a same-line
+        # "http://..." use outside the allowed calls must survive so
+        # the guard flags it. A broad "//..." strip would hide that
+        # third line, so without this pin a later inline broad strip
+        # at the guard keeps the suite green on current sources while
+        # hiding such a line.
+        prose = '//   localStorage key "korapy.token".\n'
+        self.assertNotIn("localStorage", shared_storage_remainder(prose))
+        allowed = 'const u = "http://example.com/x"; window.localStorage.setItem(TOKEN_KEY, "v");\n'
+        self.assertNotIn("localStorage", shared_storage_remainder(allowed))
+        tricky = 'const u = "http://example.com/x"; window.localStorage.length;\n'
+        self.assertIn("localStorage", shared_storage_remainder(tricky))
+        # The line is tricky because the old broad strip hides it.
+        self.assertNotIn("localStorage", re.sub(r"//[^\n]*", "", tricky))
 
 
 if __name__ == "__main__":

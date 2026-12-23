@@ -29,10 +29,10 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 17 in the tree (the fixture carries
-`schema_version` 17). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 18 in the tree (the fixture carries
+`schema_version` 18). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
-schema to 11; the TUI is built for API 1, schema 17, and every
+schema to 11; the TUI is built for API 1, schema 18, and every
 reference below to the per-agent status word assumes T0 has landed.
 Ticket 1402, the ledger Home prerequisite, adds the pipeline
 counts section and the parsed decision options, and bumps the schema
@@ -213,17 +213,16 @@ and an underline, each formatting only what the snapshot sent:
   loop (the shared `words::loop_text` wording the title chip reads:
   `Loop frozen`, `Loop paused`, or the running countdown), quota
   with the GitHub budget, disk only when not
-  healthy (the fullest path at or past 90% full), search/filter
+  healthy (the fullest path at or past 90% full), default branch
+  (the last pass's per-repo readings from the drive section's
+  `branch_readings` map, in the pass summary's own words; red and
+  unreadable in the error tone, sharing the disk tier's keep with
+  disk first, so no existing priority changes), search/filter
   while active (always kept), transient notice while its toast
   lives (errors in the error tone), mouse hint (`mouse off`,
   dropped first). A poll error prefixes the key bar with its short
   reason. No segment guesses: a missing field omits its segment.
-  The default-branch state has no snapshot field yet (the
-  `projects` section carries only each project's mode and name, so
-  the bar cannot tell green from red), so it omits until a server
-  field ships it; that field is tracked by the follow-up ticket
-  (#2307), filed while the server side lands. The hint bar
-  generation from the key table is unchanged.
+  The hint bar generation from the key table is unchanged.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost
 about six rows, so the live 17-item list shows about 7 rows where
@@ -652,7 +651,7 @@ exactly these routes, all GET, all read-only:
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
 | `korapy snapshot --json` (subprocess, never HTTP) | every poll (default 5 s, section 2.2) | the one document Home formats |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 17 after T0) and compares with the pair it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 18 after T0) and compares with the pair it was built for |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
 | `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
@@ -926,7 +925,7 @@ The never-derive rule, enforced there:
   null `windows` is a failed reading, never an unreachable
   server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 17 in the tree) must deserialize into the model
+  (schema version 18 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
@@ -965,7 +964,7 @@ Schema change, detected two ways and handled before rendering:
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (API 1, schema 17 after
+   against the pair it was built for (API 1, schema 18 after
    T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the

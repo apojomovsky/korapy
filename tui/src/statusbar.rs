@@ -264,6 +264,55 @@ fn disk_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
     })
 }
 
+/// The default-branch segment: the last pass's per-repo readings
+/// from the drive section's `branch_readings` map, in the pass
+/// summary's own words (`default branch: <repo> <reading>, ...`
+/// with repos sorted). Red and unreadable paint the error tone
+/// (both refuse fresh starts); running and unknown never do (the
+/// gate stays open for both). A missing, empty, or unreadable map
+/// omits the segment, never a guessed word; an unexpected word
+/// reads as unreadable. Shares the disk tier's keep: conditional
+/// gate state beside the conditional disk state, disk first, so no
+/// existing priority changes.
+fn branch_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
+    let crate::model::Section::Data(drive) = snapshot.drive.as_ref()? else {
+        return None;
+    };
+    let readings = drive.get("branch_readings")?.as_object()?;
+    if readings.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<(&String, &serde_json::Value)> = readings.iter().collect();
+    pairs.sort_by(|left, right| left.0.cmp(right.0));
+    let mut parts = Vec::new();
+    let mut error = false;
+    for (repo, value) in pairs {
+        let word = value.as_str().unwrap_or("unreadable");
+        let word = match word {
+            "green" | "red" | "running" | "unknown" | "unreadable" => word,
+            _ => "unreadable",
+        };
+        if word == "red" || word == "unreadable" {
+            error = true;
+        }
+        let repo = crate::render::clean(repo);
+        let repo = repo.trim();
+        if repo.is_empty() {
+            continue;
+        }
+        parts.push(format!("{repo} {word}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(Segment {
+        keep: 3,
+        pinned: false,
+        error,
+        text: format!("default branch: {}", parts.join(", ")),
+    })
+}
+
 /// The search/filter state, always kept while active.
 fn search_segment(app: &App) -> Option<Segment> {
     let query = app.search.query.trim();
@@ -317,9 +366,9 @@ fn mouse_segment() -> Option<Segment> {
 }
 
 /// The status segments in keep-priority order. The default-branch
-/// state has no snapshot field yet (the `projects` section carries
-/// only mode and name), so it is omitted here; a server field will
-/// add it back without changing the priorities.
+/// segment shares the disk tier's keep (disk first): both read only
+/// when their section carries a reading, so no existing priority
+/// changes.
 pub fn status_segments(app: &App) -> Vec<Segment> {
     let mut segments = Vec::new();
     if let Some(segment) = feed_segment(app) {
@@ -333,6 +382,9 @@ pub fn status_segments(app: &App) -> Vec<Segment> {
             segments.push(segment);
         }
         if let Some(segment) = disk_segment(snapshot) {
+            segments.push(segment);
+        }
+        if let Some(segment) = branch_segment(snapshot) {
             segments.push(segment);
         }
     }
@@ -759,11 +811,188 @@ mod tests {
         let segments = status_segments(&app);
         let disk = segments
             .iter()
-            .find(|segment| segment.keep == 3)
+            .find(|segment| segment.keep == 3 && segment.text.contains("disk"))
             .expect("a full path still reads past a malformed entry");
         assert!(
             disk.text.contains("cache") && disk.text.contains("99%"),
             "the fullest valid path wins, got {disk:?}"
+        );
+    }
+
+    fn branch_app(readings: serde_json::Value) -> App {
+        let mut app = live_app();
+        let doc = app.snapshot.as_mut().expect("snapshot reads");
+        doc.drive = Some(crate::model::Section::Data(serde_json::json!({
+            "branch_readings": readings,
+        })));
+        app
+    }
+
+    fn branch_segment(app: &App) -> Option<Segment> {
+        status_segments(app)
+            .into_iter()
+            .find(|segment| segment.text.starts_with("default branch:"))
+    }
+
+    #[test]
+    fn branch_segment_omits_without_a_drive_section() {
+        let app = live_app();
+        assert!(
+            branch_segment(&app).is_none(),
+            "no drive section reads as no segment"
+        );
+    }
+
+    #[test]
+    fn branch_segment_omits_without_readings() {
+        let app = branch_app(serde_json::json!({}));
+        assert!(
+            branch_segment(&app).is_none(),
+            "an empty readings map omits the segment"
+        );
+    }
+
+    #[test]
+    fn branch_segment_names_every_repo_reading_in_order() {
+        let app = branch_app(serde_json::json!({
+            "repo-b": "green",
+            "repo-a": "red",
+        }));
+        let segment = branch_segment(&app).expect("readings read");
+        assert_eq!(
+            segment.text, "default branch: repo-a red, repo-b green",
+            "repos read sorted with the server words, got {segment:?}"
+        );
+        assert!(segment.error, "red paints the error tone");
+    }
+
+    #[test]
+    fn branch_segment_marks_unreadable_as_error_but_not_running() {
+        let app = branch_app(serde_json::json!({
+            "repo-a": "unreadable",
+            "repo-b": "running",
+            "repo-c": "unknown",
+        }));
+        let segment = branch_segment(&app).expect("readings read");
+        assert!(
+            segment.text.contains("repo-a unreadable")
+                && segment.text.contains("repo-b running")
+                && segment.text.contains("repo-c unknown"),
+            "every non-green word reads, got {segment:?}"
+        );
+        assert!(
+            segment.error,
+            "unreadable paints the error tone, got {segment:?}"
+        );
+        let app = branch_app(serde_json::json!({"repo-a": "running"}));
+        let segment = branch_segment(&app).expect("running reads");
+        assert!(
+            !segment.error,
+            "running never paints the error tone, got {segment:?}"
+        );
+        for word in ["green", "unknown"] {
+            let app = branch_app(serde_json::json!({"repo-a": word}));
+            let segment = branch_segment(&app).expect("a reading reads");
+            assert!(
+                !segment.error,
+                "{word} never paints the error tone, got {segment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_segment_skips_an_empty_repo_but_keeps_its_error() {
+        let app = branch_app(serde_json::json!({"": "red", "   ": "red", "repo-a": "green"}));
+        let segment = branch_segment(&app).expect("the named repo still reads");
+        assert_eq!(
+            segment.text, "default branch: repo-a green",
+            "the empty repo name is skipped, got {segment:?}"
+        );
+        assert!(
+            segment.error,
+            "a skipped red entry still paints the error tone, got {segment:?}"
+        );
+    }
+
+    #[test]
+    fn branch_segment_omits_when_only_empty_repos_read() {
+        let app = branch_app(serde_json::json!({"": "red"}));
+        assert!(
+            branch_segment(&app).is_none(),
+            "only empty repo names still omit the segment"
+        );
+    }
+
+    #[test]
+    fn branch_segment_omits_when_only_whitespace_repos_read() {
+        let app = branch_app(serde_json::json!({"": "red", "   ": "red"}));
+        assert!(
+            branch_segment(&app).is_none(),
+            "only empty or whitespace repo names still omit the segment"
+        );
+    }
+
+    #[test]
+    fn branch_segment_reads_an_unexpected_word_as_unreadable() {
+        let app = branch_app(serde_json::json!({"repo-a": "bogus"}));
+        let segment = branch_segment(&app).expect("a word still reads");
+        assert!(
+            segment.text.contains("repo-a unreadable"),
+            "an unexpected word fails closed, got {segment:?}"
+        );
+        assert!(segment.error, "the fallback paints the error tone");
+    }
+
+    #[test]
+    fn branch_segment_omits_without_a_map() {
+        let app = branch_app(serde_json::json!(["repo-a", "green"]));
+        assert!(
+            branch_segment(&app).is_none(),
+            "a non-map readings body omits the segment"
+        );
+    }
+
+    #[test]
+    fn branch_segment_reads_after_disk_on_the_shared_keep() {
+        let mut app = live_app();
+        let doc = app.snapshot.as_mut().expect("snapshot reads");
+        doc.disk = Some(crate::model::Section::Data(serde_json::json!({
+            "paths": [
+                {"label": "state", "total": 100, "used": 95, "free": 5},
+            ]
+        })));
+        doc.drive = Some(crate::model::Section::Data(serde_json::json!({
+            "branch_readings": {"repo-a": "red"},
+        })));
+        let segments = status_segments(&app);
+        let disk_at = segments
+            .iter()
+            .position(|segment| segment.text.contains("full"))
+            .expect("disk reads");
+        let branch_at = segments
+            .iter()
+            .position(|segment| segment.text.starts_with("default branch:"))
+            .expect("branch reads");
+        assert!(
+            disk_at < branch_at,
+            "disk reads before branch on the shared keep, got {segments:?}"
+        );
+        assert_eq!(
+            segments[disk_at].keep, segments[branch_at].keep,
+            "both share the disk tier keep, got {segments:?}"
+        );
+    }
+
+    #[test]
+    fn branch_segment_omits_on_a_drive_error() {
+        let mut app = live_app();
+        let doc = app.snapshot.as_mut().expect("snapshot reads");
+        doc.drive = Some(crate::model::Section::Error {
+            error: Some("gone".to_string()),
+        });
+        assert!(
+            branch_segment(&app).is_none(),
+            "a failed drive section omits the segment"
         );
     }
 }

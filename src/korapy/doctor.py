@@ -30,6 +30,7 @@ from korapy import (
     admission,
     backfill,
     boarddoctor,
+    boardsweep,
     dashboardapi,
     deps,
     disk,
@@ -66,9 +67,11 @@ from korapy import (
     serve,
     settings,
     starve,
+    sync,
     syncli,
     ticketlint,
     tracker,
+    triagerelease,
     units,
 )
 from korapy import board as store
@@ -78,17 +81,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 SCHEMA_VERSION = 1
 
 
-#: Seconds a claimed ticket in the worker stage may sit with no live
-#: agent entry before the attention row names it.
-DEFAULT_WORKER_STALLED_AFTER_S = 1800
-
-settings.register(
-    "doctor.worker_stalled_after_s",
-    int,
-    DEFAULT_WORKER_STALLED_AFTER_S,
-    "seconds a claimed ticket in the worker stage may sit with no live "
-    "agent entry before the doctor names it",
-)
+#: The stale-claim window lives in `boardsweep` (`board.claimed_max_age_s`,
+#: host-wide): this module reads it through
+#: `boardsweep.claimed_max_age_limit`, never a setting of its own, so
+#: the doctor and the loop share one window.
 
 
 class Check(NamedTuple):
@@ -436,10 +432,10 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
-    #: Seconds a claimed ticket in the worker stage may sit with no
-    #: live agent entry before the `worker-stalled` row names it,
-    #: resolved once by production.
-    worker_stalled_max_age_s: int = DEFAULT_WORKER_STALLED_AFTER_S
+    #: Seconds a claimed card may sit with no live agent and no open
+    #: pull request before the `worker-stalled` row names it, resolved
+    #: once by production through `boardsweep.claimed_max_age_limit`.
+    worker_stalled_max_age_s: int = boardsweep.DEFAULT_CLAIMED_MAX_AGE_S
     #: Why the hygiene rules are unusable, or None. Set means the
     #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
     #: None means no reading and no row.
@@ -467,11 +463,28 @@ class Env(NamedTuple):
     #: count, or None. None means the settings never resolved, and
     #: then the report carries no `backfill` row.
     backfill_view: Mapping[str, object] | None = None
+    #: The triage-release report reading: the dict
+    #: `load_triage_release_view` returns (with the config, today's
+    #: used count and cap), the `{"error": ...}` refusal for an
+    #: unreadable config or day count, or None. None means the
+    #: settings never resolved, and then the report carries no
+    #: `triage-release` row.
+    triage_release_view: Mapping[str, object] | None = None
     #: Per-project short-to-tracker maps for the `worker-stalled` row's
     #: store join, or None for the raw spelling join. None means the
     #: caller has no reading, and then known short spellings never match
     #: their tracker rows.
     repo_maps: Mapping[str, object] | None = None
+    #: The ``(repo, number)`` ticket keys holding an open linked pull
+    #: for the `worker-stalled` row, read once by production through
+    #: `load_worker_stalled_pulls`. None means the listing is unknown,
+    #: and then the row lists every card, as today.
+    worker_stalled_pulls: frozenset | None = None
+    #: Per tracker repo ``board.hold_label`` for the `worker-stalled`
+    #: row, read once by production through
+    #: `load_worker_stalled_hold_labels`. None means no reading, and
+    #: then the row falls back to the host `held_label`, as today.
+    worker_stalled_hold_labels: Mapping[str, object] | None = None
     #: The TUI saved-copy check failure, resolved once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `tui-saved-copy` row.
@@ -1790,8 +1803,82 @@ def _is_managed_holder(holder) -> bool:
     return isinstance(holder, str) and holder.startswith(MANAGED_AGENT_PREFIX)
 
 
+def load_worker_stalled_pulls(
+    open_store, tracker_factory, *, max_age_s, now, pulls_max_calls=None
+) -> frozenset | None:
+    """Ticket keys holding an open linked pull, or None when unknown.
+
+    One open-only ``pulls_index`` listing per repo holding an open
+    managed claim past ``max_age_s`` (through
+    ``boardsweep.claimed_window_or_default``), filed by linked ticket,
+    so the `worker-stalled` row skips the cards that read In review.
+    A missing seam reads as unknown, like every production gathering
+    that degrades to report data. Any store, tracker or listing
+    failure reads the whole listing as unknown (None), so the row
+    lists every card, as today; a repo no tracker knows reads as
+    holding no pulls, the way the pass treats it. Only production
+    calls this; tests inject `Env.worker_stalled_pulls` directly.
+    """
+    window = boardsweep.claimed_window_or_default(max_age_s)
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    if open_store is None or tracker_factory is None:
+        return None
+    if pulls_max_calls is None:
+        try:
+            pulls_max_calls = settings.load(root=None)["drive.pulls_max_calls"]
+        except settings.SettingsError:
+            pulls_max_calls = sync.DEFAULT_PULLS_MAX_CALLS
+    try:
+        with open_store() as handle:
+            repos = set()
+            for item in handle.items(state="open"):
+                claim = handle.claim_of(item.repo, item.number)
+                if claim is None or not _is_managed_holder(claim.agent):
+                    continue
+                claimed_at = claim.claimed_at
+                if (
+                    isinstance(claimed_at, bool)
+                    or not isinstance(claimed_at, (int, float))
+                    or now - claimed_at <= window
+                ):
+                    continue
+                repos.add(item.repo)
+    except Exception:
+        return None
+    found = set()
+    for repo in sorted(repos):
+        try:
+            tracker = tracker_factory(repo)
+        except KeyError:
+            continue
+        except Exception:
+            return None
+        try:
+            index = tracker.pulls_index(repo, pulls_max_calls)
+        except Exception:
+            return None
+        if not getattr(index, "complete", False):
+            return None
+        for number, linked in (getattr(index, "by_issue", None) or {}).items():
+            if any(
+                getattr(pull, "kind", "pr") == "pr" and getattr(pull, "state", "") == "open"
+                for pull in linked or ()
+            ):
+                found.add((repo, number))
+    return frozenset(found)
+
+
 def check_worker_stalled(
-    open_store, registry_rows, *, max_age_s, now, repo_maps=None
+    open_store,
+    registry_rows,
+    *,
+    max_age_s,
+    now,
+    repo_maps=None,
+    pulls=None,
+    hold_label=None,
+    hold_labels=None,
 ) -> list[Check]:
     """The `worker-stalled` attention row: claimed work with no live agent. Pure reads.
 
@@ -1806,7 +1893,20 @@ def check_worker_stalled(
     nothing qualifies. `repo_maps` is the per-project short-to-tracker
     maps the store join reads through (None reads the raw spelling, as
     before): a registry ticket the maps do not know never matches a
-    store row. Liveness reads from the registry: a dead unit stops
+    store row. `pulls` holds the ``(repo, number)`` ticket keys with
+    an open pull request, or None when the listing is unknown:
+    unknown lists the card anyway, the way callers without a pulls
+    listing read today. A card with an open pull is In review, never
+    stalled. `hold_label` names the label that holds a ticket for the
+    maintainer (None keeps the row as today): a held card is never
+    stalled. `hold_labels` maps tracker repos to their own label and
+    wins over `hold_label` per row (None keeps the single-label read
+    above); a repo mapped to None disagrees across its entries, so
+    its cards never warn, like the loop keeping such claims.
+    An unreadable `max_age_s` reads as the claimed default through
+    `boardsweep.claimed_window_or_default`, the one normalization
+    every stale-claim reader shares. Liveness reads from the registry:
+    a dead unit stops
     heartbeating, so its entry leaves `live` and the row fires.
     Warn-only, so the row never flips the exit code on its own.
     """
@@ -1818,10 +1918,7 @@ def check_worker_stalled(
             return ticket
         return repomaps.project_tracker_key(project, ticket, repo_maps)
 
-    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
-        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
-    if max_age_s <= 0:
-        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    max_age_s = boardsweep.claimed_window_or_default(max_age_s)
     if open_store is None:
         return []
     fail = "make the state dir usable, then run `korapy doctor` again"
@@ -1832,7 +1929,15 @@ def check_worker_stalled(
                 claim = handle.claim_of(item.repo, item.number)
                 if claim is None or not claim.agent:
                     continue
-                claimed_rows.append((item.repo, item.number, claim.agent, claim.claimed_at))
+                claimed_rows.append(
+                    (
+                        item.repo,
+                        item.number,
+                        claim.agent,
+                        claim.claimed_at,
+                        list(item.labels or ()),
+                    )
+                )
     except Exception as err:
         return [Check("worker-stalled", "fail", f"cannot read the board store: {err}", fail)]
     live = set()
@@ -1852,29 +1957,55 @@ def check_worker_stalled(
         prior = newest.get(key)
         if prior is None or end > prior[0]:
             newest[key] = (end, entry.get("role") or "", entry.get("outcome"))
-    stalled = []
-    for repo, number, holder, claimed_at in claimed_rows:
-        if not _is_managed_holder(holder):
-            continue
-        key = (repo, number)
-        if key in live:
-            continue
-        if (
-            isinstance(claimed_at, bool)
-            or not isinstance(claimed_at, (int, float))
-            or now - claimed_at < max_age_s
-        ):
-            continue
-        info = newest.get(key)
+    rows = []
+    for repo, number, holder, claimed_at, labels in claimed_rows:
+        info = newest.get((repo, number))
         if info is None:
-            terminal = "no registry entry"
+            terminal: str | None = "no registry entry"
+            review_round = False
         elif info[1] == reviewrecord.REVIEWER_ROLE:
-            continue
+            terminal = None
+            review_round = True
         elif info[2]:
             terminal = f"last run {info[2]}"
+            review_round = False
         else:
             terminal = "no finished run"
-        stalled.append((key, now - claimed_at, terminal))
+            review_round = False
+        rows.append(
+            {
+                "repo": repo,
+                "number": number,
+                "claimed_at": claimed_at,
+                "agent": holder,
+                "labels": labels,
+                "last_event": terminal or "",
+                "review_round": review_round,
+            }
+        )
+    if hold_labels is not None:
+        kept = []
+        for row in rows:
+            label = hold_labels.get(row["repo"], hold_label)
+            if label is None:
+                continue
+            if hold.labels_held(row["labels"], label):
+                continue
+            kept.append(row)
+        rows = kept
+        hold_label = None
+    stalled = [
+        ((item.repo, item.number), item.age_s, item.last_event)
+        for item in boardsweep.stale_claimed(
+            rows,
+            live=live,
+            pulls=pulls,
+            hold_label=hold_label,
+            managed_prefix=MANAGED_AGENT_PREFIX,
+            now=now,
+            max_age_s=max_age_s,
+        )
+    ]
     if not stalled:
         return [
             Check(
@@ -2307,6 +2438,197 @@ def check_backfill(view, journal_tail) -> list[Check]:
         count = skipped.get(top) if isinstance(skipped, dict) else None
         detail += f"; top skip: {top}" + (f" ({count})" if isinstance(count, int) else "")
     return [Check("backfill", "ok", detail, "")]
+
+
+#: How many consecutive zero-release self-release summaries trigger
+#: the quiet warning while waiting tickets and spare capacity coexist.
+TRIAGE_RELEASE_QUIET_PASSES = 3
+
+
+def check_triage_release(view, journal_tail) -> list[Check]:
+    """The `triage-release` attention row: enabled or not, last pass, quiet streak.
+
+    No view means no row. An error view fails naming it. A disabled
+    self-release reads ok (needs-triage tickets wait for the
+    maintainer). An enabled one reads ok naming the last pass's
+    release count and the daily bound with its count, and warns when
+    the last `TRIAGE_RELEASE_QUIET_PASSES` summaries released nothing
+    while the latest shows waiting tickets and spare capacity
+    coexisting, naming the top skip bucket with the
+    `drive --plan` fix line. Warn-only otherwise ok, so the
+    row never flips the exit code on its own except for an unreadable
+    reading.
+    """
+    if view is None:
+        return []
+    if not isinstance(view, dict):
+        return []
+    error = view.get("error")
+    if error is not None:
+        return [
+            Check(
+                "triage-release",
+                "fail",
+                f"triage-release reading unavailable: {error}",
+                "fix the named triage-release setting or day count, then run `korapy doctor` again",
+            )
+        ]
+    if not view.get("enabled", False):
+        return [
+            Check(
+                "triage-release",
+                "ok",
+                "triage-release disabled: needs-triage tickets wait for the maintainer"
+                " (enable `drive.triage_release.enabled` to release them into spare capacity)",
+                "",
+            )
+        ]
+    used = view.get("used", 0)
+    cap = view.get("max_per_day", 0)
+    daily = (
+        f"{used}/{cap}"
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+        else f"{used}/off"
+    )
+    summaries = [
+        entry
+        for entry in journal_tail or ()
+        if isinstance(entry, dict) and entry.get("event") == triagerelease.SUMMARY_EVENT
+    ]
+    window = summaries[-TRIAGE_RELEASE_QUIET_PASSES:] if summaries else []
+    if not window:
+        return [
+            Check(
+                "triage-release",
+                "ok",
+                f"triage-release enabled, no pass has reported a summary yet (daily {daily})",
+                "",
+            )
+        ]
+    latest = window[-1]
+    released = _backfill_int(latest.get("released"))
+    waiting = _backfill_int(latest.get("waiting"))
+    live = _backfill_int(latest.get("live"))
+    below = _backfill_int(latest.get("below"))
+    host_cap = _backfill_int(latest.get("host_cap"))
+    spare = (
+        live is not None
+        and below is not None
+        and live >= 0
+        and live < below
+        and (host_cap is None or host_cap < 0 or live < host_cap)
+    )
+    top = latest.get("top")
+    if (
+        released == 0
+        and all(_backfill_int(entry.get("released")) == 0 for entry in window)
+        and waiting is not None
+        and waiting > 0
+        and spare
+    ):
+        count = len(window)
+        passes = "1 pass" if count == 1 else f"{count} passes"
+        return [
+            Check(
+                "triage-release",
+                "warn",
+                f"triage-release released nothing for the last {passes} while {waiting} "
+                f"waiting tickets wait and spare capacity remains (live={live} below={below});"
+                f" top skip: {top}",
+                "run `korapy drive --plan` to preview the triage-release verdict",
+            )
+        ]
+    detail = f"triage-release enabled, last pass released {released} (daily {daily})"
+    skipped = latest.get("skipped")
+    if released == 0 and isinstance(top, str) and top:
+        count = skipped.get(top) if isinstance(skipped, dict) else None
+        detail += f"; top skip: {top}" + (f" ({count})" if isinstance(count, int) else "")
+    return [Check("triage-release", "ok", detail, "")]
+
+
+def _triage_release_config_for_roots(roots):
+    """`(error, config)`: the self-release setup agreed across ops roots.
+
+    Each root resolves through the one resolver
+    (`triagerelease.resolve_config`, the same layers the pass reads
+    per driven project), so the report never drifts off the pass: a
+    mislayered key or an unloadable project file is an error naming
+    it, and roots that disagree are an error naming them, since the
+    pass refuses both with exit 4. No roots reads the host layer
+    alone, like the pass with no driven project.
+    """
+    configs = {}
+    for root in roots or ():
+        try:
+            configs[root] = triagerelease.resolve_config(root=root)
+        except (
+            triagerelease.TriageReleaseError,
+            settings.SettingsError,
+            paths.PathError,
+        ) as err:
+            return str(err), None
+    if not configs:
+        try:
+            return None, triagerelease.resolve_config()
+        except (
+            triagerelease.TriageReleaseError,
+            settings.SettingsError,
+            paths.PathError,
+        ) as err:
+            return str(err), None
+    found = set(configs.values())
+    if len(found) != 1:
+        return (
+            "drive.triage_release settings disagree across projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every project the same values",
+            None,
+        )
+    return None, found.pop()
+
+
+def load_triage_release_view(resolved=None, *, roots=None, day_path=None, today=None):
+    """The triage-release report reading: config, today's used count and cap.
+
+    `{"enabled", "below", "max_per_pass", "max_per_day",
+    "milestones", "used", "cap", "day"}` on success,
+    `{"error": ...}` when the config or the day count is unreadable,
+    None when neither settings source resolved (the settings or
+    project rows own that failure). `roots` is the registered ops
+    roots (the production read): each resolves through the one
+    resolver the pass and the plan preview share, so this row reports
+    what the pass would act on. `resolved` is an already-loaded
+    settings object (the test seam); a plain mapping without origins
+    skips the mislayered-key check. Only the CLI calls this; tests
+    inject the view directly.
+    """
+    if roots is not None:
+        error, config = _triage_release_config_for_roots(roots)
+        if error is not None:
+            return {"error": error}
+    elif resolved is not None:
+        try:
+            config = triagerelease.resolve_config(resolved)
+        except triagerelease.TriageReleaseError as err:
+            return {"error": str(err)}
+    else:
+        return None
+    path = day_path if day_path is not None else drivestate.triage_release_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    try:
+        used = triagerelease.read_used(path, day)
+    except (triagerelease.TriageReleaseError, OSError) as err:
+        return {"error": f"triage-release day count {path} is unreadable: {err}"}
+    return {
+        "enabled": config.enabled,
+        "below": config.below,
+        "max_per_pass": config.max_per_pass,
+        "max_per_day": config.max_per_day,
+        "milestones": list(config.milestones),
+        "used": used,
+        "cap": config.max_per_day,
+        "day": day,
+    }
 
 
 def _backfill_config_for_roots(roots):
@@ -3065,6 +3387,9 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             max_age_s=env.worker_stalled_max_age_s,
             now=moment,
             repo_maps=env.repo_maps,
+            pulls=env.worker_stalled_pulls,
+            hold_label=env.held_label,
+            hold_labels=env.worker_stalled_hold_labels,
         ),
         *check_backfill_duplicates(
             env.board_open_store,
@@ -3072,6 +3397,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         ),
         *check_priority_labels(env.board_open_store),
         *check_backfill(env.backfill_view, env.journal_tail),
+        *check_triage_release(env.triage_release_view, env.journal_tail),
         *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -4552,6 +4878,45 @@ def load_hold_label_problems(*, git) -> list[str] | None:
     return [problem] if problem is not None else []
 
 
+def load_worker_stalled_hold_labels(*, git) -> dict | None:
+    """{tracker repo: its ``board.hold_label``} for the stalled row, or None.
+
+    Resolves every registered project's label per ``[[repo]]`` entry
+    through the REPO layer (the same layer `load_hold_label_problems`
+    and the loop's `hold_labels_for` read), so a card held under a
+    custom label never warns as stalled. A repo whose entries
+    disagree maps to None: its cards never warn, like the loop
+    keeping such claims instead of judging them. None (no reading)
+    means the registrations do not resolve, and then the row falls
+    back to the host label, as today. `git` is the required origin
+    seam (tests pass a fake). Only the CLI calls this; tests inject
+    `Env.worker_stalled_hold_labels` directly.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    labels: dict = {}
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            if tracker_repo in labels and labels[tracker_repo] != label:
+                labels[tracker_repo] = None
+            else:
+                labels[tracker_repo] = label
+    return labels
+
+
 def load_profile_state(resolved, settings_error: str | None) -> ProfileState:
     """The profile readings for the live report, gathered once.
 
@@ -5118,13 +5483,9 @@ def production_env() -> Env:
     except KeyError:
         held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
     try:
-        worker_stalled_max_age_s = (
-            resolved["doctor.worker_stalled_after_s"]
-            if resolved is not None
-            else DEFAULT_WORKER_STALLED_AFTER_S
-        )
-    except KeyError:
-        worker_stalled_max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+        worker_stalled_max_age_s = boardsweep.claimed_max_age_limit()
+    except settings.SettingsError:
+        worker_stalled_max_age_s = boardsweep.DEFAULT_CLAIMED_MAX_AGE_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
@@ -5150,6 +5511,13 @@ def production_env() -> Env:
     except Exception:
         pacer_charged_view = None
         github_budget_view = None
+    worker_stalled_pulls = load_worker_stalled_pulls(
+        store.open_store,
+        production_tracker_factory,
+        max_age_s=worker_stalled_max_age_s,
+        now=time.time(),
+    )
+    worker_stalled_hold_labels = load_worker_stalled_hold_labels(git=production_git)
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -5199,9 +5567,12 @@ def production_env() -> Env:
         held_label=held_label,
         held_max_age_s=held_max_age_s,
         worker_stalled_max_age_s=worker_stalled_max_age_s,
+        worker_stalled_pulls=worker_stalled_pulls,
+        worker_stalled_hold_labels=worker_stalled_hold_labels,
         journal_tail=load_journal_tail(),
         repo_maps=repo_maps,
         backfill_view=load_backfill_view(roots=registered_roots),
+        triage_release_view=load_triage_release_view(roots=registered_roots),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,
