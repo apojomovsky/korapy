@@ -461,6 +461,7 @@ text (`content: "x" / ""`), so screen readers hear the word once.
 | needs you | ◆ | you (violet) |
 | ok | ✓ | ok |
 | warning | ▲ | warn |
+| unknown | ? | text-2 |
 
 ### Component inventory
 

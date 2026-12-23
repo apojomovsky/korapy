@@ -92,9 +92,10 @@ export function ticketRef(row) {
   return ticketRefOf(row.repo, row.number);
 }
 
-// The tickets-view hash for a ticketed row.
-export function openTicketHash(row) {
-  return "#/t/" + encodeURIComponent(String(row.repo)) + "/" + encodeURIComponent(String(row.number));
+// The ticket-detail hash, owned here for the shell and this pane; the
+// router decodes the repo segment back.
+export function ticketHash(repo, number) {
+  return "#/t/" + encodeURIComponent(String(repo)) + "/" + encodeURIComponent(String(number));
 }
 
 export function capFirst(word) {
@@ -144,14 +145,19 @@ export function stampAgo(stampMs, nowMs) {
 
 // One peek stamp as wall-clock hours, minutes and seconds. The server
 // stamps the machine offset; the pane only slices its fields, never
-// converting through Date, so the reading stays in machine time.
+// converting through Date, so the reading stays in machine time. A
+// bare clock passes through; anything else reads null, like the TUI's
+// wall_time: no time, never a word in its place.
 export function wallTime(stamp) {
   if (typeof stamp !== "string") {
-    return "unknown";
+    return null;
+  }
+  if (/^\d{2}:\d{2}:\d{2}$/.test(stamp)) {
+    return stamp;
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/.exec(stamp);
   if (match === null) {
-    return stamp;
+    return null;
   }
   return match[4] + ":" + match[5] + ":" + (match[6] === undefined ? "00" : match[6]);
 }
@@ -327,7 +333,7 @@ export function buildAgentPane(holder, ctx) {
   if (ref !== null) {
     ticketLink = textEl("a", "Open ticket");
     ticketLink.className = "btn";
-    ticketLink.setAttribute("href", openTicketHash(agent));
+    ticketLink.setAttribute("href", ticketHash(agent.repo, agent.number));
     buttons.appendChild(ticketLink);
   }
   const copyButton = textEl("button", "Copy link");
@@ -483,10 +489,6 @@ export function isPeekPaused() {
   return peekPaused;
 }
 
-export function isPeekActive() {
-  return peekTimer !== null;
-}
-
 function updatePauseButton() {
   if (peekEls === null) {
     return;
@@ -560,28 +562,35 @@ async function tickPeek() {
   }
 }
 
+// A well holding one line of words and no time.
+function renderLoneLine(linesEl, text) {
+  const line = document.createElement("li");
+  line.className = "log__line";
+  const span = textEl("span", text);
+  span.className = "log__text";
+  line.appendChild(span);
+  linesEl.replaceChildren(line);
+}
+
 // The peek lines as list items: one text node per line, newest last.
 // An empty ready peek says so; a miss states it in the same shape.
 export function renderPeekLines(linesEl, lines) {
   const pinned = linesEl.scrollHeight - linesEl.scrollTop - linesEl.clientHeight < 4;
-  linesEl.replaceChildren();
   const rows = Array.isArray(lines) ? lines : [];
   if (rows.length === 0) {
-    const alone = document.createElement("li");
-    alone.className = "log__line";
-    const span = document.createElement("span");
-    span.className = "log__text";
-    span.appendChild(document.createTextNode("no output yet"));
-    alone.appendChild(span);
-    linesEl.appendChild(alone);
+    renderLoneLine(linesEl, "no output yet");
     return;
   }
+  linesEl.replaceChildren();
   for (const row of rows) {
     const line = document.createElement("li");
     line.className = "log__line";
-    const time = document.createElement("time");
-    time.textContent = wallTime(row !== null && typeof row === "object" ? row.at : null);
-    line.appendChild(time);
+    const clock = wallTime(row !== null && typeof row === "object" ? row.at : null);
+    if (clock !== null) {
+      const time = document.createElement("time");
+      time.textContent = clock;
+      line.appendChild(time);
+    }
     const span = document.createElement("span");
     span.className = "log__text";
     const text = row !== null && typeof row === "object" && row.text !== null && row.text !== undefined
@@ -597,14 +606,7 @@ export function renderPeekLines(linesEl, lines) {
 }
 
 export function renderPeekMissing(els) {
-  els.linesEl.replaceChildren();
-  const alone = document.createElement("li");
-  alone.className = "log__line";
-  const span = document.createElement("span");
-  span.className = "log__text";
-  span.textContent = NO_SESSION_TEXT;
-  alone.appendChild(span);
-  els.linesEl.appendChild(alone);
+  renderLoneLine(els.linesEl, NO_SESSION_TEXT);
   els.footEl.hidden = true;
   els.announce.textContent = "";
 }
