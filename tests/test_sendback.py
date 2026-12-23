@@ -16,10 +16,12 @@ state dir, no live unit.
 import io
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from korapy import board, drive, pipeline, prompts
 from korapy import launch
 from korapy import tracker as iface
+from korapy.eligibility import LinkedPull
 from tests.test_tracker import FakeTracker
 
 
@@ -827,6 +829,65 @@ class SendbackSettlementTest(unittest.TestCase):
         self.assertEqual(events[0]["ticket"], f"{REPO}#{NUMBER}")
         self.assertEqual(events[0]["followups"], 1)
         self.assertIn("moved to stuck", err)
+
+    def limit_hit(self, **fields):
+        self.seed("sent_back", rounds=MAX_FIX)
+        resume, launcher = FakeResume(), FakeLaunch()
+        result, _, _, _ = self.settle(
+            "limit_fired",
+            None,
+            {},
+            FakeFollowups(),
+            FakeTracker(),
+            resume,
+            launcher,
+            **fields,
+        )
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        return result
+
+    def test_the_limit_move_records_the_head_it_stopped_at(self):
+        result = self.limit_hit()
+        self.assertEqual((result.stage, result.action), ("stuck", "flag_stuck"))
+        row = self.store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], SHA_A)
+
+    def test_a_limit_move_without_an_observed_head_records_none(self):
+        result = self.limit_hit(observed_head=None)
+        self.assertEqual(result.stage, "stuck")
+        row = self.store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertIsNone(row["stuck_head"])
+
+    def test_a_headless_limit_move_adopts_a_baseline_then_releases_on_a_new_green_head(self):
+        self.limit_hit(observed_head=None)
+        pulls = {(REPO, NUMBER): (LinkedPull(number=9, state="open"),)}
+
+        def sweep(head):
+            read = SimpleNamespace(head_sha=head, checks_state="passing")
+            return drive.stuck_pipeline_sweep(
+                self.store,
+                pulls,
+                pr_for=lambda repo, number: read,
+                max_calls=5,
+                now=3000.0,
+            )
+
+        first = sweep(SHA_A)
+        self.assertEqual(first["released"], [])
+        row = self.store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual((row["stage"], row["stuck_head"]), ("stuck", SHA_A))
+        self.assertEqual(sweep(SHA_A)["released"], [])
+        later = sweep(SHA_B)
+        self.assertEqual(later["released"], [(REPO, NUMBER)])
+        row = self.store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 0)
 
     def test_a_third_identical_delivery_routes_attention_to_stuck(self):
         self.seed("sent_back")
