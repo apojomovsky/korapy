@@ -294,6 +294,7 @@ TAIL = """# Defaults: uncomment to override.
 #
 # [board]
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
+# board.claimed_max_age_s = 86400  # seconds a claimed card may sit with no live agent and no open pull request before it counts as stale
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for the maintainer
 # board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
@@ -321,9 +322,6 @@ TAIL = """# Defaults: uncomment to override.
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
-# [doctor]
-# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
-#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
 # drive.answered_max_age_s = 86400  # seconds an answered ticket may sit without a close or resume before it counts as needing attention
@@ -348,6 +346,11 @@ TAIL = """# Defaults: uncomment to override.
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.triage_release.below = 3  # release while fewer than this many live agents run (the fleet-is-idle line)
+# drive.triage_release.enabled = false  # release needs-triage tickets into spare agent capacity without a hand release
+# drive.triage_release.max_per_day = 10  # needs-triage tickets one UTC day releases at most (0 means no daily cap)
+# drive.triage_release.max_per_pass = 2  # needs-triage tickets one pass releases at most (0 releases nothing)
+# drive.triage_release.milestones = ""  # comma-separated milestone titles the release restricts itself to (empty releases any milestone)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #
@@ -545,6 +548,7 @@ commits.conventional = false
 #
 # [board]
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
+# board.claimed_max_age_s = 86400  # seconds a claimed card may sit with no live agent and no open pull request before it counts as stale
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for the maintainer
 # board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
@@ -572,9 +576,6 @@ commits.conventional = false
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
-# [doctor]
-# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
-#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
 # drive.answered_max_age_s = 86400  # seconds an answered ticket may sit without a close or resume before it counts as needing attention
@@ -599,6 +600,11 @@ commits.conventional = false
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.triage_release.below = 3  # release while fewer than this many live agents run (the fleet-is-idle line)
+# drive.triage_release.enabled = false  # release needs-triage tickets into spare agent capacity without a hand release
+# drive.triage_release.max_per_day = 10  # needs-triage tickets one UTC day releases at most (0 means no daily cap)
+# drive.triage_release.max_per_pass = 2  # needs-triage tickets one pass releases at most (0 releases nothing)
+# drive.triage_release.milestones = ""  # comma-separated milestone titles the release restricts itself to (empty releases any milestone)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #

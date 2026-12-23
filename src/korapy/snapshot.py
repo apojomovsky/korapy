@@ -102,7 +102,14 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: Version 17 adds the `ship_gave_up` rows to `attention`: one row
 #: per ticket branch whose suite failed twice, each naming its ref,
 #: ticket, branch, failed tests, log path, age and retry verdict.
-SCHEMA_VERSION = 17
+#: The drive section's `branch_readings` map joined additively
+#: (no bump): the last journaled per-repo default-branch words
+#: (`drivestate.drive_status` over the pass's `branch_readings`
+#: event) for the TUI status segment, {} when the gate never ran.
+#: Version 18 adds the `ui_reviews` rows to `attention`: one row
+#: per `tui`-scoped ticket whose latest approving review head has
+#: no UI approval, each naming its ref and the head it waits for.
+SCHEMA_VERSION = 18
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -1126,6 +1133,7 @@ def build(
     shipgate_view=None,
     ship_cooldown_s=None,
     ship_max_load_factor=None,
+    uireview_view=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -1190,6 +1198,10 @@ def build(
     verdict reads the load per cpu from the resources pressure and the
     threshold from this setting, so the band and the admission gate
     grade the same load.
+    `uireview_view` is the UI-waiting rows (`uireview.collect_waiting`
+    over the built tickets rows, the session scans and the record
+    dir), or the exception collecting them raised; None reads the
+    waiting rows as `unknown`, never an error.
     `stale_s` is the single quiet bound in seconds for both the agent
     `status` word and the row `command` fact, resolved once through
     `_quiet_after_s` (an unusable value reads the registry default,
@@ -1367,8 +1379,12 @@ def build(
             ships = shipgate.stale(shipgate_view, now, ship_cooldown_s, load, ship_max_load_factor)
     except Exception:  # noqa: BLE001 - the panel never breaks the document
         ships = "unknown"
+    if uireview_view is None or isinstance(uireview_view, Exception):
+        waiting = "unknown"
+    else:
+        waiting = uireview_view
     try:
-        attention = dashboard.attention(events_view, doctor_view, held, refusals, ships)
+        attention = dashboard.attention(events_view, doctor_view, held, refusals, ships, waiting)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         attention = {"state": "error", "error": error_text(exc)}
     try:
@@ -2059,6 +2075,23 @@ def collect_kwargs() -> dict:
         ship_max_load = resolved["admission.max_load_factor"]
     except Exception:  # noqa: BLE001 - an unregistered key leaves the verdict unknown
         ship_max_load = None
+    try:
+        from korapy import uireview
+
+        if isinstance(repo_maps, dict):
+            pairs = [
+                (short, tracker)
+                for shorts in repo_maps.values()
+                if isinstance(shorts, dict)
+                for short, tracker in shorts.items()
+            ]
+        else:
+            pairs = []
+        if isinstance(tickets_view, Exception):
+            raise tickets_view
+        uireview_view = uireview.collect_waiting(tickets_view, pairs=pairs)
+    except Exception as exc:  # noqa: BLE001 - a broken read pages unknown, never fatal
+        uireview_view = exc
     return {
         "now": now,
         "host": host,
@@ -2089,6 +2122,7 @@ def collect_kwargs() -> dict:
         "shipgate_view": ship_view,
         "ship_cooldown_s": ship_cooldown,
         "ship_max_load_factor": ship_max_load,
+        "uireview_view": uireview_view,
         "unpushed_by_key": unpushed_by_key,
         "transcript_ages": transcript_ages,
     }

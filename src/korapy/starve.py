@@ -121,8 +121,12 @@ def resolve_renotify_s(raw):
 #: the pass records them, the waiting line renders them, and the docs
 #: name them, so a rename is a user-visible change. The single home for
 #: the tuple: the drive records them, the dashboard renders them, and
-#: the classifiers below read them back.
-REFUSED_KINDS = ("share", "cap", "load", "pause", "slot")
+#: the classifiers below read them back. `disk` names a disk-pressure
+#: refusal (the launch gate refuses with exit 75 like any other
+#: capacity gate); it pressures as `load` like the launch disk text
+#: but keeps no waiting note, so a disk wait never promises a
+#: self-clearing slot.
+REFUSED_KINDS = ("share", "cap", "load", "pause", "disk", "slot")
 
 #: The parenthesized kind in a backoff-wait reason (`waiting for a
 #: slot (share)`), as the drive records it. The only parser for it: the
@@ -130,20 +134,23 @@ REFUSED_KINDS = ("share", "cap", "load", "pause", "slot")
 _WAITING_KIND_RE = _re.compile(r"waiting for a slot \(([a-z]+)\)", _re.IGNORECASE)
 
 #: The backoff kinds a `waiting` skip names, to the watchdog cause for
-#: `classify_refusal`. `slot` (an unrecognized refusal shape) is absent
-#: on purpose: like an unrecognized launch refusal, it pressures as
+#: `classify_refusal`. `disk` pressures as `load`, matching the launch
+#: disk text. `slot` (an unrecognized refusal shape) is absent on
+#: purpose: like an unrecognized launch refusal, it pressures as
 #: `no-eligible-work` instead of inventing a capacity.
 _WAITING_CAUSES = {
     "share": "share",
     "cap": "ceiling",
     "load": "load",
     "pause": "pause",
+    "disk": "load",
 }
 
 #: The backoff kinds a `waiting` skip names, to the waiting note for
-#: `transient_note`. `slot` is absent on purpose: only refusals that
-#: clear by themselves wait, so an unrecognized shape stays
-#: ticket-level like an unrecognized launch refusal.
+#: `transient_note`. `slot` and `disk` are absent on purpose: only
+#: refusals that clear by themselves wait, so an unrecognized shape
+#: stays ticket-level like an unrecognized launch refusal, and a disk
+#: wait never promises a self-clearing slot.
 _WAITING_NOTES = {
     "share": "resource share",
     "cap": "project ceiling",

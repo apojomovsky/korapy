@@ -1564,7 +1564,9 @@ class MergedSinceTest(unittest.TestCase):
             self.assertNotIn("always lists", flat)
 
     def test_the_horizon_comment_names_the_hard_maximum_listing_exception(self):
-        source = inspect.getsource(drive)
+        from korapy import eligibility
+
+        source = inspect.getsource(eligibility)
         start = source.index("#: How far back the merged-pull listing pages")
         block = source[start : source.index("MERGED_SINCE_HORIZON_DAYS = ", start)]
         flat = " ".join(block.replace("#:", "").split())

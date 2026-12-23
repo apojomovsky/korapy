@@ -137,7 +137,16 @@ have no reading, empty when nothing qualifies), plus
 `merge.refusal_max_age_s` (default 3600 seconds), each naming its ref,
 the refusing row and its age, from the refusal record with no GitHub
 calls (`unknown` when the record has no reading, empty when nothing
-qualifies)) and `plan` (the next starts with their named
+qualifies), plus `ui_reviews`: one row per `tui`-scoped ticket whose
+latest approving review head has no UI approval, each naming its ref
+and the head it waits for, from the UI review records and the session
+review records with no GitHub calls (`unknown` when either reading
+is missing, empty when nothing waits), plus `pipeline_gave_up`: one
+row per `fixing` or `shipping` ticket the pipeline gave up on (past
+four pipeline fix rounds while the pipeline row still reads `stuck`),
+each naming its ticket, pull request and reason (a re-picked-up ticket
+clears; `unknown` when the pipeline reading has none, empty when nothing
+gave up)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one
@@ -502,7 +511,7 @@ One item per thing only the maintainer can resolve, across every registered
 project (no `--project` needed: the section reads every project the
 host drives), sorted by kind, then project and ref. Each item carries
 `kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
-`ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
+`pipeline-gave-up`, `ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
 items, which name no ticket), `ref` (`repo#n`, or the check name for
 doctor items), `title`, `why` (the cause in one sentence), `do` (what
 to do in one sentence), `since` (epoch seconds behind the item, null
@@ -546,6 +555,11 @@ The kinds, each from local evidence only, never a GitHub call:
   per-stage constant in `tickets.STUCK_AFTER_S` (two hours for
   `in review`, longer elsewhere). Merged rows never stick; a row with
   no `since` never sticks.
+- `pipeline-gave-up`: a `fixing` or `shipping` ticket past four
+  pipeline fix rounds while the pipeline row still reads `stuck`,
+  with its ticket, pull request and reason. A re-picked-up ticket
+  clears (claiming moves the store out of `stuck` while the display
+  still reads `fixing`); merged rows never list.
 - `ci-failed`: a `shipping` ticket with recorded failed checks and no
   live agent on it. The check state is an explicit input to the
   builder; no host writer records it yet, so the kind stays quiet

@@ -281,7 +281,86 @@ def ticket_scratch_dir(repo, number, env=None, root=None):
         raise PathError(f"repo name {repo!r} is not a plain repository name")
     if isinstance(number, bool) or not isinstance(number, int) or number < 1:
         raise PathError(f"ticket number {number!r} must be a positive integer")
-    return os.path.join(root or os.path.join(cache_dir(env), repo), "scratch", str(number))
+    return os.path.join(project_cache_dir(repo, env=env, root=root), "scratch", str(number))
+
+
+def project_cache_dir(repo, env=None, root=None):
+    """One repo's cache root, `<cache>/<repo>`.
+
+    The one resolver for the per-project cache root: ticket scratch
+    (`ticket_scratch_dir`) and per-worktree build caches resolve under
+    it, so no second copy of the location exists. `root` replaces the
+    cache dir (tests). A repo name that could leave the root is a
+    usage error.
+    """
+    repo = str(repo or "")
+    if not plain_repo_name(repo):
+        raise PathError(f"repo name {repo!r} is not a plain repository name")
+    return os.path.join(root or cache_dir(env), repo)
+
+
+#: The per-worktree build-cache directory name under the repo's cache
+#: root: `builds`, beside `scratch`, so one listing tells ticket
+#: scratch from build caches.
+BUILD_CACHE_DIRNAME = "builds"
+
+#: The per-worktree build-cache entry shape: `build-<n>-<slug>` where
+#: `<n>-<slug>` is the worktree basename, the same token the
+#: `worktree` hygiene selector renders. The one shape `korapy gc`
+#: plans; readers never build the name themselves.
+BUILD_CACHE_PREFIX = "build-"
+
+
+def worktree_build_cache_root(repo, env=None, root=None):
+    """The per-worktree build-cache root, `<cache>/<repo>/builds`.
+
+    The one resolver for it: every build-cache path builds under it,
+    so no second copy of the location exists. Like every cache path,
+    the base follows `cache_dir`.
+    """
+    return os.path.join(project_cache_dir(repo, env=env, root=root), BUILD_CACHE_DIRNAME)
+
+
+#: A worktree token: `<n>-<slug>`, the basename `ensure_worktree`
+#: renders for ticket `n` (digits without a leading zero, then a slug
+#: of letters, digits, `_`, `.` or `-`).
+_WORKTREE_TOKEN_RE = re.compile(r"[1-9][0-9]*-[A-Za-z0-9_.-]+")
+_LEADING_NUMBER_RE = re.compile(r"([1-9][0-9]*)-")
+
+
+def parse_worktree_token(token):
+    """The ticket number a worktree token names, else None.
+
+    The one parser for the `<n>-<slug>` basename shape: a token with
+    no leading ticket number cannot name its ticket's entry, so it is
+    never a build-cache candidate.
+    """
+    if not isinstance(token, str):
+        return None
+    if not _WORKTREE_TOKEN_RE.fullmatch(token):
+        return None
+    match = _LEADING_NUMBER_RE.match(token)
+    if match is None:
+        return None
+    return int(match.group(1))
+
+
+def worktree_build_cache_path(repo, token, env=None, root=None):
+    """One worktree's build-cache dir, `<root>/build-<token>`.
+
+    The one builder for the entry name: the token renders exactly one
+    way, so the plan and the remover agree. A repo name or token that
+    could leave the root is a usage error.
+    """
+    repo = str(repo or "")
+    if not plain_repo_name(repo):
+        raise PathError(f"repo name {repo!r} is not a plain repository name")
+    token = str(token or "")
+    if parse_worktree_token(token) is None:
+        raise PathError(f"worktree token {token!r} is not <n>-<slug>")
+    return os.path.join(
+        worktree_build_cache_root(repo, env=env, root=root), f"{BUILD_CACHE_PREFIX}{token}"
+    )
 
 
 #: One ticket root directly under the sessions dir: `<repo>-<number>`.

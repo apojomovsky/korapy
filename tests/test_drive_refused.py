@@ -25,6 +25,15 @@ class RefusalKindTest(unittest.TestCase):
     def test_pause_reason_reads_pause(self):
         self.assertEqual(drive.refusal_kind("drive paused: waiting for the maintainer"), "pause")
 
+    def test_disk_reason_reads_disk(self):
+        self.assertEqual(
+            drive.refusal_kind("disk critically low, try later: /state has 1.2 GiB free"),
+            "disk",
+        )
+
+    def test_disk_short_refusal_reads_disk(self):
+        self.assertEqual(drive.refusal_kind("disk critically low, try later"), "disk")
+
     def test_unknown_reason_reads_slot(self):
         self.assertEqual(drive.refusal_kind("not started: boom"), "slot")
 
@@ -287,7 +296,7 @@ class WaitingKindAgreementTest(unittest.TestCase):
         self.assertIs(dashboard._WAIT_KINDS, starve.REFUSED_KINDS)
 
     def test_known_refused_kinds_render_verbatim(self):
-        for kind in ("share", "cap", "load", "pause"):
+        for kind in ("share", "cap", "load", "pause", "disk"):
             with self.subTest(kind=kind):
                 ticket = {
                     "stage": "queued",
@@ -298,6 +307,24 @@ class WaitingKindAgreementTest(unittest.TestCase):
                 self.assertIn(
                     f"waiting for a slot ({kind})", dashboard.describe_ticket(ticket) or ""
                 )
+
+    def test_docstring_names_verbatim_kinds_and_slot_fallback(self):
+        from korapy import starve
+
+        doc = dashboard.describe_ticket.__doc__ or ""
+        verbatim = tuple(kind for kind in starve.REFUSED_KINDS if kind != "slot")
+        self.assertIn("(" + ", ".join(verbatim) + ")", doc)
+        self.assertNotIn("(" + ", ".join(starve.REFUSED_KINDS) + ")", doc)
+        self.assertIn("`slot` reads the generic", doc)
+
+    def test_disk_marker_wins_over_share_and_load_markers(self):
+        self.assertEqual(
+            drive.refusal_kind(
+                "launch blue/worker refused: blue over its 100 cpu_m share; "
+                "disk critically low, try later"
+            ),
+            "disk",
+        )
 
     def test_unknown_refused_shape_reads_the_generic_slot(self):
         ticket = {
@@ -400,6 +427,196 @@ class RepairBackoffQuietTest(unittest.TestCase):
         self.assertEqual(len(second["refused"]), 1)
         self.assertNotIn("waiting for a slot", err2.getvalue())
         self.assertNotIn("resume refused", err2.getvalue())
+        self.assertIn("waiting for a slot (share)", second["refused"][0][2])
+        self.assertIn("over its 100 cpu_m share", second["refused"][0][2])
+
+
+class AnswerRefusedBackoffTest(unittest.TestCase):
+    """Ticket 2341: an answered-ticket resume refused for capacity backs off.
+
+    A disk-full refusal names the gate and the reason on its first
+    line, stays quiet behind a growing wait while the cause persists,
+    and retries at once when a freed slot clears it. Fakes only: the
+    launcher is a recording double that always refuses.
+    """
+
+    DISK = "disk critically low, try later: /state has 1.2 GiB free"
+
+    def board_item(self):
+        from korapy import board
+
+        return board.Item(
+            repo="app",
+            number=12,
+            kind="issue",
+            title="Title 12",
+            body="Body",
+            state="open",
+            author="operator",
+            labels=[],
+            priority="high",
+            assignees=[],
+            url="https://example.com/app/12",
+            tracker_updated_at=1000.0,
+            agent="drive-abc",
+            extra={},
+        )
+
+    def resume_body(self):
+        from korapy import answer
+
+        marker = answer.marker_line("app", 12)
+        return answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+
+    def settle(self, now, launcher, **overrides):
+        out, err = io.StringIO(), io.StringIO()
+        params = {
+            "driven": {"proj": ["app"]},
+            "live_units": set(),
+            "comments_for": lambda repo, number: [self.resume_body()],
+            "tracker_factory": None,
+            "launcher": launcher,
+            "now": now,
+            "out": out,
+            "err": err,
+        }
+        params.update(overrides)
+        result = drive._run_answer_settlement([self.board_item()], **params)
+        return result, out.getvalue(), err.getvalue()
+
+    def test_a_disk_refusal_names_the_reason_then_backs_off_with_a_growing_wait(self):
+        first_launcher = FakeDiskLauncher(self.DISK)
+        first, _out, err = self.settle(2000.0, first_launcher)
+        self.assertEqual(len(first_launcher.calls), 1)
+        self.assertEqual(len(first["refused"]), 1)
+        self.assertIn(self.DISK, err)
+        self.assertIn("waiting for a slot (disk)", err)
+        entry = first["refused_resumes"][("app", 12)]
+        self.assertEqual(entry["kind"], "disk")
+        self.assertEqual(entry["count"], 1)
+        first_wait = entry["next_at"] - 2000.0
+
+        second_launcher = FakeDiskLauncher(self.DISK)
+        second, _out2, err2 = self.settle(
+            2010.0, second_launcher, refused_resumes=first["refused_resumes"]
+        )
+        self.assertEqual(len(second_launcher.calls), 0)
+        self.assertEqual(len(second["refused"]), 1)
+        self.assertIn("waiting for a slot (disk)", err2)
+        self.assertIn(self.DISK, err2)
+        self.assertEqual(second["refused_resumes"][("app", 12)]["count"], 1)
+
+        third_launcher = FakeDiskLauncher(self.DISK)
+        third, _out3, _err3 = self.settle(
+            3000.0,
+            third_launcher,
+            refused_resumes=second["refused_resumes"],
+            worker_resumes=second["worker_resumes"],
+        )
+        self.assertEqual(len(third_launcher.calls), 1)
+        again = third["refused_resumes"][("app", 12)]
+        self.assertEqual(again["count"], 2)
+        self.assertGreater(again["next_at"] - 3000.0, first_wait)
+
+    def test_a_freed_slot_clears_the_answer_backoff(self):
+        first_launcher = FakeDiskLauncher(self.DISK)
+        first, _out, _err = self.settle(2000.0, first_launcher)
+        self.assertEqual(len(first_launcher.calls), 1)
+
+        freed_launcher = FakeDiskLauncher(self.DISK)
+        freed, _out2, _err2 = self.settle(
+            2010.0,
+            freed_launcher,
+            refused_resumes=first["refused_resumes"],
+            finished={("app", 99): ("other-agent", "worker", "ok")},
+        )
+        self.assertEqual(len(freed_launcher.calls), 1)
+
+    def test_a_successful_answer_resume_clears_the_backoff(self):
+        failing = FakeDiskLauncher(self.DISK)
+        first, _out, _err = self.settle(2000.0, failing)
+        self.assertIn(("app", 12), first["refused_resumes"])
+
+        def succeeding(*args, **kwargs):
+            return "unit-1"
+
+        second, _out2, _err2 = self.settle(
+            3000.0,
+            succeeding,
+            refused_resumes=first["refused_resumes"],
+            worker_resumes=first["worker_resumes"],
+        )
+        self.assertEqual(second["resumed"], [("app", 12)])
+        self.assertNotIn(("app", 12), second["refused_resumes"])
+
+
+class FakeDiskLauncher:
+    """A `launcher` double that refuses every resume with one capacity text."""
+
+    def __init__(self, text):
+        from korapy import launch
+
+        self.calls = []
+        self.error = launch.CapFull(text)
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        raise self.error
+
+
+class DiskWaitingRowTest(unittest.TestCase):
+    """Ticket 2341: a backed-off claim-table row names the gate and the reason."""
+
+    def setUp(self):
+        self.tmp = support.tmp_dir(self, "korapy-disk-wait-")
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+        self.state = os.path.join(self.tmp.name, "refused.json")
+
+    def launch_pass(self, launcher, now, out=None, err=None):
+        from tests.test_drive import stored
+        from tests.test_drive_claims import drive_pass
+        from tests.test_tracker import FakeTracker, reading
+
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        out = out if out is not None else io.StringIO()
+        err = err if err is not None else io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            now=now,
+            refused_state_path=self.state,
+        )
+        return code, out, err
+
+    def test_a_disk_refusal_wait_names_the_gate_and_the_reason(self):
+        from korapy import launch
+        from tests.test_drive_claims import FakeLauncher
+
+        disk = "disk critically low, try later: /state has 1.2 GiB free"
+        failing = FakeLauncher()
+        failing.errors[("app", 7)] = launch.CapFull(disk)
+        code, out, err = self.launch_pass(failing, now=2000.0)
+        self.assertEqual(code, 0)
+        self.assertIn("waiting for a slot (disk)", out.getvalue())
+        self.assertIn(disk, err.getvalue())
+
+        working = FakeLauncher()
+        code, out2, err2 = self.launch_pass(working, now=2010.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(working.calls), 0)
+        self.assertIn("waiting for a slot (disk)", out2.getvalue())
+        self.assertIn(disk, out2.getvalue())
 
 
 if __name__ == "__main__":

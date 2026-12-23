@@ -31,7 +31,7 @@ stamp. An adapter that must never write treats those two as
 ``write``.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 17, coord brief 2, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 18, coord brief 2, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
@@ -649,7 +649,7 @@ VERBS: tuple[Verb, ...] = (
     {
         "name": "gc",
         "summary": (
-            "plan-only hygiene audit: landed, superseded and merged branches, worktree cleanup"
+            "plan-only hygiene audit: landed, superseded and merged branches, worktree and build-cache cleanup"
         ),
         "args": [],
         "flags": ["--apply", "--json", "--repo"],
@@ -671,6 +671,7 @@ VERBS: tuple[Verb, ...] = (
             "--question",
             "--reviewer",
             "--session",
+            "--unfixable-finding",
             "--verdict",
         ],
         "access": "write",
@@ -688,6 +689,18 @@ VERBS: tuple[Verb, ...] = (
         "access": "read",
         "supports_json": True,
         "json_schema": 1,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 3, 4],
+    },
+    {
+        "name": "review ui-record",
+        "summary": "record a passed UI review for one head",
+        "args": ["repo", "number"],
+        "flags": ["--forge-repo", "--head", "--pr"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 1, 3, 4],
@@ -1035,7 +1048,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 17,
+        "json_schema": 18,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],

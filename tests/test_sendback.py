@@ -13,10 +13,14 @@ recording fakes at the existing seams: no `gh`, no network, no real
 state dir, no live unit.
 """
 
+import io
+import tempfile
 import unittest
 
-from korapy import drive, pipeline, prompts
+from korapy import board, drive, pipeline, prompts
 from korapy import launch
+from korapy import tracker as iface
+from tests.test_tracker import FakeTracker
 
 
 REPO = "app"
@@ -228,6 +232,44 @@ class AdvanceCountedTest(unittest.TestCase):
             max_fix_rounds=MAX_FIX,
         )
         self.assertEqual(rounds, 0)
+
+    def test_a_green_head_forgives_prior_red_rounds(self):
+        stage, action, rounds, limited = pipeline.advance_counted(
+            "verdict_ready",
+            "checks_green",
+            stored_head=SHA_A,
+            stored_rounds=2,
+            observed_head=SHA_B,
+            max_fix_rounds=MAX_FIX,
+        )
+        self.assertEqual((stage, action), ("merging", "request_merge"))
+        self.assertEqual(rounds, 0)
+        self.assertFalse(limited)
+
+    def test_a_fix_round_at_a_new_head_counts_only_itself(self):
+        stage, action, rounds, limited = pipeline.advance_counted(
+            "verdict_ready",
+            "checks_red",
+            stored_head=SHA_A,
+            stored_rounds=2,
+            observed_head=SHA_B,
+            max_fix_rounds=MAX_FIX,
+        )
+        self.assertEqual((stage, action), ("sent_back", "request_fix_round"))
+        self.assertEqual(rounds, 1)
+        self.assertFalse(limited)
+
+    def test_same_head_reds_keep_counting_toward_the_limit(self):
+        _stage, _action, rounds, limited = pipeline.advance_counted(
+            "verdict_ready",
+            "checks_red",
+            stored_head=SHA_A,
+            stored_rounds=MAX_FIX,
+            observed_head=SHA_A,
+            max_fix_rounds=MAX_FIX,
+        )
+        self.assertEqual(rounds, MAX_FIX + 1)
+        self.assertTrue(limited)
 
     def test_bad_counts_and_impossible_events_raise(self):
         with self.assertRaises(ValueError):
@@ -479,6 +521,736 @@ class SendbackFixRoundTest(unittest.TestCase):
         self.assertEqual(result.outcome, "refused")
         self.assertEqual(launcher.calls, [])
         self.assertEqual(result.stamps, stamps)
+
+
+def mixed_record(commit=SHA_A):
+    return {
+        "verdict": "block",
+        "reviewer": "reviewer-1",
+        "author": "worker-1",
+        "commit": commit,
+        "findings": [
+            {"severity": "normal", "text": "missing test for the empty row"},
+            {
+                "severity": "normal",
+                "text": "confirm the p99 later",
+                "verdict": "unfixable",
+            },
+        ],
+    }
+
+
+def unfixable_record(commit=SHA_A, verdict="approve-with-findings"):
+    return {
+        "verdict": verdict,
+        "reviewer": "reviewer-1",
+        "author": "worker-1",
+        "commit": commit,
+        "findings": [
+            {
+                "severity": "normal",
+                "text": "confirm the p99 later",
+                "verdict": "unfixable",
+            },
+        ],
+    }
+
+
+class UnfixableSendbackTest(unittest.TestCase):
+    def test_an_unfixable_finding_is_filed_not_sent_back(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback("in_review", "record_block", resume, launcher, record=mixed_record())
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        _repo, _number, message = resume.calls[0]
+        self.assertIn("missing test for the empty row", message)
+        self.assertNotIn("confirm the p99 later", message)
+        self.assertEqual(
+            result.followups,
+            (
+                {
+                    "severity": "normal",
+                    "text": "confirm the p99 later",
+                    "verdict": "unfixable",
+                },
+            ),
+        )
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_only_unfixable_findings_ship_without_a_round(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback("in_review", "record_block", resume, launcher, record=unfixable_record())
+        self.assertEqual(result.outcome, "noop")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual(result.rounds, 0)
+        self.assertEqual(len(result.followups), 1)
+
+    def test_a_block_with_only_unfixable_findings_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback(
+            "in_review",
+            "record_block",
+            resume,
+            launcher,
+            record=unfixable_record(verdict="block"),
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual(result.rounds, 0)
+        self.assertIn("attention", result.reason)
+        self.assertEqual(len(result.followups), 1)
+
+    def test_a_block_with_no_findings_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        record = dict(block_record(), findings=[])
+        result = sendback(
+            "in_review",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual(result.rounds, 0)
+        self.assertIn("attention", result.reason)
+        self.assertEqual(result.followups, ())
+
+    def test_a_first_repeat_still_resumes_a_second_round(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        previous = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the empty row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=previous,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_a_repeat_after_a_changed_ask_still_resumes(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        earlier = [{"severity": "normal", "text": "missing test for the merged row"}]
+        previous = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the empty row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=previous,
+            earlier_findings=earlier,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_a_twice_repeated_unchanged_finding_raises_attention(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        ask = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the empty row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=ask,
+            earlier_findings=ask,
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual((result.stage, result.action), ("sent_back", "none"))
+        self.assertEqual(result.rounds, 0)
+        self.assertIn("attention", result.reason)
+
+    def test_changed_findings_after_a_sendback_resume_again(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        previous = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(
+            block_record(),
+            findings=[{"severity": "normal", "text": "missing test for the merged row"}],
+        )
+        result = sendback(
+            "sent_back",
+            "record_block",
+            resume,
+            launcher,
+            record=record,
+            previous_findings=previous,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual(result.rounds, 1)
+
+    def test_a_normal_finding_still_takes_a_round(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        record = {
+            "verdict": "approve-with-findings",
+            "reviewer": "reviewer-1",
+            "author": "worker-1",
+            "commit": SHA_A,
+            "findings": [{"severity": "normal", "text": "missing test for the empty row"}],
+        }
+        result = sendback("in_review", "record_block", resume, launcher, record=record)
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(len(resume.calls), 1)
+        _repo, _number, message = resume.calls[0]
+        self.assertIn("missing test for the empty row", message)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+        self.assertEqual(result.followups, ())
+
+
+class FakeFollowups:
+    """A follow-up filing double keyed by ticket and head."""
+
+    def __init__(self, error=None):
+        self.calls = []
+        self.error = error
+
+    def __call__(self, repo, number, head, finding):
+        if self.error is not None:
+            raise self.error
+        self.calls.append((repo, number, head, finding))
+        return f"followup-{len(self.calls)}"
+
+
+class SendbackSettlementTest(unittest.TestCase):
+    """The loop's caller for send-back outcomes (docs/22, section 2).
+
+    `drive.pipeline_sendback_step` reads the stored pipeline row,
+    threads the last two delivered asks into the dispatch, files a
+    `record_block`'s unfixable findings before dispatching (a free
+    push-notice pass files nothing until the findings pass), routes an
+    `attention` outcome to `stuck` with the `needs-decision` label,
+    and persists any other executed outcome. Fakes only: a temporary
+    board store, an in-memory tracker, recording resume, launch and
+    filing doubles. No `gh`, no network, no real state dir.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-sendback-step-")
+        self.addCleanup(self.tmp.cleanup)
+        self.store = board.open_store(f"{self.tmp.name}/board.sqlite")
+        self.addCleanup(self.store.close)
+
+    def seed(self, stage="in_review", rounds=0):
+        self.store.pipeline_set(REPO, NUMBER, stage, now=1000.0, fix_rounds=rounds)
+
+    def settle(self, event, record, history, filed, tracker, resume, launcher, **fields):
+        out, err = io.StringIO(), io.StringIO()
+        events = []
+        params = {
+            "now": 2000.0,
+            "stored_head": SHA_A,
+            "observed_head": SHA_A,
+            "max_fix_rounds": MAX_FIX,
+            "resume_fn": resume,
+            "launch_fn": launcher,
+            "ask_history": history,
+            "file_followup": filed,
+            "tracker": tracker,
+            "out": out,
+            "err": err,
+            "events": events,
+        }
+        params.update(fields)
+        result = drive.pipeline_sendback_step(
+            self.store, REPO, NUMBER, event=event, record=record, **params
+        )
+        return result, out.getvalue(), err.getvalue(), events
+
+    def labels(self, tracker):
+        return [call[3] for call in tracker.calls if call[0] == "add_label"]
+
+    def test_an_unfixable_block_routes_attention_to_stuck_and_files(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        result, _, err, events = self.settle(
+            "record_block",
+            unfixable_record(verdict="block"),
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual((result.stage, result.action), ("stuck", "flag_stuck"))
+        self.assertIn(iface.NEEDS_DECISION, self.labels(tracker))
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(
+            filed.calls,
+            [
+                (
+                    REPO,
+                    NUMBER,
+                    SHA_A,
+                    {
+                        "severity": "normal",
+                        "text": "confirm the p99 later",
+                        "verdict": "unfixable",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(history, {})
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "sendback_attention")
+        self.assertEqual(events[0]["ticket"], f"{REPO}#{NUMBER}")
+        self.assertEqual(events[0]["followups"], 1)
+        self.assertIn("moved to stuck", err)
+
+    def test_a_third_identical_delivery_routes_attention_to_stuck(self):
+        self.seed("sent_back")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        ask = [{"severity": "normal", "text": "missing test for the empty row"}]
+        record = dict(block_record(), findings=[dict(ask[0])])
+        first, _, _, _ = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(first.outcome, "resumed")
+        self.assertEqual(history, {(REPO, NUMBER): {"previous": ask, "earlier": []}})
+        second, _, _, _ = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(second.outcome, "resumed")
+        self.assertEqual(history, {(REPO, NUMBER): {"previous": ask, "earlier": ask}})
+        result, _, err, events = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual((result.stage, result.action), ("stuck", "flag_stuck"))
+        self.assertIn(iface.NEEDS_DECISION, self.labels(tracker))
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(len(resume.calls), 2)
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(len(events), 1)
+        self.assertIn("moved to stuck", err)
+
+    def test_a_normal_finding_resumes_and_threads_the_ask(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = {
+            "verdict": "approve-with-findings",
+            "reviewer": "reviewer-1",
+            "author": "worker-1",
+            "commit": SHA_A,
+            "findings": [{"severity": "normal", "text": "missing test for the empty row"}],
+        }
+        result, _, _, events = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+        self.assertEqual(
+            history,
+            {
+                (REPO, NUMBER): {
+                    "previous": [{"severity": "normal", "text": "missing test for the empty row"}],
+                    "earlier": [],
+                }
+            },
+        )
+        self.assertEqual(filed.calls, [])
+        self.assertEqual(tracker.calls, [])
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual((row["stage"], row["fix_rounds"]), ("sent_back", 1))
+        self.assertEqual(events, [])
+
+    def test_an_unfixable_only_approval_files_and_keeps_the_stage(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        result, _, _, events = self.settle(
+            "record_block",
+            unfixable_record(),
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+        )
+        self.assertEqual(result.outcome, "noop")
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual(len(filed.calls), 1)
+        self.assertEqual(filed.calls[0][:3], (REPO, NUMBER, SHA_A))
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(history, {})
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(
+            (row["stage"], row["fix_rounds"], row["updated_at"]), ("in_review", 0, 1000.0)
+        )
+        self.assertEqual(events, [])
+
+    def test_a_refused_step_writes_nothing_anywhere(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        result, _, _, events = self.settle(
+            "checks_red", block_record(), history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(filed.calls, [])
+        self.assertEqual(history, {})
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(
+            (row["stage"], row["fix_rounds"], row["updated_at"]), ("in_review", 0, 1000.0)
+        )
+        self.assertEqual(events, [])
+
+    def test_attention_without_a_tracker_keeps_the_stage(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed = {}, FakeFollowups()
+        result, _, err, events = self.settle(
+            "record_block",
+            unfixable_record(verdict="block"),
+            history,
+            filed,
+            None,
+            resume,
+            launcher,
+        )
+        self.assertEqual(result.outcome, "attention")
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual(len(filed.calls), 1)
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(
+            (row["stage"], row["fix_rounds"], row["updated_at"]), ("in_review", 0, 1000.0)
+        )
+        self.assertEqual(events, [])
+        self.assertIn("no tracker", err)
+
+    def test_a_filing_failure_refuses_before_any_resume(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history = {}
+        filed = FakeFollowups(error=RuntimeError("boom"))
+        tracker = FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, err, events = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual((result.stage, result.action), ("in_review", "none"))
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(
+            (row["stage"], row["fix_rounds"], row["updated_at"]), ("in_review", 0, 1000.0)
+        )
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(history, {})
+        self.assertEqual(events, [])
+        self.assertIn("follow-up filing failed", err)
+
+    def test_a_mixed_record_files_before_it_resumes(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, events = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(
+            filed.calls,
+            [
+                (
+                    REPO,
+                    NUMBER,
+                    SHA_A,
+                    {
+                        "severity": "normal",
+                        "text": "confirm the p99 later",
+                        "verdict": "unfixable",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(len(resume.calls), 1)
+        _repo, _number, message = resume.calls[0]
+        self.assertIn("missing test for the empty row", message)
+        self.assertNotIn("confirm the p99 later", message)
+        self.assertEqual(result.followups, ())
+        self.assertEqual(events, [])
+
+    def test_a_red_checks_record_with_unfixables_files_before_it_resumes(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, events = self.settle(
+            "checks_red",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            failing_checks=("lint",),
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertEqual(
+            filed.calls,
+            [
+                (
+                    REPO,
+                    NUMBER,
+                    SHA_A,
+                    {
+                        "severity": "normal",
+                        "text": "confirm the p99 later",
+                        "verdict": "unfixable",
+                    },
+                )
+            ],
+        )
+        self.assertEqual(len(resume.calls), 1)
+        self.assertEqual(result.followups, ())
+        self.assertEqual(events, [])
+
+    def test_a_red_checks_filing_failure_refuses_before_any_resume(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history = {}
+        filed = FakeFollowups(error=RuntimeError("boom"))
+        tracker = FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, err, events = self.settle(
+            "checks_red",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            failing_checks=("lint",),
+        )
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual((result.stage, result.action), ("verdict_ready", "none"))
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        row = self.store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(
+            (row["stage"], row["fix_rounds"], row["updated_at"]),
+            ("verdict_ready", 0, 1000.0),
+        )
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(history, {})
+        self.assertEqual(events, [])
+        self.assertIn("follow-up filing failed", err)
+
+    def test_a_wait_with_an_unfixable_record_files_nothing(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, events = self.settle(None, record, history, filed, tracker, resume, launcher)
+        self.assertEqual(result.outcome, "noop")
+        self.assertEqual(filed.calls, [])
+        self.assertEqual((resume.calls, launcher.calls), ([], []))
+        self.assertEqual(events, [])
+
+    def test_a_red_checks_notice_pass_files_before_it_resumes(self):
+        self.seed("verdict_ready")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        result, _, _, _ = self.settle(
+            "checks_red",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            failing_checks=("lint",),
+            local_ahead=2,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertTrue(result.notice)
+        self.assertEqual(len(filed.calls), 1)
+        self.assertEqual(filed.calls[0][:3], (REPO, NUMBER, SHA_A))
+        self.assertEqual(result.followups, ())
+
+    def test_a_notice_pass_defers_filing_to_the_findings_pass(self):
+        self.seed("sent_back", rounds=1)
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed, tracker = {}, FakeFollowups(), FakeTracker()
+        record = dict(
+            mixed_record(),
+            findings=list(mixed_record()["findings"]),
+        )
+        noticed, _, _, _ = self.settle(
+            "record_block", record, history, filed, tracker, resume, launcher, local_ahead=2
+        )
+        self.assertEqual(noticed.outcome, "resumed")
+        self.assertTrue(noticed.notice)
+        self.assertEqual(filed.calls, [])
+        self.assertEqual(history, {})
+        result, _, _, _ = self.settle(
+            "record_block",
+            record,
+            history,
+            filed,
+            tracker,
+            resume,
+            launcher,
+            last_reason=drive.UNPUSHED_NOTICE,
+        )
+        self.assertEqual(result.outcome, "resumed")
+        self.assertFalse(result.notice)
+        self.assertEqual(len(filed.calls), 1)
+        self.assertEqual(filed.calls[0][:3], (REPO, NUMBER, SHA_A))
+        self.assertEqual(
+            history,
+            {
+                (REPO, NUMBER): {
+                    "previous": [{"severity": "normal", "text": "missing test for the empty row"}],
+                    "earlier": [],
+                }
+            },
+        )
+
+    def test_a_repeated_attention_pass_reuses_the_same_filing_key(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        history, filed = {}, FakeFollowups()
+        first, _, _, _ = self.settle(
+            "record_block",
+            unfixable_record(verdict="block"),
+            history,
+            filed,
+            None,
+            resume,
+            launcher,
+        )
+        second, _, _, _ = self.settle(
+            "record_block",
+            unfixable_record(verdict="block"),
+            history,
+            filed,
+            None,
+            resume,
+            launcher,
+        )
+        self.assertEqual((first.outcome, second.outcome), ("attention", "attention"))
+        self.assertEqual(len(filed.calls), 2)
+        self.assertEqual(filed.calls[0], filed.calls[1])
+
+    def test_missing_seams_and_a_missing_row_fail_closed(self):
+        self.seed("in_review")
+        resume, launcher = FakeResume(), FakeLaunch()
+        with self.assertRaises(TypeError):
+            drive.pipeline_sendback_step(
+                self.store,
+                REPO,
+                NUMBER,
+                now=2000.0,
+                event="record_block",
+                record=block_record(),
+                stored_head=SHA_A,
+                observed_head=SHA_A,
+                max_fix_rounds=MAX_FIX,
+                resume_fn=resume,
+                launch_fn=launcher,
+                ask_history={},
+                file_followup=None,
+            )
+        with self.assertRaises(TypeError):
+            drive.pipeline_sendback_step(
+                self.store,
+                REPO,
+                NUMBER,
+                now=2000.0,
+                event="record_block",
+                record=block_record(),
+                stored_head=SHA_A,
+                observed_head=SHA_A,
+                max_fix_rounds=MAX_FIX,
+                resume_fn=resume,
+                launch_fn=launcher,
+                ask_history=None,
+                file_followup=FakeFollowups(),
+            )
+        with self.assertRaises(ValueError):
+            drive.pipeline_sendback_step(
+                self.store,
+                REPO,
+                4242,
+                now=2000.0,
+                event="record_block",
+                record=block_record(),
+                stored_head=SHA_A,
+                observed_head=SHA_A,
+                max_fix_rounds=MAX_FIX,
+                resume_fn=resume,
+                launch_fn=launcher,
+                ask_history={},
+                file_followup=FakeFollowups(),
+            )
 
 
 if __name__ == "__main__":
