@@ -111,6 +111,67 @@ class TransientNoteTest(unittest.TestCase):
         self.assertIsNone(watchdog.transient_note("launch", "not started: boom"))
 
 
+class WaitingCodeTest(unittest.TestCase):
+    def test_waiting_code_classifies_through_the_parenthesized_kind(self):
+        cases = {
+            "share": "share",
+            "cap": "ceiling",
+            "load": "load",
+            "pause": "pause",
+            "disk": "load",
+        }
+        for kind, cause in cases.items():
+            with self.subTest(kind=kind):
+                reason = f"start admitted; app#7: waiting for a slot ({kind}), next try in 2m"
+                self.assertEqual(starve.classify_refusal("waiting", reason), cause)
+
+    def test_waiting_code_without_a_known_kind_reads_no_eligible_work(self):
+        for reason in (
+            "app#7: waiting for a slot (slot), next try in 2m",
+            "app#7: waiting for a slot",
+            "",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(starve.classify_refusal("waiting", reason), "no-eligible-work")
+
+    def test_waiting_code_notes_through_the_parenthesized_kind(self):
+        cases = {
+            "share": "resource share",
+            "cap": "project ceiling",
+            "load": "host load",
+            "pause": "pause file",
+        }
+        for kind, note in cases.items():
+            with self.subTest(kind=kind):
+                reason = f"start admitted; app#7: waiting for a slot ({kind}), next try in 2m"
+                self.assertEqual(starve.transient_note("waiting", reason), note)
+
+    def test_waiting_code_without_a_known_kind_reads_no_note(self):
+        for reason in (
+            "app#7: waiting for a slot (slot), next try in 2m",
+            "app#7: waiting for a slot (disk), next try in 2m: disk critically low, try later",
+            "",
+        ):
+            with self.subTest(reason=reason):
+                self.assertIsNone(starve.transient_note("waiting", reason))
+
+    def test_waiting_skips_keep_startable_pressure(self):
+        line = starve.summarize(
+            [
+                (
+                    "skip",
+                    "waiting",
+                    "start admitted; app#7: waiting for a slot (share), next try in 2m",
+                )
+            ],
+            started=0,
+            live=0,
+            cap=4,
+        )
+        self.assertEqual(line["startable"], 1)
+        self.assertEqual(line["causes"], {"share": 1})
+
+
 class HandleStuckTransientTest(unittest.TestCase):
     """Transient stop/launch failures keep the claim, stamp nothing and journal a wait."""
 
@@ -270,6 +331,20 @@ class WhyWaitingTest(unittest.TestCase):
         text = why.render_text(doc)
         self.assertIn("waiting: resource share, retried each pass (waiting 300s)", text)
 
+    def test_a_waiting_backoff_skip_reads_waiting_with_age(self):
+        journal = [
+            {
+                "event": "skip",
+                "at": self.T0 - 100.0,
+                "ticket": "owner/app#12",
+                "code": "waiting",
+                "reason": "start admitted; owner/app#12: waiting for a slot (share), "
+                "next try in 2m",
+            }
+        ]
+        waiting = why.waiting_from_journal(journal, 12, self.T0)
+        self.assertEqual(waiting, {"reason": "resource share", "age_s": 100})
+
     def test_a_start_and_a_permanent_skip_end_the_wait(self):
         journal = [
             {
@@ -390,6 +465,21 @@ class DoctorStrandedTest(unittest.TestCase):
         rows = doctor.check_held_transient("hold", store, tail)
         self.assertEqual(rows[0].status, "warn")
         self.assertIn("GitHub pacer", rows[0].detail)
+
+    def test_a_waiting_backoff_skip_also_strands(self):
+        store = FakeOpenStore([held_row("app", 7)])
+        tail = [
+            {
+                "event": "skip",
+                "at": 1.0,
+                "ticket": "app#7",
+                "code": "waiting",
+                "reason": "start admitted; app#7: waiting for a slot (share), next try in 2m",
+            }
+        ]
+        rows = doctor.check_held_transient("hold", store, tail)
+        self.assertEqual(rows[0].status, "warn")
+        self.assertIn("resource share", rows[0].detail)
 
     def test_held_without_a_note_and_notes_without_hold_read_ok(self):
         store = FakeOpenStore([held_row("app", 7)])

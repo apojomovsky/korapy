@@ -946,10 +946,10 @@ pub fn help_text() -> String {
     for binding in KEY_TABLE {
         out.push_str(&format!(" {:<10} {}\n", binding.key, binding.help));
     }
-    out.push_str("Saved copies: the TUI starts from the last good snapshot,\n");
-    out.push_str("labelled with its age (`saved copy, 4m`); `r` refetches at\n");
-    out.push_str("once, and `--no-saved-copy` (or `KORAPY_TUI_NO_SAVED_COPY=1`)\n");
-    out.push_str("disables every saved-copy read and write.\n");
+    out.push_str("Direct reads: Home and Agents poll `korapy snapshot --json`\n");
+    out.push_str("every poll interval; a failed read names what failed with the\n");
+    out.push_str("last-good age, never old numbers as current. `r` refetches\n");
+    out.push_str("at once.\n");
     out
 }
 

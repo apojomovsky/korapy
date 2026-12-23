@@ -1527,6 +1527,7 @@ class BackfillWiringTest(unittest.TestCase):
             ),
             mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2, 3)),
             mock.patch.object(drivehub, "in_pass_forge", return_value=mock.MagicMock()),
+            mock.patch.object(drive, "production_pull_index", return_value=(None, None)),
             mock.patch.object(drive, "ordered_projects", return_value=["p"]),
             mock.patch.object(
                 drive, "backfill_config_for_pass", return_value=(config, None)
@@ -1557,6 +1558,7 @@ class BackfillWiringTest(unittest.TestCase):
                 "production_plan_inputs",
                 return_value=(self.plan_inputs(registered, driven), None, None),
             ),
+            mock.patch.object(drive, "production_pull_index", return_value=(None, None)),
             mock.patch.object(
                 drive, "backfill_config_for_pass", return_value=(None, "test disagreement")
             ) as for_pass,
@@ -1589,6 +1591,165 @@ class BackfillWiringTest(unittest.TestCase):
         self.assertEqual(code, 4)
         for_pass.assert_called_once_with(registered, {"p": ["owner/app"]}, host)
         self.assertIn("test disagreement", self.err.getvalue())
+
+
+class PlanPullIndexWiringTest(unittest.TestCase):
+    """`cmd_drive --plan` gates on the shared pulls index, read-only.
+
+    The plan builds its linked-pull map through the same
+    `production_pull_index` resolver as the claiming pass and threads
+    it into `run_pass`, so an open pull refuses the fresh start in
+    both views. A pulls problem refuses with exit 4. The index builds
+    with no store, so the listing revalidates against a pass-local
+    memory etag map and the plan changes nothing.
+    """
+
+    def setUp(self):
+        self.tmp = support.tmp_dir(self, "korapy-drive-plan-pulls-")
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.old_state = os.environ.get("KORAPY_STATE")
+        os.environ["KORAPY_STATE"] = self.tmp.name
+
+    def tearDown(self):
+        if self.old_state is None:
+            del os.environ["KORAPY_STATE"]
+        else:
+            os.environ["KORAPY_STATE"] = self.old_state
+
+    def project(self, name="p"):
+        root = os.path.join(self.tmp.name, name)
+        os.makedirs(root, exist_ok=True)
+        return projects_mod.Project(name=name, unit_prefix=f"{name}-agent-", root=root)
+
+    def host_settings(self):
+        return settings.resolve(
+            env={}, flags={"drive.max_starts_per_day": 50, "board.hold_label": "paused"}
+        )
+
+    def plan_inputs(self, registered, driven):
+        return {
+            "registered": registered,
+            "resolved": {},
+            "repo_map": {},
+            "agent_states": {},
+            "agent_tickets": {},
+            "finished_for": {},
+            "agent_roles": {},
+            "review_reader": mock.MagicMock(),
+            "live_units": frozenset(),
+            "held_worktrees": {},
+            "driven": driven,
+        }
+
+    def run_plan(self, **over):
+        registered = [self.project()]
+        driven = {"p": ["owner/app"]}
+        host = self.host_settings()
+        values = {
+            "production_pull_index": (None, None),
+            "run_code": 0,
+        }
+        values.update(over)
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(
+                drive,
+                "production_plan_inputs",
+                return_value=(self.plan_inputs(registered, driven), None, None),
+            ),
+            mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2, 3)),
+            mock.patch.object(drivehub, "in_pass_forge", return_value=mock.MagicMock()),
+            mock.patch.object(
+                drive, "production_pull_index", return_value=values["production_pull_index"]
+            ) as pull_index,
+            mock.patch.object(drive, "ordered_projects", return_value=["p"]),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(mock.MagicMock(), None)
+            ),
+            mock.patch.object(drive, "run_pass", return_value=values["run_code"]) as run_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=False, drive_verb=None))
+        return code, pull_index, run_pass, registered
+
+    def test_plan_threads_a_non_none_pull_index(self):
+        sentinel = object()
+        code, pull_index, run_pass, registered = self.run_plan(
+            production_pull_index=(sentinel, None)
+        )
+        self.assertEqual(code, 0)
+        pull_index.assert_called_once()
+        args, kwargs = pull_index.call_args
+        self.assertEqual(list(args[0]), registered)
+        self.assertNotIn("store", kwargs)
+        self.assertIs(run_pass.call_args.kwargs["index_for"], sentinel)
+
+    def test_plan_pull_problem_is_exit_four(self):
+        code, _pull_index, _run_pass, _registered = self.run_plan(
+            production_pull_index=(None, "test pulls problem")
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("test pulls problem", self.err.getvalue())
+
+
+class ProductionPullIndexTest(unittest.TestCase):
+    """`production_pull_index` maps every build failure to a problem string."""
+
+    def project(self, name="p"):
+        root = os.path.join(tempfile.gettempdir(), "korapy-drive-pulls", name)
+        return projects_mod.Project(name=name, unit_prefix=f"{name}-agent-", root=root)
+
+    def test_settings_error_is_a_problem(self):
+        registered = [self.project()]
+        with mock.patch.object(
+            drive.settings,
+            "repo_names",
+            side_effect=settings.SettingsError("test settings problem"),
+        ):
+            index_for, problem = drive.production_pull_index(registered, {})
+        self.assertIsNone(index_for)
+        self.assertIn("test settings problem", problem)
+
+    def test_missing_resolved_entries_is_a_problem(self):
+        registered = [self.project()]
+        with mock.patch.object(drive.settings, "repo_names", return_value=["app"]):
+            index_for, problem = drive.production_pull_index(registered, {})
+        self.assertIsNone(index_for)
+        self.assertIn("has no resolved entries", problem)
+
+    def test_tracker_problem_is_a_problem(self):
+        registered = [self.project()]
+        resolved = {registered[0].root: {"app": ("owner/app", ["operator"])}}
+        with (
+            mock.patch.object(drive.settings, "repo_names", return_value=["app"]),
+            mock.patch.object(
+                drive.trackers, "production_trackers", return_value=({}, "test tracker problem")
+            ),
+        ):
+            index_for, problem = drive.production_pull_index(registered, resolved)
+        self.assertIsNone(index_for)
+        self.assertIn("test tracker problem", problem)
+
+    def test_success_returns_a_callable_index(self):
+        registered = [self.project()]
+        resolved = {registered[0].root: {"app": ("owner/app", ["operator"])}}
+        entry = mock.Mock()
+        entry.tracker_repo = "owner/app"
+        with (
+            mock.patch.object(drive.settings, "repo_names", return_value=["app"]),
+            mock.patch.object(
+                drive.trackers,
+                "production_trackers",
+                return_value=({"app": entry}, None),
+            ),
+        ):
+            index_for, problem = drive.production_pull_index(registered, resolved)
+        self.assertIsNone(problem)
+        self.assertTrue(callable(index_for))
+        found, calls, complete = index_for("unknown-repo", object())
+        self.assertEqual((found, calls, complete), ({}, 0, True))
 
 
 class BlindStreakWiringTest(unittest.TestCase):

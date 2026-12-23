@@ -9,4 +9,4 @@ Needs you (7) +7 more
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ◆ repo-a#38 Decision ·
 /a
-q Tab a j/k Enter y za / : r ?
+host-1  data as of 19:42:16, 3 s ago | …

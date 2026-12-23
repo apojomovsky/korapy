@@ -294,6 +294,7 @@ TAIL = """# Defaults: uncomment to override.
 #
 # [board]
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
+# board.claimed_max_age_s = 86400  # seconds a claimed card may sit with no live agent and no open pull request before it counts as stale
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for the maintainer
 # board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
@@ -308,19 +309,22 @@ TAIL = """# Defaults: uncomment to override.
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
 # [coord]
+# coord.agent_quiet_s = 1800  # seconds an agent may sit with no heartbeat before the wake fires
 # coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.decision_wait_s = 86400  # seconds a ticket may wait on the maintainer's decision before the wake fires
 # coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+# coord.event_ack_s = 86400  # seconds a handled event may sit unacknowledged before the wake fires
+# coord.pr_idle_s = 7200  # seconds an open pull request with no live agent may sit idle before the wake fires
+# coord.unstarted_s = 86400  # seconds a released ticket may sit with nothing started before the wake fires
 #
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
-# [doctor]
-# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
-#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
+# drive.answered_max_age_s = 86400  # seconds an answered ticket may sit without a close or resume before it counts as needing attention
 # drive.area_cap = 1  # workers that may run at once in one label area (1 keeps the single lane)
 # drive.area_caps = {}  # per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
@@ -338,9 +342,15 @@ TAIL = """# Defaults: uncomment to override.
 # drive.no_checks_grace_s = 1200  # seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves)
+# drive.refused_backoff_max_s = 900  # max seconds a refused resume or launch waits before retrying (0 disables the backoff; a freed slot or a new reason resets it)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.triage_release.below = 3  # release while fewer than this many live agents run (the fleet-is-idle line)
+# drive.triage_release.enabled = false  # release needs-triage tickets into spare agent capacity without a hand release
+# drive.triage_release.max_per_day = 10  # needs-triage tickets one UTC day releases at most (0 means no daily cap)
+# drive.triage_release.max_per_pass = 2  # needs-triage tickets one pass releases at most (0 releases nothing)
+# drive.triage_release.milestones = ""  # comma-separated milestone titles the release restricts itself to (empty releases any milestone)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #
@@ -376,6 +386,7 @@ TAIL = """# Defaults: uncomment to override.
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
+# merge.refusal_max_age_s = 3600  # seconds a refused PR waits before snapshot attention names it
 #
 # [pause]
 # pause.max_age_s = 86400  # age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch
@@ -420,6 +431,10 @@ TAIL = """# Defaults: uncomment to override.
 # serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
 #
+# [ship]
+# ship.cooldown_s = 1800  # seconds a gave-up ship waits before the loop retries it
+# ship.rerun_failed_tests = true  # rerun only the failed tests once before counting a ship failure
+#
 # [starvation]
 # starvation.passes = 3  # consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count)
 # starvation.renotify = 7200  # seconds between starvation notifications while one episode stays active
@@ -432,7 +447,6 @@ TAIL = """# Defaults: uncomment to override.
 # tracker.repo = ""  # tracker repository as owner/name (default: the clone's origin)
 # tracker.variant = "labels"  # tracker source: labels or board (default: labels)
 """
-
 HEAD = """# korapy.toml, written by `korapy init`. Settings that differ
 # from the defaults live in [[repo]] (and `[board]`); everything
 # else is commented out below with its default.
@@ -534,6 +548,7 @@ commits.conventional = false
 #
 # [board]
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
+# board.claimed_max_age_s = 86400  # seconds a claimed card may sit with no live agent and no open pull request before it counts as stale
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
 # board.hold_label = "hold"  # label that holds a ticket for the maintainer
 # board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
@@ -548,19 +563,22 @@ commits.conventional = false
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
 # [coord]
+# coord.agent_quiet_s = 1800  # seconds an agent may sit with no heartbeat before the wake fires
 # coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.decision_wait_s = 86400  # seconds a ticket may wait on the maintainer's decision before the wake fires
 # coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+# coord.event_ack_s = 86400  # seconds a handled event may sit unacknowledged before the wake fires
+# coord.pr_idle_s = 7200  # seconds an open pull request with no live agent may sit idle before the wake fires
+# coord.unstarted_s = 86400  # seconds a released ticket may sit with nothing started before the wake fires
 #
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
-# [doctor]
-# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
-#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
+# drive.answered_max_age_s = 86400  # seconds an answered ticket may sit without a close or resume before it counts as needing attention
 # drive.area_cap = 1  # workers that may run at once in one label area (1 keeps the single lane)
 # drive.area_caps = {}  # per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
@@ -578,9 +596,15 @@ commits.conventional = false
 # drive.no_checks_grace_s = 1200  # seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves)
+# drive.refused_backoff_max_s = 900  # max seconds a refused resume or launch waits before retrying (0 disables the backoff; a freed slot or a new reason resets it)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
 # drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.triage_release.below = 3  # release while fewer than this many live agents run (the fleet-is-idle line)
+# drive.triage_release.enabled = false  # release needs-triage tickets into spare agent capacity without a hand release
+# drive.triage_release.max_per_day = 10  # needs-triage tickets one UTC day releases at most (0 means no daily cap)
+# drive.triage_release.max_per_pass = 2  # needs-triage tickets one pass releases at most (0 releases nothing)
+# drive.triage_release.milestones = ""  # comma-separated milestone titles the release restricts itself to (empty releases any milestone)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #
@@ -615,6 +639,7 @@ commits.conventional = false
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
+# merge.refusal_max_age_s = 3600  # seconds a refused PR waits before snapshot attention names it
 #
 # [pause]
 # pause.max_age_s = 86400  # age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch
@@ -658,6 +683,10 @@ commits.conventional = false
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
 # serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [ship]
+# ship.cooldown_s = 1800  # seconds a gave-up ship waits before the loop retries it
+# ship.rerun_failed_tests = true  # rerun only the failed tests once before counting a ship failure
 #
 # [starvation]
 # starvation.passes = 3  # consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count)

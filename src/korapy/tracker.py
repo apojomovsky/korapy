@@ -370,6 +370,18 @@ class Tracker(Protocol):
         """
         ...
 
+    def close(self, repo: str, number: int) -> None:
+        """Close one open item, for the answer followup only.
+
+        The loop calls this when a maintainer answer picks a closing
+        option on a ticket that needs no code change, so the answered
+        ticket stops holding its area within the same pass. Closing an
+        already-closed item succeeds, so a retry converges. A failed
+        call raises ``TrackerError``; a rate-limit answer raises
+        ``TrackerRateLimited`` with the seconds to wait.
+        """
+        ...
+
     def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> LabelReport:
         """Create the missing bootstrap labels on ``repo``, leave the rest alone.
 

@@ -16,5 +16,5 @@ Is the dashboard server running, or the SSH tunnel up?
 
 
 
-
-q Tab a j/k y za / : r ?
+down | q Tab a j/k y za / : r ?
+Cannot reach the server at 127.0.0.1:8420; retrying in 5 s.

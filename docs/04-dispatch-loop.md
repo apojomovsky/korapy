@@ -540,6 +540,28 @@ action, never the pass verdict for a full fleet:
 - `dispatch_now` is never set by the loop: forced starts exist for
   operators, not for routine dispatch.
 
+A launch refused for a slot (exit 75 from the launch path) or a hold
+(exit 1) records the refusal reason (share, cap, load, pause, disk,
+slot) and the time per ticket and backs off: the next attempt waits
+longer after each refusal of the same kind (60 seconds, doubling) up
+to `drive.refused_backoff_max_s` (default in [`configuration.md`](configuration.md)),
+and the wait resets when a slot frees (a finished ticket of the same
+project) or the kind changes. `disk` names a disk-pressure refusal
+(`disk critically low`, exit 75 like any other capacity gate);
+`slot` is the fallback for an unrecognized refusal shape, so a new
+shape still backs off instead of retrying hot. While waiting the row
+skips with code `waiting` (`waiting for a slot (kind), next try in
+Xs: reason`), so the ticket reads as waiting for a slot instead of a
+failure and the row still names the refusal text `korapy resume`
+prints; the agent table and the Doing line show the same sentence
+for a known kind (share, cap, load, pause, disk), and an
+unrecognized shape (`slot`) reads the generic `waiting for a free
+slot`. The full reason logs once per streak, and again only when the
+kind changes. A launch that starts clears the streak, and a disabled
+bound (`0`) retries every pass. Answered-ticket resumes refused for
+a slot or a hold share this same backoff instead of retrying every
+pass. Exit codes do not change: a refused launch still exits 75.
+
 ## 4. Claims, races, outages and orphans
 
 The loop claims through the board store transaction
@@ -698,9 +720,13 @@ States and who moves them:
   grace period, and `0` disables the repair. The repair shares the
   worker-resume budget and backoff (`drive.worker_resume_max`,
   `drive.worker_resume_backoff_s`): a ticket inside the backoff window
-  or past its budget is refused without launching, a refused resume
-  (capacity, share, backoff, budget) is never recorded, and a ticket
-  the pass already launched is never resumed twice. The repair's
+  or past its budget is refused without launching, a refused send-back
+  resume is never recorded as a worker retry, and a ticket
+  the pass already launched is never resumed twice. A repair launch
+  refused for a slot joins the same refused-resume backoff as the
+  claiming pass (waiting longer after each refusal up to
+  `drive.refused_backoff_max_s`, reset on a freed slot or a new
+  reason). The repair's
   forge reads (one pull read plus one check-total read per stale
   ticket) share the pass's `drive.pulls_max_calls` budget
   (default in [`configuration.md`](configuration.md)): the repair

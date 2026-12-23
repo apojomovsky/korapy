@@ -194,6 +194,15 @@ def backfill_day_path(base=None):
     return os.path.join(base if base is not None else drive_dir(), BACKFILL_DAY_NAME)
 
 
+#: The UTC-day counter for the needs-triage self-release.
+TRIAGE_RELEASE_DAY_NAME = "triage-release-day.json"
+
+
+def triage_release_day_path(base=None):
+    """The triage-release count, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), TRIAGE_RELEASE_DAY_NAME)
+
+
 def _day_string(now):
     """The UTC calendar date of `now`, the day counter's key."""
     return datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date().isoformat()
@@ -444,6 +453,9 @@ def drive_status(
     which the `frozen` flag reports instead). `period_s` is the
     resolved `drive.period` in seconds, carried for the plan
     countdown; None (the default) reads the shipped gap.
+    `branch_readings` is the last journaled per-repo default-branch
+    words map for the TUI status segment ({} when no pass journaled
+    one yet, e.g. the gate never ran).
     """
     try:
         with open(journal_path, encoding="utf-8") as handle:
@@ -482,7 +494,18 @@ def drive_status(
     end = ends[-1] if ends else None
     skipped: dict[str, int] = {}
     waits: list[dict[str, str]] = []
+    readings: dict[str, str] = {}
     for item in tail:
+        if item["event"] == "branch_readings":
+            # The last pass's per-repo default-branch words for the TUI
+            # status segment. A malformed event never replaces the last
+            # good map: the pass always journals a string-to-string map,
+            # so anything else is a hand edit, ignored, never rendered.
+            maybe = item.get("readings")
+            if isinstance(maybe, dict) and all(
+                isinstance(repo, str) and isinstance(word, str) for repo, word in maybe.items()
+            ):
+                readings = dict(maybe)
         if item["event"] == "skip":
             code = item.get("code") or "skip"
             skipped[str(code)] = skipped.get(str(code), 0) + 1
@@ -541,6 +564,7 @@ def drive_status(
         "started": sum(1 for item in tail if item["event"] == "start"),
         "skipped_by_reason": skipped,
         "waits": waits,
+        "branch_readings": readings,
         "released": orphan_release_count(tail),
         "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
         "pass_gap_s": period_s,

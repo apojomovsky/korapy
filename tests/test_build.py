@@ -42,9 +42,10 @@ def ceiling_from_entry(entry):
     return match.group(1)
 
 
-def comment_block_above_requires():
+def comment_block_above_requires(lines=None):
     """The `#` lines directly above the build `requires` pin."""
-    lines = PYPROJECT.read_text(encoding="utf-8").splitlines()
+    if lines is None:
+        lines = PYPROJECT.read_text(encoding="utf-8").splitlines()
     section = section_lines(lines)
     matches = [i for i, line in enumerate(section) if line.strip().startswith("requires = [")]
     if len(matches) != 1:
@@ -101,9 +102,8 @@ class CeilingReasonTest(unittest.TestCase):
             "[project.optional]",
             'requires = ["other>=1"]',
         ]
-        section = section_lines(lines)
-        matches = [line for line in section if line.strip().startswith("requires = [")]
-        self.assertEqual(len(matches), 1, matches)
+        block = comment_block_above_requires(lines)
+        self.assertIn("#2263", "\n".join(block))
 
     def test_the_pin_keeps_both_bounds(self):
         """The pin stays a floored, capped range, never an open end."""

@@ -21,6 +21,7 @@ from korapy import forge as forgeiface
 from korapy import freeze, pause
 from korapy import hub as hubmod
 from korapy import merge
+from korapy import mergerefusals
 from korapy import paths, pipeline, projects, quota, settings, syncli, trackers
 from korapy import tracker as trackeriface
 from korapy.github import forge as ghforge
@@ -432,15 +433,56 @@ def hub_mode_for(resolved: settings.Resolved, *, token_path):
     return HubMode(client, str(resolved["hub.host_id"] or "").strip())
 
 
-def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
+def _forget_refusal(repo, pr, err=None) -> None:
+    """Forget one PR's refusal record; a broken record never fails the pass."""
+    try:
+        mergerefusals.clear(repo, pr)
+    except (OSError, ValueError) as problem:
+        if err is not None:
+            print(
+                f"korapy drive: cannot clear the merge refusal record: {problem}",
+                file=err,
+            )
+
+
+def _note_refusal(repo, pr, checks, now, err=None, max_age_s=None) -> None:
+    """Record one refused evaluation per PR and reason; never fails the pass.
+
+    A closed or merged PR clears the record instead of recording, and
+    a refusal with no failing row (a pure wait) records nothing. A
+    broken record warns on `err` where the caller has one, and is
+    silent otherwise: recording never changes the merge verdict.
+    `max_age_s` is the configured refusal window when the caller owns
+    it, else the record prunes at the default.
+    """
+    if merge.closed_pr_state(checks) is not None:
+        _forget_refusal(repo, pr, err)
+        return
+    reason = mergerefusals.reason_from_checks(checks)
+    if not reason:
+        return
+    try:
+        mergerefusals.record(repo, pr, reason, now=now, max_age_s=max_age_s)
+    except (OSError, ValueError) as problem:
+        if err is not None:
+            print(f"korapy drive: cannot record the merge refusal: {problem}", file=err)
+
+
+def merge_candidate_run(candidate, forge, *, max_age_s=None) -> drive.MergeOutcome:
     """One auto-merge attempt through the serialized merge path.
 
     The drive owns the candidate and the outcome; this adapter owns
     the merge verb and its errors, so the drive never imports the
-    forge. A landing becomes a merged outcome, a refused evaluation
-    becomes its blocking rows, and a refused or unreachable forge (or
-    a usage error) becomes the error: the pass logs each and never
-    fails on any of them.
+    forge. A landing becomes a merged outcome (clearing the PR's
+    refusal record), a refused evaluation becomes its blocking rows
+    (recording the refusal per PR and reason), and a lost lock race, a
+    refused or unreachable forge, or a usage error becomes the error:
+    the pass logs each and never fails on any of them. A forge timeout
+    is unreachable, never a refusal, so it records nothing, and a lost
+    race records nothing either (the contention belongs to the lock
+    holder, not the PR). `max_age_s` is the pass's resolved
+    `merge.refusal_max_age_s` window, so pruning keeps what the
+    snapshot still pages; without it the record prunes at the default.
     """
     try:
         result = merge.run_merge(
@@ -454,9 +496,19 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     except (merge.MergeError, forgeiface.ForgeError) as problem:
         return drive.MergeOutcome(merged=False, merge_sha=None, error=str(problem))
     if result.merged:
+        _forget_refusal(candidate.forge_repo, candidate.pr_number)
         return drive.MergeOutcome(merged=True, merge_sha=result.merge_sha)
+    if result.exit_code == merge.RACE:
+        # Lost the merge-lock race: the attempt never evaluated, so it
+        # records nothing. A "lock" refusal would page the PR for a
+        # contention that belongs to the lock holder, not the PR; the
+        # next pass retries, like the pipeline merge step.
+        return drive.MergeOutcome(merged=False, merge_sha=None, error="merge lock held; try later")
     blocked = tuple(
         f"{check.name}: {check.detail}" for check in result.checks if check.status != "ok"
+    )
+    _note_refusal(
+        candidate.forge_repo, candidate.pr_number, result.checks, time.time(), max_age_s=max_age_s
     )
     return drive.MergeOutcome(merged=False, merge_sha=None, blocked=blocked)
 
@@ -480,6 +532,7 @@ def pipeline_merge_step(
     checks_state,
     merged_closed,
     cwd=None,
+    max_age_s=None,
 ) -> str:
     """One `merging` pipeline row's merge step; returns the resulting stage.
 
@@ -507,7 +560,10 @@ def pipeline_merge_step(
     omits them fails instead of merging on an assumed state:
     `checks_state` is one of `"passing"`, `"pending"` or `"failing"`
     (anything else raises `ValueError`), and `merged_closed` says
-    whether the ticket already merged by hand. With no tracker a refusal
+    whether the ticket already merged by hand. `max_age_s` is the
+    pass's resolved `merge.refusal_max_age_s` window, so pruning keeps
+    what the snapshot still pages; without it the record prunes at the
+    default. With no tracker a refusal
     keeps `merging` (the routing write is deferred, never dropped
     silently), as does an unreachable forge or a usage error, and a
     lost release race leaves the recorded `done` stage in place. A
@@ -553,6 +609,7 @@ def pipeline_merge_step(
         next_stage, _ = pipeline.advance("merging", event)
         store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
         if event == "merged_closed":
+            _forget_refusal(forge_repo, pr_number, err)
             _release_merged(store, repo, number, claim, now=now, out=out)
             if err is not None:
                 print(f"korapy drive: {ref} already merged; released the claim", file=err)
@@ -588,6 +645,7 @@ def pipeline_merge_step(
     if result.merged:
         next_stage, _ = pipeline.advance("merging", "merged_closed")
         store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
+        _forget_refusal(forge_repo, pr_number, err)
         _release_merged(store, repo, number, claim, now=now, out=out)
         if err is not None:
             print(
@@ -616,6 +674,7 @@ def pipeline_merge_step(
             return "merging"
         back, _ = pipeline.advance("merging", "checks_red")
         store.pipeline_set(repo, number, back, now=now, fix_rounds=fix_rounds)
+        _note_refusal(forge_repo, pr_number, result.checks, now, err, max_age_s=max_age_s)
         if err is not None:
             print(
                 f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
@@ -626,6 +685,7 @@ def pipeline_merge_step(
     refused = pipeline.derive_event("merging", merge_refused=True)
     if refused is None:
         raise ValueError("merging must derive merge_refused")
+    _note_refusal(forge_repo, pr_number, result.checks, now, err, max_age_s=max_age_s)
     next_stage, _ = pipeline.advance("merging", refused)
     if tracker is None:
         if err is not None:
@@ -831,6 +891,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             max_starts = host_settings["drive.max_starts_per_day"]
             hold_label = host_settings["board.hold_label"]
             hub_url = host_settings["hub.url"]
+            refusal_max_age_s = host_settings["merge.refusal_max_age_s"]
             quota_refresh_override = quota.refresh_override(host_settings)
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
@@ -865,8 +926,26 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if backfill_problem is not None:
                 print(f"korapy drive: {backfill_problem}", file=sys.stderr)
                 return drive.USAGE
+            triage_release_config, triage_release_problem = drive.triage_release_config_for_pass(
+                registered, inputs["driven"], host_settings
+            )
+            if triage_release_problem is not None:
+                print(f"korapy drive: {triage_release_problem}", file=sys.stderr)
+                return drive.USAGE
+            # The plan lists pulls read-only through the same per-repo
+            # trackers as the claiming pass, so its rows gate on the
+            # same open-pull check instead of deciding on less. No
+            # store: the listing revalidates against a pass-local
+            # memory etag map, so the plan changes nothing.
+            index_for, problem = drive.production_pull_index(
+                registered, inputs["resolved"], git=syncli.git
+            )
+            if problem is not None:
+                print(f"korapy drive: {problem}", file=sys.stderr)
+                return drive.USAGE
             return drive.run_pass(
                 plan=True,
+                index_for=index_for,
                 store=store,
                 lock_path=drive.lock_path(),
                 out=sys.stdout,
@@ -903,6 +982,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 backfill_config=backfill_config,
                 backfill_day_path=drive.backfill_day_path(),
                 backfill_today=drivestate._day_string(moment),
+                triage_release_config=triage_release_config,
+                triage_release_day_path=drive.triage_release_day_path(),
+                triage_release_today=drivestate._day_string(moment),
             )
         try:
             registered = projects.load_all()
@@ -956,6 +1038,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
         )
         if backfill_problem is not None:
             print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+            return drive.USAGE
+        triage_release_config, triage_release_problem = drive.triage_release_config_for_pass(
+            registered, driven, host_settings
+        )
+        if triage_release_problem is not None:
+            print(f"korapy drive: {triage_release_problem}", file=sys.stderr)
             return drive.USAGE
         by_name = {project.name: project for project in registered}
         active = {name for name, repos in driven.items() if repos}
@@ -1055,6 +1143,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 now=moment,
             )
 
+        # One labels tracker for the whole pass: board repos read answer
+        # comments and restore `needs-decision` through the issues API,
+        # which works whatever variant the repo's own tracker uses.
+        board_labels_tracker = trackers.build_tracker(variant="labels", board=None, max_pages=1)
         code = drive.run_pass(
             plan=False,
             store=store,
@@ -1096,7 +1188,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
             driven=driven,
             pool=quota_pool,
             quota_refresh_after_s=quota_refresh_after_s,
-            merge_run=lambda candidate: merge_candidate_run(candidate, forge),
+            merge_run=lambda candidate: merge_candidate_run(
+                candidate, forge, max_age_s=refusal_max_age_s
+            ),
             forge=forge,
             reprompt_resume=drive.production_reprompt_resume(
                 registered,
@@ -1107,12 +1201,14 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
+            labels_tracker_factory=lambda repo: board_labels_tracker,
             record_event=record_research_event,
             project_order=project_order,
             project_budgets=project_budgets,
             read_starvation_path=drive.read_starvation_path(),
             pacer_starvation_path=drive.pacer_starvation_path(),
             backfill_config=backfill_config,
+            triage_release_config=triage_release_config,
             reclaim_make_remove=diskcli.production_remove,
             reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,
@@ -1148,8 +1244,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             starve_renotify_s=host_settings["starvation.renotify"],
             worker_resume_max=host_settings["drive.worker_resume_max"],
             worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            answered_max_age_s=host_settings["drive.answered_max_age_s"],
             no_checks_grace_s=host_settings["drive.no_checks_grace_s"],
             worker_resume_state_path=drive.worker_resume_path(),
+            refused_backoff_max_s=host_settings["drive.refused_backoff_max_s"],
+            refused_state_path=drive.refused_resume_path(),
             push_notice_state_path=drivestate.push_notice_path(),
             resume_worktree_of=drive.production_resume_worktree_of(registered, driven, repo_map),
             review_tip_of=drive.production_review_tip_of(registered, driven, repo_map),

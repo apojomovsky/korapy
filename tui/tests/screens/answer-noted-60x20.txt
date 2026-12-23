@@ -16,5 +16,5 @@ p┃Project: proj-a                                         ┃…
 ┌┃Answer …#38 with option 1 + note "hi"? Enter send, m ed…┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤
-└┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
-q Tab a j/k Enter y za / : r ?
+q┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+host-1  data as of 19:42:16, 3 s ago

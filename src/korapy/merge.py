@@ -566,7 +566,7 @@ def _evaluate(
     if pr.state == iface.OPEN:
         checks.append(Check("open", OK_S, "the PR is open"))
     else:
-        checks.append(Check("open", FAIL, f"the PR is {pr.state}: nothing to do"))
+        checks.append(Check("open", FAIL, f"{CLOSED_PREFIX}{pr.state}: nothing to do"))
     if pr.head_sha == head:
         checks.append(Check("head", OK_S, f"the head is {reviewrecord.commit_id(head)}"))
     else:
@@ -617,6 +617,34 @@ def _evaluate(
 
 def _failed(checks: list[Check]) -> bool:
     return any(check.status == FAIL for check in checks)
+
+
+#: The open-row detail prefix when the PR is not open: `the PR is
+#: <state>: nothing to do`. The one spelling; `closed_pr_state`
+#: reads it back, so the refusal record can tell a closed PR from a
+#: refused one.
+CLOSED_PREFIX = "the PR is "
+
+
+def closed_pr_state(checks) -> str | None:
+    """The PR state when the `open` row reports it closed or merged, else None.
+
+    Pure over one evaluation's rows: only a failing `open` row whose
+    detail names a `merged` or `closed` state counts, so a moved head
+    or a failing gate never reads as a close.
+    """
+    for check in checks or ():
+        name = getattr(check, "name", None)
+        status = getattr(check, "status", None)
+        detail = getattr(check, "detail", None)
+        if name != "open" or status != FAIL or not isinstance(detail, str):
+            continue
+        if not detail.startswith(CLOSED_PREFIX):
+            continue
+        state = detail[len(CLOSED_PREFIX) :].split(":")[0]
+        if state in (iface.MERGED, iface.CLOSED):
+            return state
+    return None
 
 
 def _blocked(checks: list[Check]) -> bool:

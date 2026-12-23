@@ -29,10 +29,10 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 15 in the tree (the fixture carries
-`schema_version` 15). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 18 in the tree (the fixture carries
+`schema_version` 18). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
-schema to 11; the TUI is built for API 1, schema 15, and every
+schema to 11; the TUI is built for API 1, schema 18, and every
 reference below to the per-agent status word assumes T0 has landed.
 Ticket 1402, the ledger Home prerequisite, adds the pipeline
 counts section and the parsed decision options, and bumps the schema
@@ -42,7 +42,8 @@ know yet.
 ## 1. Scope of version 1 and the Home view
 
 The TUI is a single foreground program attached to a terminal. It
-opens on the Home view, polls the local dashboard API, and quits
+opens on the Home view, reads the local fleet directly (never
+through the dashboard API, section 2.1), and quits
 from Home with `q`. It is watch-only in version 1: it sends only
 GET requests and holds no write path except the `y` copy path
 named in section 2.1. Actions
@@ -51,8 +52,8 @@ design, auth story and approval; version 1 reserves nothing for
 them beyond leaving the hint bar free.
 
 Dropped from version 1: `GET /v1/health`, `GET /v1/board` and
-`--stream`. Version 1 makes one call per poll
-(`GET /v1/snapshot`, section 2.2); board counts and health
+`--stream`. Version 1 makes one direct read per poll
+(`korapy snapshot --json` on a worker thread, section 2.2); board counts and health
 roll-ups are not shown anywhere, and the stream is not opened.
 Moved, with the text filter, sort, mouse, OSC 52 copy and the
 Tickets, Limits and Log full views, to the "Later" list in
@@ -68,12 +69,18 @@ and an underline, each formatting only what the snapshot sent:
   HH:MM:SS, N s ago` from the snapshot's own `now`, ticked by the
   1 Hz ticker between polls so old data reads as old instead of
   passing for current. Freshness counts on a monotonic clock,
-  never the wall clock. Down, the title bar keeps the host and
-  reads `Cannot reach the server; showing data from 40s.`
-  (the compact age: `just now`, `40s`, `4m`, `never`) instead,
-  so a frozen dashboard names the outage; the agent view
+  never the wall clock. When the direct read fails, the title
+  bar keeps the host and names what failed with the last-good
+  age instead (`Snapshot read failed (<detail>); showing data from 40s.`,
+  the compact age: `just now`, `40s`, `4m`, `never`), and before
+  the first read it names the failure with
+  the live retry countdown (`Snapshot read failed (<detail>);
+  retrying in N s.`); the agent view
   header names the same sentence once, and the help overlay
-  inherits it from the title.
+  inherits it from the title. The fleet never reads `Cannot
+  reach the server`: stopping or crashing the API changes
+  nothing on screen, and only a remote-host row could ever read
+  unreachable (section 2.4).
 - **Verdict line.** `needs_you.verdict.sentence` verbatim
   (`Nothing needs you (N running, N waiting, N held).` when the
   list is empty, through `needsyou.build_section` on the server).
@@ -193,6 +200,26 @@ and an underline, each formatting only what the snapshot sent:
   `limits`), and stays out where `Enter` does nothing. On Needs
   you the bar also names `y yank`, which copies the shown
   ticket URL.
+- **Status bar.** Every screen keeps a two-line, borderless bar at
+  full width: line one is the key bar above (or the prompt while a
+  search, filter or answer prompt reads, which replaces it), line
+  two is the status line of prioritised segments fitted by dropping
+  the lowest priority first. Segments in keep order: feed state
+  (ok with the as-of age, or the failure sentence with the
+  last-good time; before the first snapshot
+  `waiting for the first snapshot... Ns` with the counting seconds),
+  loop (last pass age with the started count, or `Loop paused` /
+  `Loop frozen`), quota with the GitHub budget, disk only when not
+  healthy (the fullest path at or past 90% full), default branch
+  (the last pass's per-repo readings from the drive section's
+  `branch_readings` map, in the pass summary's own words; red and
+  unreadable in the error tone, sharing the disk tier's keep with
+  disk first, so no existing priority changes), search/filter
+  while active (always kept), transient notice while its toast
+  lives (errors in the error tone), mouse hint (`mouse off`,
+  dropped first). A poll error prefixes the key bar with its short
+  reason. No segment guesses: a missing field omits its segment.
+  The hint bar generation from the key table is unchanged.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost
 about six rows, so the live 17-item list shows about 7 rows where
@@ -286,10 +313,9 @@ timeline's number when the snapshot row carries none. A failed fetch falls back 
 step 1 with an `older data` note. The timeline
 fetch waits up to 15 s (past the 5 s snapshot budget) with a
 `loading timeline…` mark over the snapshot ladder meanwhile.
-The tab refetches when the snapshot generation changes
-and at most every 10 s while open; a saved copy reads
-`saved copy, 4m`, and a down server reads
-`server down, showing 14:05:31` with frozen durations. `j` `k`
+The tab refetches at most every 10 s while open; a failed direct read keeps
+the last good ladder with the same failure sentence the Home
+title bar names, with frozen durations. `j` `k`
 `g` `G` (`G` clamps to the drawn bottom, so `k` moves up from
 it) `Ctrl-d` `Ctrl-u` scroll, `y` copies the URL and `Y` the
 reference, `Esc` goes back one level and `q` closes. A limit
@@ -459,7 +485,7 @@ of every agent, answering what every agent is doing right now and
 since when:
 
 - **Header.** The title words Home uses (same host, freshness and
-  outage wording, including the saved-copy and server-down
+  outage wording, including the direct-read failure
   titles), then one counts line from the server: the slots part,
   the role parts, then the project parts (`3 of 6 slots`,
   `2 workers, 1 reviewer`, `proj-a 1, proj-b 1`, joined on screen
@@ -610,16 +636,21 @@ version 1 layout leaves no placeholder UI for them.
 
 ### 2.1 Endpoints the TUI calls
 
-The TUI is a client of `korapy serve` on loopback (default
+The TUI reads the local fleet directly, never through
+`korapy serve`: every poll runs `korapy snapshot --json` as a
+subprocess on a worker thread (the one `snapshot_run` seam,
+section 2.2), and stopping or crashing the API changes nothing
+on screen. It is a client of `korapy serve` on loopback only
+for what the snapshot cannot carry (default
 `http://127.0.0.1:8420`, `serve.port` in `serve.py`). It calls
 exactly these routes, all GET, all read-only:
 
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 15 after T0) and compares with the pair it was built for |
-| `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
+| `korapy snapshot --json` (subprocess, never HTTP) | every poll (default 5 s, section 2.2) | the one document Home formats |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 18 after T0) and compares with the pair it was built for |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
-| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
+| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
 `tmux` (only inside tmux, only on `y`): first `tmux load-buffer
@@ -695,8 +726,10 @@ error line after the ticket action, `y` on the rows copying the
 URL). A live
 read older than the answer bound refuses with its age as a noun
 (`not answering: data is 28 d old, refetch first`), never with
-`ago`. A test pins this allowlist: the two
-binaries (`tmux`, `korapy`) with their exact argv forms, and no
+`ago`. A test pins this allowlist: the three
+spawn forms (`tmux` for copy, `korapy answer` / `korapy resume`
+for the answer flow, `korapy snapshot --json` for the fleet)
+with their exact argv shapes, and no
 other spawn, exist in `tui/src`.
 
 The filtered views (`/v1/agents`, `/v1/quota`, `/v1/capacity`,
@@ -761,30 +794,39 @@ the web's words. A non-loopback `--addr` is refused at startup
 ### 2.2 Polling is the contract
 
 Polling is the base contract, exactly as `05-dashboard-api.md`
-section 2 decides for every dashboard: the TUI polls
-`GET /v1/snapshot` on a fixed interval (default 5 s, like the web
-client's `POLL_MS` in `src/korapy/web/api.js`). The interval is a named
-constant in the TUI with a `--poll-s` flag override; it is not a
-korapy setting, because the server already owns its cache TTL
-and a second resolver for the same fact would be a bug.
+section 2 decides for every dashboard: the TUI runs one direct
+read (`korapy snapshot --json`) per poll on a fixed interval
+(default 5 s, like the web client's `POLL_MS` in
+`src/korapy/web/api.js`) on a worker thread, so a slow build
+never blocks keys or redraws. The interval is a named constant
+in the TUI with a `--poll-s` flag override; it is not a korapy
+setting, because no other reader shares it and a second
+resolver for the same fact would be a bug. Every read builds
+fresh (measured about 0.8 s wall on the host the ticket timed):
+there are no conditional requests, no ETag slot, and no 304
+path; a poll that outlasts its interval simply lands late, and
+the TUI treats late data as the normal case, not a failure to
+cache.
 
-Conditional requests: the TUI sends `If-None-Match` with the
-last `ETag`, and keeps its current screen on a `304`. The server
-builds the snapshot in the background on its own interval (the
-`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s)
-and every answer serves the last good build instantly with its
-age, so a poll past the interval reads stale data at once while
-the rebuild runs, never a blocked request. The TUI treats stale
-data as the normal case, not a failure to cache.
+The one direct seam is `run_direct_fetch_from` in
+`tui/src/snapshot_run.rs`, and it is the only `Command` site in
+the crate: argv only, never a shell string, stdin closed, the
+exit read on a bounded 60 s wait (killed on expiry), stdout
+capped at 512 KiB, and `failure_reason` (missing `korapy` on
+PATH, the exit code, the 60 s timeout, the 512 KiB cap, the
+first non-JSON line) is the one refusal text every failure
+sentence renders.
 
-Slow versus unreachable: the connect and read timeouts are flags
+Slow versus failed: the connect and read timeouts are flags
 with documented defaults (`--connect-timeout-s`, 3 s, and
-`--read-timeout-s`, 5 s). A failure before TCP connects reads as
-"cannot reach"; a failure after it connected reads as "slow"
-with the elapsed time, because the server answered but its reply
-never arrived. The header shows the TUI's own read time when a
-response took over 2 s. A 503 warming answer (no build yet) keeps
-the waiting state instead of reading down.
+`--read-timeout-s`, 5 s) and apply to the loopback HTTP calls
+(version, peek, timeline) only. A failed direct read never
+reads as "cannot reach" and never names a server: it reads as
+`Snapshot read failed (<detail>); showing data from 40s.` with
+the last-good age (section 2.4), because the API is not in the
+fleet path and `korapy serve` being restarted is not even an
+event. The header shows the TUI's own read time when a
+read took over 2 s.
 
 There is no stream in version 1. A consumer that never opens the
 stream is fully correct, which is the same rule the API design
@@ -880,63 +922,46 @@ The never-derive rule, enforced there:
   null `windows` is a failed reading, never an unreachable
   server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 15 in the tree) must deserialize into the model
+  (schema version 18 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
 ### 2.4 When the API is down, and when the schema changes
 
-API down (connection refused, timeout, a 5xx, or a reply with
-no parseable status line): the TUI keeps its last good screen,
-names the outage in the Home title bar (and once in the agent
-view header) with the last-good age, and retries on the poll
-timer with a capped backoff (the poll interval doubling to at
-most 30 s, reset on the first success). It never blanks the
-panes, never shows a zero fleet as truth, and never exits on a
-failed poll: `korapy serve` being restarted is a normal event.
-A server that answered but whose answer the TUI could not read
-(a 200 with a body that is not a snapshot, or a body past the
-512 KiB read cap) is not unreachable: it keeps the same screen
-and retry, but the title and footer name the
-answered-but-unreadable sentence with the short reason instead
-of the cannot-reach sentence (`The server answered, but the TUI
-could not read its answer: <reason>`; the reason is the decode
-error or the cap the body exceeded, truncated to 120 runes).
-`--verbose` prints that same sentence to stderr, and `--plain`
-prints it on stdout. A saved copy behind an unreadable answer
-keeps its age label beside that sentence, so a days-old copy
-never passes for a live view. Before the first success there
-are no panes to keep, so the screen reads an honest empty
-instead: the header says the server cannot be reached at the
-tried address with the live retry countdown (the same doubling
-backoff the scheduler waits: one interval after the first miss,
-doubling to at most 30 s), or the unreadable answer with its
-reason at the tried address for a first read the TUI could not
-decode, the body says what to do in one line, and the
-list-fallback lines stay out; `--plain` prints the same
-sentence and exits 3. A failed `/v1/peek` degrades only its own
-pane (section 1.1); the Home panes keep their as-of time. A
+Direct read failed (no `korapy` on PATH, a nonzero exit, the
+60 s bound hit, the 512 KiB cap hit, or a body that is not
+JSON): the TUI keeps its last good screen, names what failed in
+the Home title bar (and once in the agent view header) with the
+last-good age, and retries on the poll timer with a capped
+backoff (the poll interval doubling to at most 30 s, reset on
+the first success). It never blanks the panes, never shows a
+zero fleet as truth, and never exits on a failed poll; only the
+sentence changes, never the numbers. Before the first success
+there are no panes to keep, so the screen reads an honest empty
+instead: the header names the failure with the live retry
+countdown (the same doubling backoff the scheduler waits: one
+interval after the first miss, doubling to at most 30 s), the
+body says what to do in one line, and the list-fallback lines
+stay out; `--plain` prints the same sentence and exits 3. A
 failed `/v1/version`, `/v1/peek` or `/v1/timeline` decode never
 drives the reachability footer: those routes degrade their own
-pane, backoff or fallback instead. In `--plain` a failed
-startup version read (down or undecodable) still runs the
-snapshot poll and the poll result drives the printed line, so
-a version-only failure never prints the unreachable sentence
-while `/v1/snapshot` is healthy. The footer always
-distinguishes four states in words: ok (with the as-of age),
-down (with the last-good as-of time), answered-but-unreadable
-(with the reason and the last-good as-of time), and schema
-warning (below). Degraded state is shown, never hidden behind a
-spinner, mirroring the `/v1/health` rule. After three missed
-polls the panes dim (amber) but nothing blanks: dimmed data is
-still data, and the footer says so.
+pane, backoff or fallback instead. The footer
+always distinguishes three states in words: ok (with the as-of
+age), direct-read failed (with what failed and the last-good
+as-of time), and schema warning (below). Those sentences are
+reused as the status line feed-state segment through the same
+builder, never duplicated. Degraded state is
+shown, never hidden behind a spinner, mirroring the
+`/v1/health` rule. After three missed polls the panes dim
+(amber) but nothing blanks: dimmed data is still data, and the
+footer says so.
 
 Schema change, detected two ways and handled before rendering:
 
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (API 1, schema 15 after
+   against the pair it was built for (API 1, schema 18 after
    T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
@@ -968,8 +993,7 @@ convention that 4 is configuration or usage. An unreachable
 server, including at startup, is not an exit at all: section
 2.4 above keeps the program up and retrying. `--plain` (or a
 stdout that is not a tty) prints the Home view once as plain
-lines and exits 0, or exit 3 when the server is unreachable or
-its answer is unreadable.
+lines and exits 0, or exit 3 when the direct read fails.
 The TUI has no other exit codes in version 1 because it decides
 nothing else a script branches on.
 
@@ -981,8 +1005,11 @@ test compares its keys with the web's words table
 `NEEDS_YOU_KINDS`, plus the Home and shell sentences). Reused
 from the web, unchanged:
 
-- Agent statuses: `running` (output within the quiet threshold),
-  `quiet` (no output for a while, still present), `lost`
+- Agent statuses: `running` (output within the quiet threshold:
+  a heartbeat newer than the bound, a command fact on a live row,
+  or a transcript event newer than the bound on a live unit),
+  `quiet` (a live unit with a stale heartbeat, no command fact, and
+  no transcript event newer than the bound, still present), `lost`
   (process gone, no exit recorded), `failed` (exited with an
   error or timed out), `ended` (exited cleanly). The word comes
   from the server (T0); the TUI prints it beside its glyph and
@@ -998,12 +1025,18 @@ from the web, unchanged:
   `Loop paused` for the chip line.
 - `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
-- `Cannot reach the server; showing data from 40s.` for the
-  down state with data (the compact age), and `Cannot reach the server at ADDR;
-  retrying in N s.` with the tunnel hint below it for the down
-  state before the first read, where N counts down to the next
-  retry instead of naming the bare interval.
-- `Wrong token: this server answered 401.` for a 401 answer.
+- `Snapshot read failed (<detail>); showing data from 40s.`
+  for a failed direct read with data (the compact age, and the
+  one `failure_reason` text: a missing `korapy`, an exit code,
+  the 60 s bound, the 512 KiB cap, or the first non-JSON line),
+  and `Snapshot read failed (<detail>); retrying in N s.` for
+  the failure before the first read, where N counts down to the
+  next retry instead of naming the bare interval. The fleet
+  never reads `Cannot reach the server`: that sentence belongs
+  to no fleet state, and only a remote-host row (a later ticket,
+  not version 1) could ever read `unreachable`.
+- `Wrong token: this server answered 401.` for a 401 answer
+  from the loopback peek, timeline or version route.
 
 Ban on screen: `stale`, `stalled`, `active`, `live`, `unheld`,
 `confirmed`, `claimed`. These words describe registry or board
@@ -1033,40 +1066,21 @@ sent (a quota fraction colors against the allowance tick the
 snapshot carries; a meter with no reading stays neutral, never
 red by guess). No emoji, no spinners, no animation anywhere.
 
-### 2.6 Saved copies
+### 2.6 No saved copies
 
-After every good snapshot the TUI writes one saved copy per server
-address (`--addr`) under the user's cache directory, resolved through
-the same path resolver the rest of korapy uses (`paths.cache_dir`,
-one file per address, never a path built at the call site),
-owner-only (the file `0600`, its directory `0700`), written
-atomically (a temp file in the same directory, flushed and synced,
-then renamed, so a kill between the write and the rename leaves no
-partial file) and at most once every 10 seconds. The file records
-the built-for pair, the build time and the snapshot body as received.
-At start, before the first request, a valid copy for this address
-renders at once: the header shows `saved copy, <age>` in place of
-`data as of ...`, every pane title carries the `(saved)` mark, and
-the Enter popup carries the saved mark with them, so no row
-passes for live state. The first live answer replaces the copy with
-no residue; a failed first request keeps it and adds the down
-sentence with the retry countdown (the slow sentence with the
-elapsed read when the build outlasts the read timeout), and the age
-keeps counting while
-the copy stays on screen. `Enter` on a Decision shows the popup,
-`y` still yanks, the dashboard answer flow refuses
-while the copy shows (a saved copy, a dead server or a stale read
-refuses to send with a visible sentence naming why and when; one
-guard function serves the popup keys and the `--plain choices`
-print alike), and `r`
-refetches at once. A
-missing, unreadable, corrupt, oversized (over 5 MB), future-dated,
-wrong-schema or wrong-API copy is ignored silently (one debug line
-under `--verbose`) and deleted when proved corrupt or stale; a copy
-older than 7 days is ignored. Nothing reads or writes the file when
-`--no-saved-copy` or `KORAPY_TUI_NO_SAVED_COPY=1` is set (shared
-machines). `korapy doctor` checks the directory and file modes with
-its `tui-saved-copy` row, under the `state-dir` owner-only rule.
+Version 1 keeps no saved copy of any snapshot on disk. The
+fleet is one direct read away (about 0.8 s wall), so a cached
+fleet would buy nothing and cost a second resolver for the same
+fact; the TUI writes no files of its own in version 1 (no
+config, no cache, no history, section 7). Before the first
+successful read the screen shows the failure sentence with the
+live retry countdown (section 2.4), never numbers from an
+earlier run. The `--no-saved-copy` flag, the `--verbose` saved
+mark, and the `KORAPY_TUI_NO_SAVED_COPY` variable are gone with
+the copies (a test pins their absence). The `korapy doctor`
+`tui-saved-copy` row stays as is: with nothing writing copies
+it checks an empty dir and passes, so removing it is a later
+cleanup, not this ticket.
 
 ## 3. Key map
 
@@ -1375,8 +1389,8 @@ empty fleet still tells the operator what comes next.
 
 Degraded state: after three missed polls the panes dim (amber)
 but nothing blanks and no row is dropped; the title bar reads
-`Cannot reach the server; showing data from 40s.` with the
-last-good host (the compact age), and the first successful poll restores the
+`Snapshot read failed (<detail>); showing data from 40s.` with
+the last-good age (the compact age), and the first successful poll restores the
 as-of title with no residue.
 
 ## 6. Architecture rules (for implementers)
@@ -1409,12 +1423,14 @@ as-of title with no residue.
    word text, not only a style.
 9. Built-for constants are checked by a Python test against
    `serve.API_VERSION` and `snapshot.SCHEMA_VERSION`.
-10. The TUI spawns at most two subprocess binaries: `tmux`
+10. The TUI spawns at most three subprocess shapes: `tmux`
     (`load-buffer -w -`, then `show-options -gv set-clipboard`
     only after a `load-buffer` success) on `y` inside tmux through
-    the one injected clipboard seam, and `korapy` (`answer` with
+    the one injected clipboard seam, `korapy` (`answer` with
     its argv, then `resume` with its argv for the nudge) on the
-    answer flow through the one injected answer seam; a Python
+    answer flow through the one injected answer seam, and
+    `korapy snapshot --json` on every poll through the one
+    injected direct seam (`tui/src/snapshot_run.rs`); a Python
     test pins the spawn allowlist.
 
 ## 7. Build rules
@@ -1472,9 +1488,11 @@ built-for constants with no separate string). One approval covers one
 install of one built binary on one host; a rebuilt binary is a
 new install. The install is a file copy and nothing else: no
 systemd unit, no change to any home config, no `system-deps.toml`
-entry. Running it needs a running `korapy serve` on the same
-host (or `--addr` naming another loopback serve); with none, the
-TUI shows its no-snapshot-yet state and retries. Removal is the
+entry. Running the fleet needs a `korapy` binary on PATH (the
+fleet is one subprocess away); peek, timeline and the version
+check need a running `korapy serve` on the same host (or
+`--addr` naming another loopback serve), and without one those
+panes read their own miss while the fleet reads on. Removal is the
 reverse file operation, with no state to clean: the TUI writes
 no files of its own in version 1 (no config, no cache, no
 history).
@@ -1519,8 +1537,8 @@ T0 is Python; T1 through T6 are Rust. T2, T3, T4 and T6 run in
 parallel after T1 (each stays in its own module, its own key
 group and its own `App` sub-struct, so parallel tickets do not
 share code); T5 follows T2 (search and the `:` line need the
-focus and motion code). Call counts count HTTP calls the running
-TUI makes; test call counts are zero external calls unless a
+focus and motion code). Call counts count the running TUI's
+direct reads plus its HTTP calls; test call counts are zero external calls unless a
 ticket says so. Every ticket ends with `make check` green (the
 Python gate, untouched) plus `make tui-check` green once ticket
 T1 creates it, and no ticket changes a public korapy interface
@@ -1537,7 +1555,9 @@ tickets build on the detail line next. The Agents screen
 (#1541) builds on the helper in its own module, touching the
 Home layout as little as possible: the table, its sort, the
 `a` / `:agents` entry, `--plain agents`, the screens and this
-doc.
+doc. #2171 (below) moves the fleet off HTTP onto the direct
+read; the T0-T6 text stays as the history of what was built,
+and where it names the old fleet path it says so.
 
 - **T0 (Python, the status word).** The server sends one status
   word per agent row: `snapshot` gains the `running` / `quiet` /
@@ -1550,7 +1570,8 @@ doc.
 - **T1: the skeleton.** Every module stubbed with the structure
   in section 6 (the client, the model, the layout, the key
   table, the words), the loopback HTTP client (section 2.2) with
-  `GET /v1/version`, `GET /v1/snapshot` (ETag aware) and
+  `GET /v1/version`, `GET /v1/snapshot` (ETag aware; the fleet
+  half of this client was replaced by the direct read in #2171) and
   `GET /v1/peek`, the `tui/Dockerfile` and Makefile targets,
   and the contract test. Tests: the fixture deserializes with
   every pane fact intact (schema 10 reads, schema 11 reads once
@@ -1559,8 +1580,9 @@ doc.
   degraded shapes (a section replaced with `{"error": ...}`,
   `attention` and `plan` in their `unknown` string shapes, an
   `idle_s` of `unknown`); fake-server tests bind `127.0.0.1` port
-  `0`, assert the bound address is loopback, and pin the down, 401,
-  304 and schema-warning footer states (`tests/suiteguard.py` guards
+  `0`, assert the bound address is loopback, and pin the down,
+  401 and schema-warning footer states (the 304 state went away
+  with the direct read in #2171) (`tests/suiteguard.py` guards
   only the Python suite, so the Rust tests pin loopback themselves);
   the built-for Python test pins the constants. Call count: 1 version call at
   startup, then 1 snapshot call per poll; the tests make 0
@@ -1601,7 +1623,7 @@ doc.
   the `:` command line (`:q`, `:theme dark|light|auto`,
   `:ascii`, `:help`, go-to queries), `--plain` (or stdout not a
   tty) printing Home once as plain lines (exit 3 when the
-  server is unreachable), `--ascii` with its automatic
+  direct read fails), `--ascii` with its automatic
   fallback, theme detection through `COLORFGBG`, and
   `tui/README.md` (created here: what it is, `make tui`, the
   keys, the install pointer). T5 follows T2. Tests: search and
@@ -1625,6 +1647,22 @@ doc.
   (the build calls no korapy API; the first image pull is the
   only network the build ever needs, UNVERIFIED until T6 runs
   it).
+- **#2171: the local fleet reads directly.** The fleet moves off
+  `GET /v1/snapshot` onto one direct read per poll (`korapy
+  snapshot --json` through the injected `snapshot_run` seam: 60 s
+  bound, stdin closed, 512 KiB cap, the one `failure_reason`
+  text); the saved-copy fleet feed goes away entirely
+  (`--no-saved-copy`, `--verbose`, `KORAPY_TUI_NO_SAVED_COPY`
+  with it), and a failed direct read names what failed with the
+  last-good age, never bare numbers and never a server. Tests:
+  the API-absent draw, the API-killed stability frame, and the
+  failure-sentence wording (frame tests over `note_direct_failure`
+  plus worker tests through stub `korapy` programs, 0 external
+  calls); the spawn-allowlist test grows to the three shapes.
+  Call count: 1 direct read per poll, 0 HTTP calls per poll
+  (version, peek and timeline keep their routes). The remote-host
+  `unreachable` rows are a later ticket, not this one (#2222 tracks
+  the rows; #2234 decides the read source).
 
 Review gate for every TUI ticket: a separate reviewer reads the
 diff against AGENTS.md and this doc, asked one question (does

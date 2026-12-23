@@ -1010,6 +1010,22 @@ class DriveRows(unittest.TestCase):
         self.assertIn("paused", problems[0])
         self.assertIn("hold", problems[0])
 
+    def test_load_worker_stalled_hold_labels_reads_each_repo_label(self):
+        _, patched = self._hold_registry([("blue", "paused")])
+        with patched:
+            self.assertEqual(
+                doctor.load_worker_stalled_hold_labels(git=_quiet_git),
+                {"acme/app": "paused"},
+            )
+
+    def test_load_worker_stalled_hold_labels_marks_a_clash(self):
+        _, patched = self._hold_registry([("blue", "paused"), ("green", "hold")])
+        with patched:
+            self.assertEqual(
+                doctor.load_worker_stalled_hold_labels(git=_quiet_git),
+                {"acme/app": None},
+            )
+
     def test_load_project_policies_reports_each_resolving_entry(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-doctor-policies-"))
         ops = os.path.join(tmp, "ops")
@@ -3049,7 +3065,7 @@ class WorkerStalled(unittest.TestCase):
 
     def test_a_ticket_with_no_entry_names_it(self):
         with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
-            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
             checks = doctor.run_checks(stalled_env(directory, registry_rows=[]), now=NOW)
         row = stalled_row(checks)
         self.assertEqual(row.status, "warn")
@@ -3057,7 +3073,7 @@ class WorkerStalled(unittest.TestCase):
 
     def test_a_run_without_an_outcome_names_it(self):
         with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
-            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
             entry, state = stalled_entry("failed")
             entry = dict(entry, outcome=None)
             checks = doctor.run_checks(
@@ -3078,7 +3094,7 @@ class WorkerStalled(unittest.TestCase):
 
     def test_a_short_spelling_joins_through_the_repo_maps(self):
         with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
-            stalled_store_with(directory, (7, "drive-aaa-7", 7200, "owner/app"))
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400, "owner/app"))
             rows = [stalled_entry("failed", repo="app", project="blue")]
             maps = {"blue": {"app": "owner/app"}}
             checks = doctor.run_checks(
@@ -3098,6 +3114,178 @@ class WorkerStalled(unittest.TestCase):
                 stalled_env(directory, registry_rows=[live], repo_maps=maps), now=NOW
             )
         self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_the_row_shares_the_claimed_window(self):
+        from korapy import boardsweep
+
+        self.assertEqual(boardsweep.DEFAULT_CLAIMED_MAX_AGE_S, 86400)
+        self.assertEqual(env().worker_stalled_max_age_s, boardsweep.DEFAULT_CLAIMED_MAX_AGE_S)
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            checks = doctor.run_checks(stalled_env(directory, registry_rows=[]), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+
+    def test_a_card_with_an_open_pull_is_not_stalled(self):
+        from korapy import boardsweep
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            checks = doctor.run_checks(
+                stalled_env(
+                    directory,
+                    registry_rows=[],
+                    worker_stalled_max_age_s=boardsweep.DEFAULT_CLAIMED_MAX_AGE_S,
+                    worker_stalled_pulls=frozenset({("app", 7)}),
+                ),
+                now=NOW,
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_unknown_pulls_lists_the_card(self):
+        from korapy import boardsweep
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            checks = doctor.run_checks(
+                stalled_env(
+                    directory,
+                    registry_rows=[],
+                    worker_stalled_max_age_s=boardsweep.DEFAULT_CLAIMED_MAX_AGE_S,
+                    worker_stalled_pulls=None,
+                ),
+                now=NOW,
+            )
+        self.assertEqual(stalled_row(checks).status, "warn")
+
+
+class WorkerStalledPulls(unittest.TestCase):
+    """The `worker-stalled` pulls listing: ticket keys with an open pull."""
+
+    def fake_tracker(self, by_issue=None, complete=True, error=None):
+        from korapy import tracker as iface
+
+        class FakeTracker:
+            def __init__(self):
+                self.calls = []
+
+            def pulls_index(self, repo, max_calls, **_over):
+                self.calls.append((repo, max_calls))
+                if error is not None:
+                    raise error
+                return iface.PullsIndex(dict(by_issue or {}), 1, complete)
+
+        tracker = FakeTracker()
+        return tracker, lambda repo: tracker
+
+    def test_an_open_pull_files_its_ticket(self):
+        from types import SimpleNamespace
+
+        from korapy import sync
+
+        pull = SimpleNamespace(kind="pr", state="open")
+        tracker, factory = self.fake_tracker(by_issue={7: [pull]})
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+                pulls_max_calls=sync.DEFAULT_PULLS_MAX_CALLS,
+            )
+        self.assertEqual(found, frozenset({("app", 7)}))
+        self.assertEqual(tracker.calls, [("app", sync.DEFAULT_PULLS_MAX_CALLS)])
+
+    def test_a_closed_pull_files_nothing(self):
+        from types import SimpleNamespace
+
+        pull = SimpleNamespace(kind="pr", state="closed")
+        _, factory = self.fake_tracker(by_issue={7: [pull]})
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+            )
+        self.assertEqual(found, frozenset())
+
+    def test_a_young_claim_costs_no_listing(self):
+        _, factory = self.fake_tracker(by_issue={7: []})
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 100))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+            )
+        self.assertEqual(found, frozenset())
+
+    def test_a_listing_failure_reads_as_unknown(self):
+        _, factory = self.fake_tracker(error=OSError("tracker down"))
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+            )
+        self.assertIsNone(found)
+
+    def test_a_partial_listing_reads_as_unknown(self):
+        from types import SimpleNamespace
+
+        pull = SimpleNamespace(kind="pr", state="open")
+        _, factory = self.fake_tracker(by_issue={7: [pull]}, complete=False)
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+            )
+        self.assertIsNone(found)
+
+    def test_an_unknown_tracker_repo_holds_no_pulls(self):
+        def factory(repo):
+            raise KeyError(repo)
+
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 3 * 86400))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+            )
+        self.assertEqual(found, frozenset())
+
+    def test_missing_seams_read_as_unknown(self):
+        self.assertIsNone(doctor.load_worker_stalled_pulls(None, None, max_age_s=86400, now=NOW))
+
+    def test_a_foreign_claim_costs_no_listing(self):
+        tracker, factory = self.fake_tracker(by_issue={7: []})
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "manual-9", 3 * 86400))
+            found = doctor.load_worker_stalled_pulls(
+                lambda: open_temp_store(directory),
+                factory,
+                max_age_s=86400,
+                now=NOW,
+            )
+        self.assertEqual(found, frozenset())
+        self.assertEqual(tracker.calls, [])
+
+    def test_the_listing_budget_mirrors_the_drive_default(self):
+        from korapy import drive, sync
+
+        self.assertEqual(sync.DEFAULT_PULLS_MAX_CALLS, drive.DEFAULT_PULLS_MAX_CALLS)
 
 
 class ServeSnapshotRowTest(unittest.TestCase):

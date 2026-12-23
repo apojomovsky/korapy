@@ -10,7 +10,7 @@ import math as _math
 import re as _re
 import time as _time
 
-from korapy import reviewrecord
+from korapy import reviewrecord, starve
 
 #: Derived agent states, most urgent first. The order is the panel's
 #: sort: blocked work beats questions, questions beat stalls, and
@@ -263,6 +263,36 @@ def _usable_round(value):
     return value
 
 
+#: Short waiting kinds the loop records in a ticket's wait reason:
+#: the refusal vocabulary from its single home (`starve`), read here
+#: so the agent table and the Doing line name the same kinds the loop
+#: records.
+_WAIT_KINDS = starve.REFUSED_KINDS
+
+#: Waiting kinds rendered verbatim in the agent table and the Doing
+#: line. `slot` (an unrecognized refusal shape) is absent on purpose,
+#: like `starve`'s waiting causes and notes: it reads the generic
+#: `waiting for a free slot` instead of `waiting for a slot (slot)`.
+_DISPLAY_KINDS = tuple(kind for kind in _WAIT_KINDS if kind != "slot")
+
+
+def _waiting_sentence(wait) -> str:
+    """The waiting stage words for a queued ticket's wait reason. Pure.
+
+    A backoff wait already names its kind (`waiting for a slot
+    (share)`); it renders verbatim so the agent table and the Doing
+    line show why the ticket waits instead of a failure. An
+    unrecognized refusal shape (`slot`) and any other wait read
+    `waiting for a free slot`, as before.
+    """
+    if isinstance(wait, str):
+        lowered = wait.lower()
+        for kind in _DISPLAY_KINDS:
+            if f"waiting for a slot ({kind})" in lowered:
+                return f"waiting for a slot ({kind})"
+    return "waiting for a free slot"
+
+
 def describe_ticket(ticket, *, reviewer_live=False, ci=None):
     """One sentence on where the ticket stands, or None (pure).
 
@@ -274,8 +304,12 @@ def describe_ticket(ticket, *, reviewer_live=False, ci=None):
     `PR N open` with its CI clause, its stage and its round (`CI red
     on PR N` leads when the checks failed). A watched ticket with no
     recorded pull reads its CI clause beside its stage. A queued
-    ticket the loop waits on reads `waiting for a free slot`; an in
-    review ticket with a live reviewer reads `reviewer running`
+    ticket the loop waits on reads `waiting for a free slot`, or
+    `waiting for a slot (kind)` when its wait names a known refusal
+    kind (share, cap, load, pause, disk); the fallback kind
+    `slot` reads the generic `waiting for a free slot`, like any other
+    wait;
+    an in review ticket with a live reviewer reads `reviewer running`
     beside the pull, or `in review, reviewer running` with none.
     Every shape keeps the pull number early; the sentence reads at
     most 40 characters, dropping the stage word first when a long
@@ -304,7 +338,7 @@ def describe_ticket(ticket, *, reviewer_live=False, ci=None):
         stage_part = "reviewer running" if pull is not None else "in review, reviewer running"
     elif ci != "running" or pull is None:
         if stage == "queued" and ticket.get("wait"):
-            stage_part = "waiting for a free slot"
+            stage_part = _waiting_sentence(ticket.get("wait"))
         elif isinstance(stage, str) and stage:
             stage_part = stage
     if stage_part is not None:
@@ -453,27 +487,41 @@ def _finite_number(value):
     return _math.isfinite(value)
 
 
-def agent_status(row, quiet_after_s, unit_live=None):
+def _transcript_fresh(transcript_age_s, quiet_after_s):
+    """Whether a transcript event is newer than the quiet bound (pure)."""
+    return (
+        _finite_number(transcript_age_s)
+        and _finite_number(quiet_after_s)
+        and 0 <= transcript_age_s < quiet_after_s
+    )
+
+
+def agent_status(row, quiet_after_s, unit_live=None, transcript_age_s=None):
     """One agent's status word from its snapshot row (pure).
 
     The one classifier every client reads: the web pane, Home and
     Tickets views render the row's `status` verbatim, and the TUI reads
     the same word. Finished rows read their outcome (`failed` stays
     `failed`, like `timed-out`, anything else reads `ended`). A stale
-    row with a live unit reads `quiet`: the agent runs without a fresh
-    heartbeat, so the fleet shows it silent instead of dropping it. A
-    stale row without one reads `lost`: the unit reading never proved
-    it live (a proven-dead unit drops out as `gone` before it lists).
-    Only a live unit is ever busy, so a
-    command fact never overrides a stale row. A live row carrying the
-    snapshot's command reads `running` past the quiet bound: the agent
-    is silent because the command holds it, not because it went quiet.
-    A silent row past the bound reads `quiet`, everything else reads
-    `running`. Anything but a row reads `unknown`, never a guess; an
-    unusable bound reads as no bound, so the row reads `running`
-    instead of `quiet`. `unit_live` is the snapshot's unit reading for
-    the row (True only when the manager lists the unit live); None
-    reads as unproven, never as live.
+    row with a live unit and a transcript event newer than the quiet
+    bound reads `running`: the heartbeat stopped but the session keeps
+    writing, so the fleet shows it working instead of warning it quiet.
+    A stale row with a live unit and no recent transcript event reads
+    `quiet`: the agent runs without a fresh heartbeat and without fresh
+    output. A stale row without a live unit reads `lost`: the unit
+    reading never proved it live (a proven-dead unit drops out as
+    `gone` before it lists). A live row carrying the snapshot's
+    command reads `running` past the quiet bound, as does a live row
+    with a fresh transcript event: the agent is silent because the work
+    holds it, not because it went quiet. A silent row past the bound
+    reads `quiet`, everything else reads `running`. Anything but a row
+    reads `unknown`, never a guess; an unusable bound reads as no
+    bound, so the row reads `running` instead of `quiet`, except a
+    stale row with a live unit stays `quiet` without a fresh transcript.
+    `unit_live` is the snapshot's unit reading for the row (True only
+    when the manager lists the unit live); None reads as unproven,
+    never as live. `transcript_age_s` is seconds since the newest
+    transcript or command event for the row (None when unknown).
     """
     word = "unknown"
     if isinstance(row, dict):
@@ -483,8 +531,15 @@ def agent_status(row, quiet_after_s, unit_live=None):
         elif state == "stale":
             # `False` is defensive: the collector drops proven-dead
             # entries as `gone` before they reach this classifier.
-            word = "quiet" if unit_live is True else "lost"
+            if unit_live is not True:
+                word = "lost"
+            elif _transcript_fresh(transcript_age_s, quiet_after_s):
+                word = "running"
+            else:
+                word = "quiet"
         elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
+            word = "running"
+        elif _transcript_fresh(transcript_age_s, quiet_after_s):
             word = "running"
         elif (
             _finite_number(row.get("idle_s"))
@@ -856,7 +911,33 @@ def held_attention(holds_view, *, now):
     return hold.attention(enriched, hold_label=label, max_age_s=window, now=now)
 
 
-def attention(events, doctor_view=None, held="unknown"):
+def _ui_reviews(view):
+    """The UI-waiting rows for the attention band (pure).
+
+    A list of plain row dicts passes through; anything else (None,
+    the `unknown` sentinel, an exception from a torn record, a
+    wrong-shaped view) reads `unknown`, never an error, so the
+    UI review read never breaks the band. Row shapes are the
+    producer's contract (`uireview.waiting_rows`): each row names
+    its `ref` and the `head` it waits for.
+    """
+    if isinstance(view, str) and view == "unknown":
+        return "unknown"
+    if view is None or isinstance(view, Exception):
+        return "unknown"
+    if not isinstance(view, (list, tuple)) or any(not isinstance(row, dict) for row in view):
+        return "unknown"
+    return list(view)
+
+
+def attention(
+    events,
+    doctor_view=None,
+    held="unknown",
+    merge_refusals="unknown",
+    ship_gave_up="unknown",
+    ui_reviews="unknown",
+):
     """The attention band from unresolved event rows (pure).
 
     `events` is `coordevents.unresolved` rows, None when uncollected,
@@ -874,8 +955,24 @@ def attention(events, doctor_view=None, held="unknown"):
     `held_attention` carries the held high-priority and long-held rows
     from the store's labels, derived by `held_attention` from the
     collected holds inputs; `unknown` without a holds reading.
+    `merge_refusals` carries the stale merge refusals (one row per
+    PR refused longer than `merge.refusal_max_age_s`, each with its
+    ref, the refusing row and its age); anything unreadable reads
+    `unknown`, never an error, so a torn refusal record never breaks
+    the band. `ship_gave_up` carries the gave-up ships (one row per
+    ticket branch whose suite failed twice, each with its ticket,
+    branch, failed tests, log path, age and retry verdict); anything
+    unreadable reads `unknown`, never an error, like the refusals.
+    `ui_reviews` carries the tickets waiting on a UI review (one
+    row per `tui`-scoped ticket whose latest approving review head
+    has no UI approval, each with its ref, the head it waits for
+    and its title); anything unreadable reads `unknown`, like the
+    refusals.
     """
     failing = _doctor_failing(doctor_view)
+    refusals = _merge_refusals(merge_refusals)
+    ships = _ship_give_ups(ship_gave_up)
+    waiting = _ui_reviews(ui_reviews)
     if events is None:
         return {
             "state": "unknown",
@@ -885,6 +982,9 @@ def attention(events, doctor_view=None, held="unknown"):
             "coordinator_handled": "unknown",
             "doctor_failing": failing,
             "held_attention": held,
+            "merge_refusals": refusals,
+            "ship_gave_up": ships,
+            "ui_reviews": waiting,
             "items": "unknown",
         }
     if isinstance(events, Exception):
@@ -896,6 +996,9 @@ def attention(events, doctor_view=None, held="unknown"):
             "coordinator_handled": 0,
             "doctor_failing": failing,
             "held_attention": held,
+            "merge_refusals": refusals,
+            "ship_gave_up": ships,
+            "ui_reviews": waiting,
             "items": [],
             "error": str(events) or repr(events),
         }
@@ -908,6 +1011,9 @@ def attention(events, doctor_view=None, held="unknown"):
             "coordinator_handled": 0,
             "doctor_failing": failing,
             "held_attention": held,
+            "merge_refusals": refusals,
+            "ship_gave_up": ships,
+            "ui_reviews": waiting,
             "items": [],
             "error": f"attention events is {type(events).__name__}, want a list of rows",
         }
@@ -940,8 +1046,45 @@ def attention(events, doctor_view=None, held="unknown"):
         "coordinator_handled": handled,
         "doctor_failing": failing,
         "held_attention": held,
+        "merge_refusals": refusals,
+        "ship_gave_up": ships,
+        "ui_reviews": waiting,
         "items": list(needs) + list(merges) + list(findings),
     }
+
+
+def _ship_give_ups(view):
+    """The gave-up ship rows for the attention band (pure).
+
+    A list of plain row dicts passes through; anything else (None,
+    the `unknown` sentinel, an exception from a torn record, a
+    wrong-shaped view) reads `unknown`, never an error, so the
+    give-up read never breaks the band.
+    """
+    if isinstance(view, str) and view == "unknown":
+        return "unknown"
+    if view is None or isinstance(view, Exception):
+        return "unknown"
+    if not isinstance(view, (list, tuple)) or any(not isinstance(row, dict) for row in view):
+        return "unknown"
+    return list(view)
+
+
+def _merge_refusals(view):
+    """The stale merge-refusal rows for the attention band (pure).
+
+    A list of plain row dicts passes through; anything else (None,
+    the `unknown` sentinel, an exception from a torn record, a
+    wrong-shaped view) reads `unknown`, never an error, so the
+    refusal read never breaks the band.
+    """
+    if isinstance(view, str) and view == "unknown":
+        return "unknown"
+    if view is None or isinstance(view, Exception):
+        return "unknown"
+    if not isinstance(view, (list, tuple)) or any(not isinstance(row, dict) for row in view):
+        return "unknown"
+    return list(view)
 
 
 def _wait_words(ticket, reason):

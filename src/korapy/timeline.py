@@ -27,8 +27,10 @@ truncated, partial}``. Every field says where it comes from:
   its state;
 * ``review`` and ``fixes`` from the review records, one sub-row per
   record (verdict, time, reviewer as ``reviewer rN``, finding counts);
-* ``ui_review`` is ``na`` unless a project requires it, and
-  ``unknown`` until a record kind exists (korapy has neither today);
+* ``ui_review`` is ``na`` unless the ticket title requires it
+  (see ``uireview.requires_ui_review``), and ``unknown`` until a
+  record kind exists (korapy records only the pass, never a
+  rejection, so the step stays ``unknown`` while it waits);
 * ``checks`` from the check rollup for the open pull's head
   (``PullRequest.checks_state``), cached per head SHA with one paced
   forge read per refresh;
@@ -78,6 +80,7 @@ from korapy import (
     trackers,
 )
 from korapy import tracker as tracker_iface
+from korapy import uireview
 from korapy.github import readcache
 
 #: The timeline document version, carried as ``schema``.
@@ -130,6 +133,8 @@ CREATED_CACHE_MAX = 1000
 #: gate's vocabulary. ``load`` and ``cap`` reuse their one owners
 #: (the admission gate and the drive day-cap code); the rest are the
 #: gate's own literals, named here with the gate as their source.
+#: ``waiting`` is the refused-resume backoff's skip code: a ticket
+#: waiting out its retry wait instead of a fresh refusal.
 WAIT_CODES = (
     "blocked",
     "hold",
@@ -137,6 +142,7 @@ WAIT_CODES = (
     admission.LOAD,
     drivestate.DAY_CAP_CODE,
     "area",
+    "waiting",
 )
 
 #: Journal event names as the timeline shows them. Skip and waiting
@@ -640,8 +646,8 @@ def build_timeline(bundle, now):
     time and holder, the ticket's drive-journal entries, its registry
     entries, its review records, the linked pull (or ``{}`` for none,
     ``None`` when unread), the check rollup (or ``None``), the resume
-    budget and backoff, the fix-round threshold, whether the project
-    requires UI review, and ``partial`` (true while the forge-fed
+    budget and backoff, the fix-round threshold, whether the title
+    requires a UI review, and ``partial`` (true while the forge-fed
     parts are still filling in the background). ``now`` is epoch
     seconds. A malformed bundle raises ``ValueError``; every
     source-shaped gap reads as ``unknown``, never invented.
@@ -1736,5 +1742,5 @@ def assemble_bundle(
         "resume_max": budget.get("resume_max"),
         "resume_backoff_s": budget.get("resume_backoff_s"),
         "fix_threshold": budget.get("fix_threshold", reviewrecord.DEFAULT_FIX_THRESHOLD),
-        "ui_required": False,
+        "ui_required": uireview.requires_ui_review(title),
     }

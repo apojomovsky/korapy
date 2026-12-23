@@ -19,6 +19,7 @@ reads and writes go through the small helpers beside them.
 
 import json
 import os
+import re as _re
 
 from korapy import admission, drivestate, paths, settings
 
@@ -116,6 +117,57 @@ def resolve_renotify_s(raw):
     return _positive_int(raw, "starvation.renotify")
 
 
+#: Short refusal kinds for refused resumes and launches. Stable strings:
+#: the pass records them, the waiting line renders them, and the docs
+#: name them, so a rename is a user-visible change. The single home for
+#: the tuple: the drive records them, the dashboard renders them, and
+#: the classifiers below read them back. `disk` names a disk-pressure
+#: refusal (the launch gate refuses with exit 75 like any other
+#: capacity gate); it pressures as `load` like the launch disk text
+#: but keeps no waiting note, so a disk wait never promises a
+#: self-clearing slot.
+REFUSED_KINDS = ("share", "cap", "load", "pause", "disk", "slot")
+
+#: The parenthesized kind in a backoff-wait reason (`waiting for a
+#: slot (share)`), as the drive records it. The only parser for it: the
+#: drive renders the kind, every classifier here reads it back.
+_WAITING_KIND_RE = _re.compile(r"waiting for a slot \(([a-z]+)\)", _re.IGNORECASE)
+
+#: The backoff kinds a `waiting` skip names, to the watchdog cause for
+#: `classify_refusal`. `disk` pressures as `load`, matching the launch
+#: disk text. `slot` (an unrecognized refusal shape) is absent on
+#: purpose: like an unrecognized launch refusal, it pressures as
+#: `no-eligible-work` instead of inventing a capacity.
+_WAITING_CAUSES = {
+    "share": "share",
+    "cap": "ceiling",
+    "load": "load",
+    "pause": "pause",
+    "disk": "load",
+}
+
+#: The backoff kinds a `waiting` skip names, to the waiting note for
+#: `transient_note`. `slot` and `disk` are absent on purpose: only
+#: refusals that clear by themselves wait, so an unrecognized shape
+#: stays ticket-level like an unrecognized launch refusal, and a disk
+#: wait never promises a self-clearing slot.
+_WAITING_NOTES = {
+    "share": "resource share",
+    "cap": "project ceiling",
+    "load": "host load",
+    "pause": "pause file",
+}
+
+
+def _waiting_kind(reason) -> str | None:
+    """The parenthesized backoff kind in a waiting reason, or None. Pure."""
+    text = reason if isinstance(reason, str) else ""
+    match = _WAITING_KIND_RE.search(text)
+    if match is None:
+        return None
+    return match.group(1).lower()
+
+
 def classify_refusal(code, reason) -> str | None:
     """The watchdog cause for one skipped row, or None when ticket-level. Pure.
 
@@ -126,8 +178,10 @@ def classify_refusal(code, reason) -> str | None:
     budget, a lost race, a dead manager) under its one `launch` code,
     so those subclassify on the loop's own reason vocabulary; anything
     unrecognized reads `no-eligible-work`, never a made-up capacity.
-    Ticket-level skips (a missing row, a block, a hold, an area lock, a
-    live claim) are not capacity and read None.
+    A ticket waiting out a recorded backoff skips under the `waiting`
+    code, which reads its parenthesized kind the same way. Ticket-level
+    skips (a missing row, a block, a hold, an area lock, a live claim)
+    are not capacity and read None.
     """
     if code == drivestate.DAY_CAP_CODE:
         return "day-cap"
@@ -155,6 +209,8 @@ def classify_refusal(code, reason) -> str | None:
         if "over its" in low and "share" in low:
             return "share"
         return "no-eligible-work"
+    if code == "waiting":
+        return _WAITING_CAUSES.get(_waiting_kind(reason), "no-eligible-work")
     return None
 
 
@@ -237,7 +293,9 @@ def transient_note(code, reason) -> str | None:
     bucket (every late admission, resource, quota and pacer refusal
     lands there) reads through the refusal text, so a lost race and a
     dead manager stay ticket-level while a cap, share, quota or pacer
-    refusal waits. Anything else is ticket state, never a wait.
+    refusal waits. A `waiting` skip (a ticket inside its backoff) reads
+    its parenthesized kind the same way. Anything else is ticket state,
+    never a wait.
 
     Deliberately narrower than `classify_refusal` above: the watchdog
     counts any pressure (a low disk, an unrecognized launch error)
@@ -248,6 +306,8 @@ def transient_note(code, reason) -> str | None:
         return TRANSIENT_NOTES[code]
     if code == "launch":
         return transient_text(reason)
+    if code == "waiting":
+        return _WAITING_NOTES.get(_waiting_kind(reason))
     return None
 
 

@@ -943,6 +943,16 @@ class BoardTracker(BoardReader):
         )
         selects[field.id] = option_id
 
+    def close(self, repo: str, number: int) -> None:
+        """Refuse to close through the board: the issues API owns it.
+
+        Board-backed trackers mutate project fields only; closing the
+        underlying issue stays with the issues-endpoint tracker, so
+        the answer settlement defers (and retries next pass) instead
+        of recording a close it never performed.
+        """
+        raise iface.TrackerError(f"board-backed close refused for {repo}#{number}")
+
     def _locate(self, project_id, repo, number):
         """``(item node id, texts, selects)`` for one issue.
 

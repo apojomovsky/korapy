@@ -76,7 +76,8 @@ then);
 otherwise a live row reads its heartbeat note as `doing` while fresh (a
 note within `dashboard.NOTE_FRESH_S`, 20 minutes), else the ticket
 sentence (`PR N open`, `CI red on PR N`, `CI running`, `reviewer
-running`, `waiting for a free slot`, each with round and with stage
+running`, `waiting for a free slot` (or `waiting for a slot (kind)`
+while a refused launch backs off), each with round and with stage
 except while CI runs, where the watch implies review, all from
 the snapshot's own ticket rows), else the humanized busy command
 (`container build or test`, `waiting for CI checks`, `running make
@@ -131,7 +132,21 @@ recorded, so the poll never runs a check or a GitHub call, plus
 `high` or above (the board rank wins over the label when set) and per
 held ticket idle past `board.hold_max_age_s`, from the store's labels
 with no GitHub calls (`unknown` when the holds inputs
-have no reading, empty when nothing qualifies)) and `plan` (the next starts with their named
+have no reading, empty when nothing qualifies), plus
+`merge_refusals`: one row per PR refused longer than
+`merge.refusal_max_age_s` (default 3600 seconds), each naming its ref,
+the refusing row and its age, from the refusal record with no GitHub
+calls (`unknown` when the record has no reading, empty when nothing
+qualifies), plus `ui_reviews`: one row per `tui`-scoped ticket whose
+latest approving review head has no UI approval, each naming its ref
+and the head it waits for, from the UI review records and the session
+review records with no GitHub calls (`unknown` when either reading
+is missing, empty when nothing waits), plus `pipeline_gave_up`: one
+row per `fixing` or `shipping` ticket the pipeline gave up on (past
+four pipeline fix rounds while the pipeline row still reads `stuck`),
+each naming its ticket, pull request and reason (a re-picked-up ticket
+clears; `unknown` when the pipeline reading has none, empty when nothing
+gave up)) and `plan` (the next starts with their named
 waits, identical waits collapsed with a count and the ticket list,
 and the next-pass countdown, `unknown` when the drive journal has no
 reading), `github` (the GitHub request budget: `buckets` with one
@@ -496,7 +511,7 @@ One item per thing only the maintainer can resolve, across every registered
 project (no `--project` needed: the section reads every project the
 host drives), sorted by kind, then project and ref. Each item carries
 `kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
-`ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
+`pipeline-gave-up`, `ci-failed`, `limit-blocked`, `doctor`), `project` (null for doctor
 items, which name no ticket), `ref` (`repo#n`, or the check name for
 doctor items), `title`, `why` (the cause in one sentence), `do` (what
 to do in one sentence), `since` (epoch seconds behind the item, null
@@ -527,7 +542,10 @@ The kinds, each from local evidence only, never a GitHub call:
   callers that pass them, though the snapshot stays offline and
   reads the body only)
   or the needs-decision label. The loop will not
-  start it; only the maintainer's answer moves it.
+  start it; only the maintainer's answer moves it. A stale
+  label-only maintainer answer with no Options block anywhere
+  revives as a label-sourced decision past the attention window;
+  its reason names the stale answer, since the label is gone.
 - `agent-lost`: a stale registry entry (the process is gone, no exit
   recorded). The `why` adds that the ticket is still claimed, so
   nothing else picks it up, when the store holds a claim for it.
@@ -537,6 +555,11 @@ The kinds, each from local evidence only, never a GitHub call:
   per-stage constant in `tickets.STUCK_AFTER_S` (two hours for
   `in review`, longer elsewhere). Merged rows never stick; a row with
   no `since` never sticks.
+- `pipeline-gave-up`: a `fixing` or `shipping` ticket past four
+  pipeline fix rounds while the pipeline row still reads `stuck`,
+  with its ticket, pull request and reason. A re-picked-up ticket
+  clears (claiming moves the store out of `stuck` while the display
+  still reads `fixing`); merged rows never list.
 - `ci-failed`: a `shipping` ticket with recorded failed checks and no
   live agent on it. The check state is an explicit input to the
   builder; no host writer records it yet, so the kind stays quiet

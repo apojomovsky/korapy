@@ -96,7 +96,20 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: then the humanized busy command (never raw argv), with
 #: `doing_source` naming the tier the line leads with (`note`,
 #: `ticket`, `command`, `unknown`).
-SCHEMA_VERSION = 15
+#: Version 16 adds the `merge_refusals` rows to `attention`: one row
+#: per PR refused longer than `merge.refusal_max_age_s` (default 3600
+#: seconds), each naming its ref, the refusing row and its age.
+#: Version 17 adds the `ship_gave_up` rows to `attention`: one row
+#: per ticket branch whose suite failed twice, each naming its ref,
+#: ticket, branch, failed tests, log path, age and retry verdict.
+#: The drive section's `branch_readings` map joined additively
+#: (no bump): the last journaled per-repo default-branch words
+#: (`drivestate.drive_status` over the pass's `branch_readings`
+#: event) for the TUI status segment, {} when the gate never ran.
+#: Version 18 adds the `ui_reviews` rows to `attention`: one row
+#: per `tui`-scoped ticket whose latest approving review head has
+#: no UI approval, each naming its ref and the head it waits for.
+SCHEMA_VERSION = 18
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -389,6 +402,7 @@ def _agent_row(
     reviewer_keys=(),
     failed_keys=(),
     unpushed=None,
+    transcript_age_s=None,
 ):
     """One agent row from a registry entry and its status (pure).
 
@@ -433,7 +447,10 @@ def _agent_row(
     (True only when the manager lists its unit live); None derives it
     from `trees` through `_tree_live`, so a live unit with no registry
     entry passes True while rows built from the registry read their
-    own table.
+    own table. `transcript_age_s` is seconds since the newest
+    transcript or command event for the row (None when unknown,
+    resolved once through `peek.latest_transcript_at`, the same helper
+    the detail view reads).
     """
     from korapy import dashboard, profiles, registry
 
@@ -516,7 +533,7 @@ def _agent_row(
         row["started_by"] = entry.get("started_by")
     if unit_live is None:
         unit_live = _tree_live(entry, trees, host)
-    row["status"] = dashboard.agent_status(row, bound, unit_live)
+    row["status"] = dashboard.agent_status(row, bound, unit_live, transcript_age_s)
     return row
 
 
@@ -594,6 +611,74 @@ def default_unpushed_by_key(registry_view, repo_maps):
     return found
 
 
+def default_transcript_ages(registry_view, unit_tickets=None, now=None, host=None):
+    """`{agent id: seconds since newest transcript event}` for live rows.
+
+    The thin seam `collect_kwargs` reads through (tests inject fakes at
+    this name): each same-host live or stale entry with a ticket resolves
+    its newest transcript or command event time through
+    `peek.latest_transcript_at` (the same helper the detail view reads),
+    timed against `now` with negative skew clamped to zero. Entries with
+    no ticket, a foreign host, a finished state, an unreadable session,
+    or an unusable clock read absent, so their rows read heartbeat-only,
+    exactly as before. Live units without a registry entry resolve under
+    their ticket with the default role, but never overwrite a registry
+    row's own reading. Never raises: one bad file never breaks the rest.
+    """
+    from korapy import peek, registry
+
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return {}
+    if not math.isfinite(float(now)):
+        return {}
+    out = {}
+
+    def _store(agent_id, repo, number, role):
+        if not isinstance(agent_id, str) or not agent_id or agent_id in out:
+            return
+        if not isinstance(repo, str) or not repo:
+            return
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            return
+        try:
+            at = peek.latest_transcript_at(repo, number, role)
+        except Exception:  # noqa: BLE001 - a bad session reads absent, never fatal
+            return
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            return
+        if not math.isfinite(float(at)):
+            return
+        try:
+            age = max(0.0, float(now) - float(at))
+        except (TypeError, ValueError, OverflowError):
+            return
+        if math.isfinite(age):
+            out[agent_id] = age
+
+    if isinstance(registry_view, (list, tuple)):
+        for item in registry_view:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            entry, state = item
+            if not isinstance(entry, dict):
+                continue
+            if state not in (registry.LIVE, registry.STALE):
+                continue
+            if host is not None and entry.get("host") != host:
+                continue
+            agent_id = entry.get("id")
+            held = registry.ticket_of(entry)
+            if held is None:
+                continue
+            _store(agent_id, held[0], held[1], entry.get("role"))
+    if isinstance(unit_tickets, dict):
+        for unit, raw in unit_tickets.items():
+            if not isinstance(raw, dict):
+                continue
+            _store(unit, raw.get("repo"), raw.get("number"), None)
+    return out
+
+
 def default_unit_trees(entries, prefixes, host):
     """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
 
@@ -665,6 +750,7 @@ def _agents_and_header(
     ticket_by_key=None,
     failed_keys=(),
     unpushed_by_key=None,
+    transcript_ages=None,
 ):
     """`(fleet_header, agents)`: both error when the registry cannot be read.
 
@@ -682,6 +768,7 @@ def _agents_and_header(
     histories = _ended_runs(registry_view)
     reviewer_keys = _reviewer_keys(registry_view, repo_maps)
     counts = unpushed_by_key if isinstance(unpushed_by_key, dict) else {}
+    ages = transcript_ages if isinstance(transcript_ages, dict) else {}
     rows = [
         _agent_row(
             entry,
@@ -697,6 +784,7 @@ def _agents_and_header(
             reviewer_keys=reviewer_keys,
             failed_keys=failed_keys,
             unpushed=counts.get(_tracker_key(entry, repo_maps)),
+            transcript_age_s=ages.get(entry.get("id")) if isinstance(entry, dict) else None,
         )
         for entry, state in registry_view
     ]
@@ -737,6 +825,7 @@ def _agents_and_header(
                     quiet_after_s=quiet_after_s,
                     histories=histories,
                     unit_live=True,
+                    transcript_age_s=ages.get(unit),
                 )
             )
     rows.sort(key=_sort_key)
@@ -1037,7 +1126,14 @@ def build(
     unit_trees=None,
     ops_root=None,
     unit_tickets=None,
+    mergerefusals_view=None,
+    merge_refusal_max_age_s=None,
     unpushed_by_key=None,
+    transcript_ages=None,
+    shipgate_view=None,
+    ship_cooldown_s=None,
+    ship_max_load_factor=None,
+    uireview_view=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -1083,6 +1179,29 @@ def build(
     is the collected needs-you inputs (`needsyou.gather`), or the
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
+    `mergerefusals_view` is the recorded merge refusals
+    (`mergerefusals.load`), or the exception reading them raised;
+    None reads the refusal rows as `unknown`, never an error.
+    `merge_refusal_max_age_s` is the effective
+    `merge.refusal_max_age_s` setting the collector threads through;
+    None reads the registered default, so older callers keep their
+    shape.
+    `shipgate_view` is the recorded gave-up ships
+    (`shipgate.load`), or the exception reading them raised;
+    None reads the give-up rows as `unknown`, never an error.
+    `ship_cooldown_s` is the effective `ship.cooldown_s` setting the
+    collector threads through; None reads the registered default, so
+    older callers keep their shape. `ship_max_load_factor` is the
+    effective `admission.max_load_factor` setting the collector
+    threads through; None leaves the retry verdict unknown, so older
+    callers without the threshold never grade. The per-row retry
+    verdict reads the load per cpu from the resources pressure and the
+    threshold from this setting, so the band and the admission gate
+    grade the same load.
+    `uireview_view` is the UI-waiting rows (`uireview.collect_waiting`
+    over the built tickets rows, the session scans and the record
+    dir), or the exception collecting them raised; None reads the
+    waiting rows as `unknown`, never an error.
     `stale_s` is the single quiet bound in seconds for both the agent
     `status` word and the row `command` fact, resolved once through
     `_quiet_after_s` (an unusable value reads the registry default,
@@ -1103,6 +1222,11 @@ def build(
     before. `unit_trees` maps unit names to
     their `units.tree_table` readings for the rows' command facts; None
     reads every row heartbeat-only, exactly as before.
+    `transcript_ages` maps agent ids to seconds since the newest
+    transcript or command event (the `default_transcript_ages` join over
+    the live session activity files through `peek.latest_transcript_at`,
+    the same helper the detail view reads); None reads every row
+    heartbeat-only, exactly as before.
     `ops_root` is the ops root the server serves from, stamped on the
     fleet header so senders can scope their writes to it; None leaves
     the key absent, like an older server. Only an upward search that
@@ -1150,6 +1274,7 @@ def build(
                 ticket_by_key=ticket_by_key,
                 failed_keys=failed_keys,
                 unpushed_by_key=unpushed_by_key,
+                transcript_ages=transcript_ages,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
@@ -1232,7 +1357,34 @@ def build(
     except Exception:  # noqa: BLE001 - the panel never breaks the document
         held = "unknown"
     try:
-        attention = dashboard.attention(events_view, doctor_view, held)
+        from korapy import mergerefusals
+
+        if mergerefusals_view is None or isinstance(mergerefusals_view, Exception):
+            refusals = "unknown"
+        else:
+            refusals = mergerefusals.stale(mergerefusals_view, now, merge_refusal_max_age_s)
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        refusals = "unknown"
+    try:
+        from korapy import shipgate
+
+        if shipgate_view is None or isinstance(shipgate_view, Exception):
+            ships: object = "unknown"
+        else:
+            load = None
+            if isinstance(resources, dict):
+                pressure = resources.get("pressure") or {}
+                if isinstance(pressure, dict):
+                    load = pressure.get("load_per_cpu")
+            ships = shipgate.stale(shipgate_view, now, ship_cooldown_s, load, ship_max_load_factor)
+    except Exception:  # noqa: BLE001 - the panel never breaks the document
+        ships = "unknown"
+    if uireview_view is None or isinstance(uireview_view, Exception):
+        waiting = "unknown"
+    else:
+        waiting = uireview_view
+    try:
+        attention = dashboard.attention(events_view, doctor_view, held, refusals, ships, waiting)
     except Exception as exc:  # noqa: BLE001 - the panel never breaks the document
         attention = {"state": "error", "error": error_text(exc)}
     try:
@@ -1875,6 +2027,10 @@ def collect_kwargs() -> dict:
     except Exception:  # noqa: BLE001 - without counts every row reads heartbeat-only
         unpushed_by_key = None
     try:
+        transcript_ages = default_transcript_ages(registry_view, unit_tickets, now, host)
+    except Exception:  # noqa: BLE001 - without times every row reads heartbeat-only
+        transcript_ages = None
+    try:
         tickets_view = tickets.build_section(
             now=now,
             **tickets.gather(now=now, drive_view=drive_view),
@@ -1889,9 +2045,53 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - without names the lanes show counts only
         projects_view = exc
     try:
-        needsyou_view = needsyou.gather()
+        needsyou_view = needsyou.gather(
+            now=now,
+            answered_max_age_s=resolved["drive.answered_max_age_s"],
+        )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         needsyou_view = exc
+    try:
+        from korapy import mergerefusals
+
+        refusals_view = mergerefusals.load()
+    except Exception as exc:  # noqa: BLE001 - a broken record reads unknown, never fatal
+        refusals_view = exc
+    try:
+        refusal_max_age_s = resolved["merge.refusal_max_age_s"]
+    except Exception:  # noqa: BLE001 - an unregistered key reads the default window
+        refusal_max_age_s = None
+    try:
+        from korapy import shipgate
+
+        ship_view = shipgate.load()
+    except Exception as exc:  # noqa: BLE001 - a broken record reads unknown, never fatal
+        ship_view = exc
+    try:
+        ship_cooldown = resolved["ship.cooldown_s"]
+    except Exception:  # noqa: BLE001 - an unregistered key reads the default window
+        ship_cooldown = None
+    try:
+        ship_max_load = resolved["admission.max_load_factor"]
+    except Exception:  # noqa: BLE001 - an unregistered key leaves the verdict unknown
+        ship_max_load = None
+    try:
+        from korapy import uireview
+
+        if isinstance(repo_maps, dict):
+            pairs = [
+                (short, tracker)
+                for shorts in repo_maps.values()
+                if isinstance(shorts, dict)
+                for short, tracker in shorts.items()
+            ]
+        else:
+            pairs = []
+        if isinstance(tickets_view, Exception):
+            raise tickets_view
+        uireview_view = uireview.collect_waiting(tickets_view, pairs=pairs)
+    except Exception as exc:  # noqa: BLE001 - a broken read pages unknown, never fatal
+        uireview_view = exc
     return {
         "now": now,
         "host": host,
@@ -1917,7 +2117,14 @@ def collect_kwargs() -> dict:
         "unit_trees": unit_trees,
         "ops_root": ops_root,
         "unit_tickets": unit_tickets,
+        "mergerefusals_view": refusals_view,
+        "merge_refusal_max_age_s": refusal_max_age_s,
+        "shipgate_view": ship_view,
+        "ship_cooldown_s": ship_cooldown,
+        "ship_max_load_factor": ship_max_load,
+        "uireview_view": uireview_view,
         "unpushed_by_key": unpushed_by_key,
+        "transcript_ages": transcript_ages,
     }
 
 

@@ -20,5 +20,5 @@ Is the dashboard server running, or the SSH tunnel up?
 
 
 
-
-q quit Tab panes a j/k move y yank / search : command ? help
+down | q quit Tab panes a j/k move y yank / search : command ? help
+Cannot reach the server at 127.0.0.1:8420; retrying in 5 s. | mouse off

@@ -1,6 +1,6 @@
 # 29: korapy wakes its own coordinator
 
-Status: partly built (T1 ships as `wake.py` with `coord wake --check` plus `drive.stage_age_s`, `coord.block_age_s` and `coord.digest_every`: ticket #1364, section 10; T2 to T9 remain). Approved 2026-12-03: option 1 (off by default, the maintainer enables it); section 11 marks it chosen.
+Status: partly built (T1 ships as `wake.py` with `coord wake --check` plus `drive.stage_age_s`, `coord.block_age_s` and `coord.digest_every`: ticket #1364, section 10; ticket 2264 wires the agent, pull-request, branch-job and waiting-ticket signals with `unreadable` fail-closed; T2 to T9 remain). Approved 2026-12-03: option 1 (off by default, the maintainer enables it); section 11 marks it chosen.
 
 Update (ticket 1101): the coordinator role prompt ships with the
 code now (`korapy launch --role coordinator`, printable with
@@ -64,10 +64,13 @@ reorders; nothing here invents its ranks.
 PROPOSED: a user timer starts one short check per project,
 `korapy coord wake --check`, every `coord.wake_every` (default 20
 minutes; a setting, overridable per run through the usual `KORAPY_*`
-and flag layers). The check reads only local state: the board store,
+and flag layers). The check reads local state (the board store,
 the journal, the event queue, the pipeline stage records, and the agent
-registry. No GitHub call, no agent launch, no model call, on any path,
-quiet or not.
+registry) plus the project's own tracker and forge signals (ticket
+2264: open pull requests, the default-branch reading, and the waiting
+tickets above, each reported with its source and age, and reported as
+`unreadable` when unreachable, never as clear). No agent launch and
+no model call happen on any path, quiet or not.
 
 The check is one pure function over plain data beside the existing pure
 cores (`classify_stuck`, `needs_reprompt`, `severity_rank`,
@@ -124,6 +127,32 @@ wakes a model: the loop does it (doc 22). The check wakes exactly on:
    when quiet, so silence is detectable: the coordinator confirms the
    fleet is healthy, or says nothing happened, on a cadence the maintainer
    can watch.
+
+Ticket 2264 adds seven kinds, evaluated after the seven above, each
+carrying its source and age (implemented in `wake.py`):
+
+8. A live agent quiet past `coord.agent_quiet_s` (default 1800
+   seconds): silent and idle that long reads as stalled, never as
+   working.
+9. An open pull request with failing checks, a merge conflict, or no
+   live agent and no held board claim past `coord.pr_idle_s`
+   (default 7200 seconds): a claimed ticket reads as attended even
+   with no registry row for its worker.
+10. A default branch reading red, with no age limit: a failed job in
+    a run still in progress counts as red (doc 35, section 1). Each
+    row names the failing job (its workflow or app, check, head SHA,
+    run URL and conclusion) and stamps the read itself fresh; a red
+    head with no failing job enumerated still names the repository,
+    and a truncated enumeration reports itself unreadable (doc 35,
+    section 8, T1).
+11. A ticket waiting on the maintainer's decision past
+    `coord.decision_wait_s` (default 86400 seconds).
+12. A released ticket with nothing started past `coord.unstarted_s`
+    (default 86400 seconds), ignoring held and undecided rows.
+13. A handled event never acknowledged past `coord.event_ack_s`
+    (default 86400 seconds).
+14. A signal that could not be read, reported as `unreadable`, never
+    as clear: GitHub unreachable, or the board store unreadable.
 
 Each trigger carries its evidence (the event rows, the ticket refs with
 their stages and ages, the block age, the tool versions, the design

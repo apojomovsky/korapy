@@ -196,6 +196,66 @@ class AgentState(unittest.TestCase):
             "quiet",
         )
 
+    def test_agent_status_stale_with_live_unit_and_fresh_transcript_runs(self):
+        """Ticket 2309: a stale heartbeat with a live unit and fresh output runs."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+                transcript_age_s=10,
+            ),
+            "running",
+        )
+
+    def test_agent_status_stale_with_live_unit_and_old_transcript_stays_quiet(self):
+        """Ticket 2309: a stale heartbeat with a live unit and old output stays quiet."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+                transcript_age_s=900,
+            ),
+            "quiet",
+        )
+
+    def test_agent_status_stale_without_live_unit_stays_lost_with_fresh_transcript(self):
+        """Ticket 2309: no live unit still reads lost, even with fresh output."""
+        for unit_live in (None, False):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                    600,
+                    unit_live,
+                    transcript_age_s=10,
+                ),
+                "lost",
+                repr(unit_live),
+            )
+
+    def test_agent_status_finished_ignores_fresh_transcript(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "finished", "derived": "finished", "idle_s": 10_000, "command": None},
+                600,
+                True,
+                transcript_age_s=10,
+            ),
+            "ended",
+        )
+
+    def test_agent_status_live_with_fresh_transcript_runs_past_the_quiet_bound(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 900, "command": None},
+                600,
+                None,
+                transcript_age_s=10,
+            ),
+            "running",
+        )
+
     def test_agent_status_stale_with_a_dead_unit_is_lost(self):
         self.assertEqual(
             dashboard.agent_status(
@@ -280,6 +340,17 @@ class AgentState(unittest.TestCase):
         row = {"state": "live", "derived": "working", "idle_s": 10_000, "command": None}
         for bound in (None, "soon", float("nan")):
             self.assertEqual(dashboard.agent_status(row, bound), "running", repr(bound))
+
+    def test_agent_status_unusable_bound_keeps_stale_quiet(self):
+        """Ticket 2313: a stale row with a live unit stays quiet without a usable bound."""
+        stale = {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None}
+        for bound in (None, "soon", float("nan")):
+            for age in (None, 10):
+                self.assertEqual(
+                    dashboard.agent_status(stale, bound, True, transcript_age_s=age),
+                    "quiet",
+                    repr((bound, age)),
+                )
 
     def test_urgency_orders_blocked_before_finished(self):
         rows = [
@@ -414,6 +485,31 @@ class Attention(unittest.TestCase):
         for bad in ("oops", {"needs_decision": []}, 42, ["oops"]):
             got = dashboard.attention(bad)
             self.assertEqual(got["state"], "error", repr(bad))
+
+    def test_gave_up_ships_list_with_tests_and_log(self):
+        rows = [
+            {
+                "ref": "fix/2330-ship",
+                "ticket": 2330,
+                "branch": "fix/2330-ship",
+                "failed_tests": ["tests.test_m.C.test_b"],
+                "log": "/tmp/ship.log",
+                "age_s": 400.0,
+                "count": 2,
+                "retry_due": False,
+            }
+        ]
+        got = dashboard.attention([], ship_gave_up=rows)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(got["ship_gave_up"], rows)
+        self.assertEqual(got["items"], [])
+
+    def test_unreadable_give_ups_read_unknown(self):
+        for bad in (ValueError("torn"), "oops", ["oops"], {"rows": []}):
+            got = dashboard.attention([], ship_gave_up=bad)
+            self.assertEqual(got["ship_gave_up"], "unknown", repr(bad))
+        got = dashboard.attention(None)
+        self.assertEqual(got["ship_gave_up"], "unknown")
 
 
 class DoctorRow(unittest.TestCase):

@@ -1905,6 +1905,53 @@ class PeekLiveSession(unittest.TestCase):
             self.assertNotIn("}", row["text"])
 
 
+class LatestTranscriptAt(unittest.TestCase):
+    """Ticket 2309: the transcript time shares the detail view's session pick."""
+
+    OLD = 1_700_000_000.0
+    NEW = 1_800_000_000.0
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        import shutil
+
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def ticket(self, repo="app", number=7):
+        return os.path.join(self.root, f"{repo}-{number}")
+
+    def leaf(self, name, repo="app", number=7, runtime="muse"):
+        session = os.path.join(self.ticket(repo, number), name)
+        os.makedirs(session, exist_ok=True)
+        with open(os.path.join(session, "prompt.md"), "w", encoding="utf-8") as handle:
+            handle.write("prompt")
+        with open(os.path.join(session, "runtime"), "w", encoding="utf-8") as handle:
+            handle.write(runtime + "\n")
+        return session
+
+    def write_log(self, session, text, mtime):
+        target = os.path.join(session, "out.log")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.utime(target, (mtime, mtime))
+        return target
+
+    def test_latest_transcript_at_reads_the_live_activity_mtime(self):
+        old = self.leaf("worker-0")
+        self.write_log(old, "old\n", self.OLD)
+        new = self.leaf("worker-1")
+        self.write_log(new, "new\n", self.NEW)
+        self.assertEqual(peek.latest_transcript_at("app", 7, root=self.root), self.NEW)
+
+    def test_latest_transcript_at_misses_without_activity(self):
+        self.leaf("worker-0")
+        self.assertIsNone(peek.latest_transcript_at("app", 7, root=self.root))
+        self.assertIsNone(peek.latest_transcript_at("app", 99, root=self.root))
+
+
 class PeekScrubbedFixtures(unittest.TestCase):
     """Both committed fixtures are scrubbed captured slices (ticket 1957).
 

@@ -750,11 +750,19 @@ def is_human_pr(pr):
 #: Snapshot attention lists flattened into the brief, with the brief kind.
 #: The attention panel owns the rows; this only tags the kind the text
 #: renderer prints. Held and doctor rows stay in the snapshot panel:
-#: their shapes carry no brief question line.
+#: their shapes carry no brief question line. The refusal rows name the
+#: refusing gate row, so the brief reader sees the stale PR without
+#: opening the snapshot. The gave-up ship rows name the failed tests,
+#: so the brief reader sees what failed without opening the log. The
+#: UI-waiting rows name the head the ticket waits on, so the brief
+#: reader sees which head still owes its visual pass.
 _ATTENTION_KINDS = (
     ("needs_decision", "question"),
     ("ready_to_merge", "held-merge"),
     ("research", "research"),
+    ("merge_refusals", "merge-refused"),
+    ("ship_gave_up", "ship-gave-up"),
+    ("ui_reviews", "ui-review"),
 )
 
 
@@ -816,7 +824,11 @@ def attention_from_snapshot(snapshot):
     The one reader behind `brief`: the panel's ready lists flattened
     with their kinds. An unknown or error panel, a missing key, or a
     malformed list reads None, never a reassuring empty list; a
-    non-mapping snapshot fails closed like the fleet reader.
+    non-mapping snapshot fails closed like the fleet reader. The
+    refusal, gave-up ship and UI-waiting rows are the exception: the
+    panel degrades them to `unknown` when the record is unreadable
+    (and older snapshots carry no such key), so a missing or non-list
+    value there is skipped, never a reason to blank the brief.
     """
     if not isinstance(snapshot, Mapping):
         raise SnapshotError(f"snapshot reader returned {type(snapshot).__name__}, not a mapping")
@@ -826,6 +838,8 @@ def attention_from_snapshot(snapshot):
     items = []
     for key, kind in _ATTENTION_KINDS:
         rows = panel.get(key)
+        if key in ("merge_refusals", "ship_gave_up", "ui_reviews") and not isinstance(rows, list):
+            continue
         if not isinstance(rows, list):
             return None
         for row in rows:
@@ -931,14 +945,24 @@ def render_brief_text(data):
         lines.append("attention: unknown (no reading)")
     else:
         for item in attention:
+            failed = item.get("failed_tests")
+            failed = (
+                ", ".join(name for name in failed if isinstance(name, str))
+                if isinstance(failed, list)
+                else ""
+            )
             first = (
                 item.get("question")
                 or item.get("reason")
                 or item.get("findings")
                 or item.get("title")
+                or failed
                 or ""
             )
             first = first.splitlines()[0][:100] if first else ""
+            if item.get("kind") == "ui-review" and isinstance(item.get("head"), str):
+                waiting = f"waits on {item['head'][:12]}"
+                first = f"{waiting}: {first}" if first else waiting
             lines.append(f"! {item.get('kind')} {item.get('ref')}: {first}")
     events = data.get("events") or []
     if not events:

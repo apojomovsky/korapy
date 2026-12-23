@@ -51,17 +51,29 @@ def option_names(id_to_name) -> dict:
     return by_name
 
 
-def derive(state, has_open_pull, claimed):
+def derive(state, has_open_pull, claimed, *, held=False, has_merged_pull=False):
     """The derived status key for one card: closed wins over everything,
-    then a live claim, then an open linked pull request, else available.
+    then a merged linked pull request, then a live claim, then an open
+    linked pull request, else available.
 
     ``claimed`` means a live claim only: the callers filter dead claims
     out before calling, so a card whose worker is gone falls back to
-    In review (open pull) or Available. A live claim beats an open
-    pull, so a card reads Claimed again while a worker fixes review
-    findings or a red check, and In review once the worker is gone.
+    Done (merged pull), In review (open pull) or Available. A merged
+    pull beats a live claim: the work landed during this round, so the
+    card reads Done even while the worker is still around, and In
+    review once the worker is gone only when no pull merged. A live
+    claim beats an open pull, so a card reads Claimed again while a
+    worker fixes review findings or a red check, and In review once
+    the worker is gone. A held card is never Claimed: the maintainer
+    holds it, so it reads Done (merged pull), In review (open pull)
+    or Available whatever its claim says, and the loop never picks it
+    back up.
     """
+    if held:
+        claimed = False
     if state == "closed":
+        return DONE
+    if has_merged_pull:
         return DONE
     if claimed:
         return CLAIMED

@@ -370,6 +370,120 @@ class BriefFromRealSnapshotTest(unittest.TestCase):
         self.assertEqual(by_ref["app#9"]["kind"], "research")
         self.assertIn("found it", by_ref["app#9"]["findings"])
 
+    def test_brief_flattens_stale_merge_refusals(self):
+        panel = {
+            "state": "ready",
+            "needs_decision": [],
+            "ready_to_merge": [],
+            "research": [],
+            "merge_refusals": [
+                {
+                    "ref": "acme/app#9",
+                    "reason": "tests+checks",
+                    "age_s": 3700.0,
+                    "count": 8,
+                },
+            ],
+        }
+        (item,) = coord.attention_from_snapshot({"attention": panel})
+        self.assertEqual(item["kind"], "merge-refused")
+        self.assertEqual(item["ref"], "acme/app#9")
+        text = coord.render_brief_text(
+            {
+                "lease": {},
+                "handoff": None,
+                "followups": [],
+                "entries": [],
+                "attention": [item],
+                "events": [],
+                "fleet": {},
+            }
+        )
+        self.assertIn("! merge-refused acme/app#9: tests+checks", text)
+
+    def test_brief_flattens_gave_up_ships(self):
+        panel = {
+            "state": "ready",
+            "needs_decision": [],
+            "ready_to_merge": [],
+            "research": [],
+            "ship_gave_up": [
+                {
+                    "ref": "fix/2330-ship",
+                    "ticket": 2330,
+                    "branch": "fix/2330-ship",
+                    "failed_tests": ["tests.test_m.C.test_b"],
+                    "log": "/tmp/ship.log",
+                    "age_s": 400.0,
+                    "count": 2,
+                    "retry_due": False,
+                },
+            ],
+        }
+        (item,) = coord.attention_from_snapshot({"attention": panel})
+        self.assertEqual(item["kind"], "ship-gave-up")
+        self.assertEqual(item["ref"], "fix/2330-ship")
+        text = coord.render_brief_text(
+            {
+                "lease": {},
+                "handoff": None,
+                "followups": [],
+                "entries": [],
+                "attention": [item],
+                "events": [],
+                "fleet": {},
+            }
+        )
+        self.assertIn("! ship-gave-up fix/2330-ship: tests.test_m.C.test_b", text)
+
+    def test_brief_skips_unknown_or_missing_give_ups(self):
+        for gave_up in ("unknown", ValueError("torn"), None):
+            with self.subTest(gave_up=gave_up):
+                panel = {
+                    "state": "ready",
+                    "needs_decision": [],
+                    "ready_to_merge": [],
+                    "research": [],
+                    "ship_gave_up": gave_up,
+                }
+                self.assertEqual(coord.attention_from_snapshot({"attention": panel}), [])
+        panel = {
+            "state": "ready",
+            "needs_decision": [],
+            "ready_to_merge": [],
+            "research": [],
+        }
+        self.assertEqual(coord.attention_from_snapshot({"attention": panel}), [])
+
+    def test_brief_skips_unknown_or_missing_refusals(self):
+        for refusals in ("unknown", ValueError("torn"), None):
+            with self.subTest(refusals=refusals):
+                panel = {
+                    "state": "ready",
+                    "needs_decision": [],
+                    "ready_to_merge": [],
+                    "research": [],
+                    "merge_refusals": refusals,
+                }
+                self.assertEqual(coord.attention_from_snapshot({"attention": panel}), [])
+        panel = {
+            "state": "ready",
+            "needs_decision": [],
+            "ready_to_merge": [],
+            "research": [],
+        }
+        self.assertEqual(coord.attention_from_snapshot({"attention": panel}), [])
+
+    def test_malformed_refusal_rows_fail_closed(self):
+        panel = {
+            "state": "ready",
+            "needs_decision": [],
+            "ready_to_merge": [],
+            "research": [],
+            "merge_refusals": ["acme/app#9"],
+        }
+        self.assertIsNone(coord.attention_from_snapshot({"attention": panel}))
+
     def test_text_renders_real_counts(self):
         doc = real_snapshot_doc()
         data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)

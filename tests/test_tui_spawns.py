@@ -1,18 +1,20 @@
-"""The TUI spawns at most two subprocess binaries (docs/20, section 6 rule 10).
+"""The TUI spawns at most three subprocess binaries (docs/20, section 6 rule 10).
 
 `y` inside tmux pipes the shown URL into ``tmux load-buffer -w -``
 (a ``load-buffer`` success then reads ``tmux show-options -gv
 set-clipboard``); the answer flow runs ``korapy answer`` with its
-argv (and the ``resume`` nudge with its argv) through its own seam.
-This test scans ``tui/src`` for process spawns and pins the
-allowlist: exactly ``tmux`` with exactly those two argv forms
-behind the clipboard seam, and exactly ``korapy`` behind the
-answer seam, each argv only (never a shell string), with the
-child's stdin closed and its exit read on a bounded wait. It also
-pins the doc freshness the ticket requires: the design names both
-exceptions, and the TUI README names how copying works with the
-two tmux settings that matter. Reading the tree touches nothing
-outside it.
+argv (and the ``resume`` nudge with its argv) through its own seam;
+the local fleet reads through ``korapy snapshot --json`` through its
+own snapshot seam, never through the dashboard API process. This
+test scans ``tui/src`` for process spawns and pins the allowlist:
+exactly ``tmux`` with exactly those two argv forms behind the
+clipboard seam, exactly ``korapy`` behind the answer seam, and
+exactly ``korapy snapshot --json`` behind the snapshot seam, each
+argv only (never a shell string), with the child's stdin closed and
+its exit read on a bounded wait. It also pins the doc freshness the
+ticket requires: the design names the exceptions, and the TUI README
+names how copying works with the two tmux settings that matter.
+Reading the tree touches nothing outside it.
 """
 
 import re
@@ -30,7 +32,7 @@ def rust_sources():
 
 
 class TuiSpawnAllowlist(unittest.TestCase):
-    """`tmux load-buffer` and `korapy answer` are the two subprocesses, and nothing else."""
+    """`tmux load-buffer`, `korapy answer` and `korapy snapshot` are the three subprocesses, and nothing else."""
 
     def test_only_tmux_load_buffer_spawns(self):
         # The seam takes its program as a parameter (so the
@@ -39,7 +41,7 @@ class TuiSpawnAllowlist(unittest.TestCase):
         # site and prove both call sites pass the tmux literal.
         for path in rust_sources():
             text = path.read_text(encoding="utf-8")
-            if path.name in ("clipboard.rs", "answer_run.rs"):
+            if path.name in ("clipboard.rs", "answer_run.rs", "snapshot_run.rs"):
                 self.assertEqual(
                     text.count("Command::new("),
                     1,
@@ -67,6 +69,57 @@ class TuiSpawnAllowlist(unittest.TestCase):
             answer.count('run_korapy("korapy",'),
             2,
             "both answer seam call sites (answer, nudge) pass the korapy literal",
+        )
+        snapshot = (SRC / "snapshot_run.rs").read_text(encoding="utf-8")
+        self.assertEqual(
+            snapshot.count('run_direct_fetch_from("korapy")'),
+            1,
+            "the one snapshot seam call site passes the korapy literal",
+        )
+
+    def test_snapshot_argv_is_exact_and_shell_free(self):
+        text = (SRC / "snapshot_run.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            ".args(snapshot_argv())",
+            text,
+            "the snapshot seam runs exactly `korapy snapshot --json` through the one argv helper",
+        )
+        for shell in ('"sh"', '"bash"', '"-c"', "shell("):
+            self.assertNotIn(
+                shell,
+                text,
+                f"the snapshot seam never builds a shell string ({shell})",
+            )
+
+    def test_the_snapshot_child_stdin_closes_and_its_exit_is_read(self):
+        # Unlike the answer seam (which pipes stdin, then takes and
+        # closes it), the snapshot seam never opens stdin at all:
+        # `Stdio::null()` closes it from the start.
+        text = (SRC / "snapshot_run.rs").read_text(encoding="utf-8")
+        for snippet in (
+            "Stdio::piped()",
+            ".stdin(Stdio::null())",
+            ".wait()",
+            "try_wait()",
+            ".kill()",
+        ):
+            self.assertIn(
+                snippet,
+                text,
+                f"the snapshot seam closes stdin and reads the exit on a bounded wait ({snippet})",
+            )
+
+    def test_the_fleet_poll_reads_direct_never_the_api_snapshot(self):
+        main = (SRC / "main.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            "snapshot_run",
+            main,
+            "the fetch worker reads the fleet through the snapshot seam",
+        )
+        self.assertNotIn(
+            "client.snapshot",
+            main,
+            "the fetch worker never polls the API snapshot route for the fleet",
         )
 
     def test_load_buffer_argv_is_exact_and_shell_free(self):
@@ -107,6 +160,7 @@ class TuiSpawnAllowlist(unittest.TestCase):
         for name, runner, fed in (
             ("clipboard.rs", "pub fn run_tmux(", "tmux"),
             ("answer_run.rs", "pub fn run_korapy(", "korapy"),
+            ("snapshot_run.rs", "pub fn run_snapshot(", "korapy"),
         ):
             text = (SRC / name).read_text(encoding="utf-8")
             stripped = text.replace("Command::new(program)", "ALLOWLISTED_SPAWN", 1)
@@ -118,13 +172,13 @@ class TuiSpawnAllowlist(unittest.TestCase):
             self.assertNotIn(
                 runner,
                 text,
-                f"the {name} seam runner stays private: only the two {fed}-fed wrappers reach it",
+                f"the {name} seam runner stays private: only {fed}-fed wrappers reach it",
             )
 
     def test_no_other_spawn_api_reaches_a_process(self):
         for path in rust_sources():
             text = path.read_text(encoding="utf-8")
-            if path.name in ("clipboard.rs", "answer_run.rs"):
+            if path.name in ("clipboard.rs", "answer_run.rs", "snapshot_run.rs"):
                 # The allowed spawns, already pinned to their
                 # program parameters and argv above, leave the
                 # scan: anything else built on process::Command

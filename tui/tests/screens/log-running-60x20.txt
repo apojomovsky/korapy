@@ -16,5 +16,5 @@ p┃Sync the board twice (repo-a#41)                        ┃
 │┃Worker running  ~22:42:16  1m                           ┃│
 ├┃● now  running the checks, started by loop              ┃┤
 │┃↓ 14 more lines                                         ┃│
-└┗ Enter open agent  y yank  Esc back  q close  ? help━━━━┛┘
-q Tab a j/k Enter y za / : r ?
+q┗ Enter open agent  y yank  Esc back  q close  ? help━━━━┛
+host-1  data as of 22:43:56, 3 s ago | mouse off
