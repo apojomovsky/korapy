@@ -8,7 +8,7 @@ import unittest
 from importlib import resources
 from pathlib import Path
 
-from korapy import addedlines
+from korapy import addedlines, rangescan
 
 HOOKS = Path(__file__).resolve().parent.parent / ".githooks"
 
@@ -484,6 +484,39 @@ class PrePush(Repo):
         self.assertIn("refusing", r.stderr)
 
 
+class RefsFile(Repo):
+    """The hook reads the pushed refs back from a file: a lost write is no pass."""
+
+    hooks = ("pre-push",)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes a read-only file")
+    def test_a_refs_file_that_cannot_be_written_refuses_the_push(self):
+        root = Path(self.tmp.name)
+        saved = root / "saved"
+        saved.touch(mode=0o444)
+        shims = root / "shims"
+        shims.mkdir()
+        (shims / "mktemp").write_text(f"#!/bin/sh\necho '{saved}'\n")
+        (shims / "mktemp").chmod(0o755)
+        src = Path(__file__).resolve().parent.parent / "src"
+        env = dict(
+            self.env,
+            PATH=f"{shims}{os.pathsep}{self.env['PATH']}",
+            PYTHONPATH=str(src),
+            KORAPY_CACHE=str(root / "cache"),
+        )
+        remote = root / "remote.git"
+        git(self.repo, "init", "-q", "--bare", str(remote), env=self.env)
+        self.assertEqual(self.commit("write to jane@" + "private.example").returncode, 0)
+        r = git(self.repo, "push", "-q", str(remote), "master", env=env)
+        self.assertNotEqual(r.returncode, 0, "the push went through")
+        self.assertIn("pre-push: cannot save the pushed refs", r.stderr)
+
+    def test_the_hook_names_the_base_the_scan_names(self):
+        text = (HOOKS / "pre-push").read_text()
+        self.assertIn(f'git merge-base "$to" {rangescan.BASE} ', text)
+
+
 class SharedProof(PrePush):
     """The pre-push hook reuses the one shared proof for the same tree.
 
@@ -519,6 +552,15 @@ class SharedProof(PrePush):
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("green proof", r.stdout + r.stderr)
+
+    def test_a_fresh_proof_does_not_skip_the_range_scan(self):
+        # The proof is about a tree; the scan is about the commits.
+        self.commit("chore: \u2014", name="h")
+        self.commit("chore: clean", name="h")
+        self.write_stamp()
+        r = self.push("origin", "master")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("h:1: em-dash", r.stderr)
 
     def test_a_pinned_proof_skips_the_suite(self):
         self.commit("chore: three", name="h")
@@ -612,6 +654,92 @@ class SharedProof(PrePush):
         r = self.push("origin", "master")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("green proof", r.stdout + r.stderr)
+
+
+class UnhookedCommits(PreCommitRepo):
+    """Git commands that commit without `pre-commit`: the push is refused."""
+
+    hooks = ("pre-commit", "pre-push")
+
+    LINES = (
+        ("conflict-marker", "<" * 7 + " ours\n"),
+        ("personal-data", "write to jane@" + "private.example\n"),
+    )
+
+    def setUp(self):
+        super().setUp()
+        cache = Path(self.tmp.name) / "cache"
+        cache.mkdir()
+        self.env = dict(self.env, KORAPY_CACHE=str(cache), GIT_EDITOR="true")
+        remote = Path(self.tmp.name) / "remote.git"
+        self.run_git("init", "-q", "--bare", str(remote))
+        self.run_git("remote", "add", "origin", str(remote))
+        self.write("a.md", "base\n")
+        self.run_git("push", "-q", "origin", "master")
+
+    def run_git(self, *args):
+        result = git(self.repo, *args, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def write(self, name, text, *options):
+        self.stage(name, text)
+        self.run_git("commit", "-q", "-m", "chore: x", *options)
+
+    def rebase_continue(self, text):
+        self.run_git("checkout", "-q", "-B", "side", "origin/master")
+        self.write("a.md", "side\n")
+        self.run_git("checkout", "-q", "topic")
+        self.write("a.md", "topic\n")
+        self.assertNotEqual(git(self.repo, "rebase", "side", env=self.env).returncode, 0)
+        self.stage("a.md", text)
+        self.run_git("rebase", "--continue")
+
+    def rebase_edit(self, text):
+        self.write("a.md", "topic\n")
+        env = dict(self.env, GIT_SEQUENCE_EDITOR="sed -i s/^pick/edit/")
+        stopped = git(self.repo, "rebase", "-i", "HEAD~1", env=env)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.stage("a.md", text)
+        self.run_git("rebase", "--continue")
+
+    def side_commit(self, text):
+        self.run_git("checkout", "-q", "-B", "side", "origin/master")
+        self.write("b.md", text, "--no-verify")
+        self.run_git("checkout", "-q", "topic")
+        self.write("c.md", "topic\n")
+
+    def am(self, text):
+        self.side_commit(text)
+        patch = Path(self.tmp.name) / "patch"
+        patch.write_text(self.run_git("format-patch", "-1", "--stdout", "side"))
+        self.run_git("am", "-q", str(patch))
+
+    def cherry_pick(self, text):
+        self.side_commit(text)
+        self.run_git("cherry-pick", "side")
+
+    def merge(self, text):
+        self.side_commit(text)
+        self.run_git("merge", "-q", "--no-edit", "side")
+
+    def test_each_command_is_refused_at_the_push(self):
+        commands = (self.rebase_continue, self.rebase_edit, self.am, self.cherry_pick, self.merge)
+        for command in commands:
+            for rule, text in self.LINES:
+                with self.subTest(command=command.__name__, rule=rule):
+                    self.run_git("checkout", "-q", "-B", "topic", "origin/master")
+                    command(text)
+                    target = f"topic:refs/heads/{command.__name__}-{rule}"
+                    result = git(self.repo, "push", "-q", "origin", target, env=self.env)
+                    self.assertNotEqual(result.returncode, 0, "the push went through")
+                    self.assertRegex(result.stderr, rf"pre-push: commit \w+: [ab]\.md:1: {rule}")
+                    self.assertEqual(self.run_git("ls-remote", "origin", target[6:]), "")
+
+    def test_a_clean_merge_is_pushed(self):
+        self.run_git("checkout", "-q", "-B", "topic", "origin/master")
+        self.merge("clean\n")
+        self.run_git("push", "-q", "origin", "topic")
 
 
 class SubsetPush(PrePush):

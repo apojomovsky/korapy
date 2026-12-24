@@ -158,14 +158,14 @@ class Tree(TicketWorktree):
         self.commit(self.tree, "docs: add a line", name="g", text="one — two\n")
         code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line", err)
+        self.assertIn("g:1: em-dash", err)
 
     def test_an_em_dash_after_any_line_separator_is_refused(self):
         for number, char in enumerate(NOT_NEWLINES):
             text = f"one{char}\u2014 two\n"
             self.commit(self.tree, "docs: add a line", name=f"g{number}", text=text)
         _, err = self.takeoff()
-        self.assertEqual(err.count("em-dash in an added line"), len(NOT_NEWLINES), err)
+        self.assertEqual(err.count("branch diff: "), len(NOT_NEWLINES), err)
 
     def test_an_em_dash_on_a_line_that_starts_with_plus_plus_is_refused(self):
         self.commit(self.tree, "docs: add a line", name="g h", text="one\n++ \u2014 two\n")
@@ -174,7 +174,7 @@ class Tree(TicketWorktree):
             with self.subTest(color=color):
                 code, err = self.takeoff()
                 self.assertEqual(code, 1)
-                self.assertIn("em-dash in an added line at g h:2: '++ ", err)
+                self.assertIn(": g h:2: em-dash", err)
 
     def test_a_textconv_driver_hides_no_em_dash(self):
         self.run_git(self.tree, "config", "diff.conv.textconv", "true")
@@ -182,7 +182,7 @@ class Tree(TicketWorktree):
         self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
         code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line at g.md:1: ", err)
+        self.assertIn(": g.md:1: em-dash", err)
 
     def test_an_em_dash_counts_in_binary_looking_text_not_in_a_blob(self):
         (self.tree / "a.png").write_bytes(b"\x89PNG\x00\xff\n" + "\u2014\n".encode())
@@ -192,28 +192,75 @@ class Tree(TicketWorktree):
         self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
         code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line at g.md:1: ", err)
+        self.assertIn(": g.md:1: em-dash", err)
+
+    def test_a_line_a_later_commit_removes_is_refused(self):
+        lines = {
+            "conflict-marker": "<" * 7 + " ours\n",
+            "personal-data": "write to jane@" + "private.example\n",
+        }
+        for text in lines.values():
+            self.commit(self.tree, "docs: add a line", name="g.md", text=text)
+        self.commit(self.tree, "docs: remove it", name="g.md", text="clean\n")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        for rule in lines:
+            self.assertRegex(err, rf"pre-pr-check: commit \w+: g\.md:1: {rule}")
+        self.assertNotIn("branch diff", err)
+        self.assertIn("a later commit does not remove the line from the branch history", err)
+        self.assertIn("already pushed, tell the maintainer", err)
+        self.assertNotIn("remove the line in a new commit", err)
+
+    def test_a_line_a_merge_brings_back_is_refused(self):
+        self.commit(
+            self.main, "docs: slip", name="g.md", text="write to jane@" + "private.example\n"
+        )
+        self.run_git(self.main, "push", "-q", "origin", "master")
+        self.run_git(self.tree, "merge", "-q", "--ff-only", "origin/master")
+        self.commit(self.tree, "docs: topic", name="h.md")
+        self.commit(self.main, "docs: fix it", name="g.md", text="clean\n")
+        self.run_git(self.main, "push", "-q", "origin", "master")
+        self.run_git(self.tree, "merge", "-q", "--no-commit", "--no-ff", "origin/master")
+        self.run_git(self.tree, "checkout", "-q", "HEAD", "--", "g.md")
+        self.run_git(self.tree, "commit", "-q", "-m", "Merge branch 'master'")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertIn("branch diff: g.md:1: personal-data", err)
+        self.assertNotIn("pre-pr-check: commit ", err)
+        self.assertIn("remove the line in a new commit", err)
+        self.assertNotIn("a later commit does not remove", err)
+        self.commit(self.tree, "docs: remove it", name="g.md", text="clean\n")
+        self.assertEqual(self.takeoff(), (0, ""))
+
+    def test_a_tag_named_like_the_base_hides_no_commit(self):
+        self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
+        self.run_git(self.tree, "tag", "origin/master")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertRegex(err, r"commit \w+: g\.md:1: em-dash")
 
     def test_a_diff_from_git_is_read_at_the_seam(self):
         real = check.gitrun.run
 
         def fake(args, cwd=None, **kwargs):
-            if args[0] == "diff":
+            if "diff" in args:
                 diff = "+++ b/g\n@@ -0,0 +3 @@\n+++ \u2014\n"
                 return subprocess.CompletedProcess(args, 0, diff, "")
             return real(args, cwd, **kwargs)
 
+        self.commit(self.tree, "feat(x): add the thing", name="g")
         with mock.patch.object(check.gitrun, "run", fake):
             code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line at g:3: ", err)
+        self.assertIn(": g:3: em-dash", err)
 
     def test_a_failed_git_read_is_exit_4_not_clean(self):
         real = check.gitrun.run
-        for read in ("log", "diff"):
+        self.commit(self.tree, "feat(x): add the thing", name="g")
+        for read in ("log", "rev-list", "diff"):
 
             def broken(args, cwd=None, *, failing=read, **kwargs):
-                if args[0] == failing:
+                if failing in args:
                     return subprocess.CompletedProcess(args, 128, "", "fatal: broken\nhint: x\n")
                 return real(args, cwd, **kwargs)
 
@@ -233,7 +280,7 @@ class Tree(TicketWorktree):
         self.assertIn("pre-pr-check: cannot diff: fatal: broken\n", err)
 
     def test_an_unresolved_base_still_names_its_fix(self):
-        with mock.patch.object(check, "BASE", "origin/none"):
+        with mock.patch.multiple(check, BASE="origin/none", BASE_NAME="origin/none"):
             code, err = self.takeoff()
         self.assertEqual(code, 1, err)
         self.assertIn("origin/none does not resolve: git fetch origin", err)

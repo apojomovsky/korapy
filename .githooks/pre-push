@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# pre-push: refuse force pushes and remote deletes, then run the type
-# check plus the tests the push touches.
+# pre-push: refuse force pushes and remote deletes, scan the lines of every
+# pushed commit, then run the type check plus the tests the push touches.
 #
 # A push is a force when the remote ref is not an ancestor of what is pushed:
 # it drops the branch tip for every other agent and clone. A rewrite needs the
@@ -8,7 +8,11 @@
 #   KORAPY_FORCE_PUSH_APPROVED=1 git push --force-with-lease
 # New branches always pass. Install with: make setup-hooks
 #
-# After the guard, one resolver decides the gate: `push.hook_decision()` in
+# After the guard, `rangescan.pre_push()` applies the pre-commit line rules
+# to every pushed commit. No proof skips it: a proof is about a tree, and a
+# line that a later commit removed is only in the history.
+#
+# Then one resolver decides the gate: `push.hook_decision()` in
 # src/korapy/push.py skips only on the shared proof for the identical clean
 # tree (the same `checkstamp` proof `make check` writes, covering the pinned
 # interpreter or the matrix as a superset). A full run goes through the
@@ -35,7 +39,10 @@ trap 'rm -f "$pushed_refs"' EXIT
 zero=0000000000000000000000000000000000000000
 while read -r local_ref local_oid remote_ref remote_oid; do
   [ -z "${local_ref:-}" ] && continue
-  printf '%s %s %s %s\n' "$local_ref" "$local_oid" "$remote_ref" "$remote_oid" >>"$pushed_refs"
+  printf '%s %s %s %s\n' "$local_ref" "$local_oid" "$remote_ref" "$remote_oid" >>"$pushed_refs" || {
+    echo "pre-push: cannot save the pushed refs, refusing the push" >&2
+    exit 1
+  }
   [ "$remote_oid" = "$zero" ] && continue
   if [ "$local_oid" = "$zero" ] || ! git merge-base --is-ancestor "$remote_oid" "$local_oid" 2>/dev/null; then
     if [ "${KORAPY_FORCE_PUSH_APPROVED:-}" != 1 ]; then
@@ -45,6 +52,11 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     echo "pre-push: force push of $remote_ref approved (KORAPY_FORCE_PUSH_APPROVED=1)"
   fi
 done
+
+uv run --locked --quiet python -c 'import sys; from korapy import rangescan; sys.exit(rangescan.pre_push(sys.argv[1]))' "$pushed_refs" || {
+    echo "pre-push: line scan refused the push (see lines above)" >&2
+    exit 1
+}
 
 # Suite skip: one resolver decides, `push.hook_decision()` in
 # src/korapy/push.py, with the tree and the clock injected and every
@@ -75,7 +87,7 @@ while read -r local_ref local_oid remote_ref remote_oid; do
   from="$remote_oid"
   to="$local_oid"
   if [ "$from" = "$zero" ]; then
-    base="$(git merge-base "$to" origin/master 2>/dev/null)" || base=""
+    base="$(git merge-base "$to" refs/remotes/origin/master 2>/dev/null)" || base=""
     if [ -n "$base" ]; then from="$base"; else from="$empty_tree"; fi
   fi
   if [ "$to" = "$zero" ]; then to="$empty_tree"; fi

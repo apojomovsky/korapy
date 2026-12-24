@@ -9,7 +9,9 @@ Blocking checks (exit 1, with a fix line each):
   - the tree is a worktree under `.worktrees/`, on a `<type>/<n>-<slug>` branch
   - the tree is clean, and not behind `origin/master`
   - every commit since `origin/master` passes the commit-msg rules
-  - no added line of a text file carries an em-dash
+  - no commit since `origin/master` adds a line the pre-commit scan refuses
+    (em-dash, conflict marker, personal data, bare ignore), and neither does
+    the branch as a whole, so a merge brings back no line that master removed
   - the PR body has real newlines, links the branch's ticket with
     `Closes #N` or `Refs #N`, and has a non-empty `## Review` section
   - with --test, the suite passes, or a fresh matrix stamp proves
@@ -31,11 +33,12 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import addedlines, checkstamp, gitrun, lane, shipgate
+from korapy import checkstamp, gitrun, lane, rangescan, shipgate
 
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
-BASE = "origin/master"
+BASE = rangescan.BASE
+BASE_NAME = BASE.removeprefix("refs/remotes/")
 BRANCH_RE = re.compile(r"^[a-z]+/(\d+)-[\w.-]+$")
 LINK_RE = re.compile(r"\b(?:closes|fixes|resolves|refs)\s+#(\d+)\b", re.IGNORECASE)
 CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
@@ -71,29 +74,30 @@ def check_tree(cwd):
     if git(["status", "--porcelain"], cwd).stdout.strip():
         found.append("uncommitted changes: commit or stash them")
     if git(["rev-parse", "--verify", "--quiet", BASE], cwd).returncode != 0:
-        found.append(f"{BASE} does not resolve: git fetch origin")
+        found.append(f"{BASE_NAME} does not resolve: git fetch origin")
         return found, branch
     behind = git(["rev-list", "--count", f"HEAD..{BASE}"], cwd).stdout.strip()
     if behind not in ("", "0"):
-        found.append(f"{behind} commit(s) behind {BASE}: git merge {BASE}")
+        found.append(f"{behind} commit(s) behind {BASE_NAME}: git merge {BASE_NAME}")
     return found, branch
 
 
 def check_commits(cwd, rules):
     found = []
-    commits = ["log", "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
-    log = gitrun.read(gitrun.run, commits, cwd, f"cannot list {BASE}..HEAD")
+    listing = ["log", "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
+    log = gitrun.read(gitrun.run, listing, cwd, f"cannot list {BASE}..HEAD")
     for entry in filter(str.strip, log.split("\x01")):
         sha, _, message = entry.strip().partition("\x00")
         merge = len(git(["rev-list", "--parents", "-n1", sha], cwd).stdout.split()) > 2
         for problem in rules.problems(message, merge):
             found.append(f"commit {sha[:7]}: {problem}")
-    in_range = [*addedlines.DIFF_ARGV, f"{BASE}...HEAD"]
-    diff = gitrun.read(gitrun.run, in_range, cwd, f"cannot diff {BASE}...HEAD")
-    for added in addedlines.text_lines(diff):
-        if EM_DASH in added.text:
-            excerpt = added.text[:79].strip()
-            found.append(f"em-dash in an added line at {added.where}: {excerpt!r}")
+    commits = rangescan.scan(["HEAD"], [BASE], cwd, git=gitrun.run)
+    net = rangescan.scan_net("HEAD", BASE, cwd, git=gitrun.run)
+    found += commits + net
+    if commits:
+        found.append(rangescan.HINT)
+    elif net:
+        found.append(rangescan.NET_HINT)
     return found
 
 
