@@ -1081,9 +1081,9 @@ def static_pass_context():
 def isolated_host_config():
     """An empty host config, so resolver snapshot reads stay in the test.
 
-    `why` fakes its own settings load, but the one resolver reads the
-    host and project tables from disk: point the host read at a temp
-    dir so no test ever opens the real home config.
+    The one resolver reads the host and project tables from disk:
+    point the host read at a temp dir so no test ever opens the real
+    home config.
     """
     with tempfile.TemporaryDirectory(prefix="korapy-why-host-") as config_dir:
         env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
@@ -1131,7 +1131,7 @@ class BackfillLineTest(unittest.TestCase):
         )
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
             static_pass_context(),
         ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
@@ -1145,7 +1145,7 @@ class BackfillLineTest(unittest.TestCase):
         )
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
             static_pass_context(),
         ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
@@ -1162,7 +1162,7 @@ class BackfillLineTest(unittest.TestCase):
         )
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
             static_pass_context(),
         ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
@@ -1176,7 +1176,7 @@ class BackfillLineTest(unittest.TestCase):
         )
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
         ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
@@ -1189,7 +1189,7 @@ class BackfillLineTest(unittest.TestCase):
         )
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_off()),
+            mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_off()),
         ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
@@ -1204,13 +1204,13 @@ class BackfillLineTest(unittest.TestCase):
         )
         seen = {}
 
-        def fake_load(**kwargs):
-            seen.update(kwargs)
+        def fake_load(root):
+            seen["root"] = root
             return host_backfill_on()
 
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", fake_load),
+            mock.patch.object(why.backfill, "load_settings", fake_load),
             static_pass_context(),
         ):
             line = why._production_backfill(
@@ -1233,20 +1233,51 @@ class BackfillLineTest(unittest.TestCase):
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
 
-        def fake_load(**kwargs):
-            if kwargs.get("root") == ops:
+        def fake_load(root):
+            if root == ops:
                 return ops_backfill_on()
             return host_backfill_off()
 
         with (
             isolated_host_config(),
-            mock.patch.object(why.settings, "load", fake_load),
+            mock.patch.object(why.backfill, "load_settings", fake_load),
             static_pass_context(),
         ):
             line = why._production_backfill(
                 backfill_setup(store, root=ops), ["owner/app"], 13, None
             )
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_project_config_and_hold_label_share_one_read_per_file(self):
+        """A save after the read cannot mix a new label with an old config."""
+        tables = [
+            {"drive": {"backfill": {"enabled": True}}, "board": {"hold_label": "parked"}},
+            {"board": {"hold_label": "later"}},
+        ]
+        reads = []
+
+        def racing(root):
+            reads.append(root)
+            return tables[min(len(reads), len(tables)) - 1]
+
+        host_reads = []
+
+        def host(env=None):
+            host_reads.append(env)
+            return {}
+
+        setup = backfill_setup(None, root="/tmp/ops")
+        with (
+            isolated_host_config(),
+            mock.patch.object(settings, "read_project", racing),
+            mock.patch.object(settings, "read_host", host),
+        ):
+            config, label = why._project_backfill_config(setup, "owner/app")
+        self.assertIsNotNone(config)
+        self.assertTrue(config is not None and config.enabled)
+        self.assertEqual(label, "parked")
+        self.assertEqual(reads, ["/tmp/ops"])
+        self.assertEqual(len(host_reads), 1)
 
     def test_project_config_survives_a_concurrent_settings_repair(self):
         """A resolver re-read racing a save reads as no line, never a traceback."""
@@ -1265,7 +1296,7 @@ class BackfillLineTest(unittest.TestCase):
         for problem in problems:
             with (
                 self.subTest(problem=problem),
-                mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+                mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
                 mock.patch.object(why.backfill, "resolve_config", side_effect=problem),
             ):
                 self.assertEqual(why._project_backfill_config(setup, "owner/app"), (None, None))
@@ -1277,7 +1308,7 @@ class BackfillLineTest(unittest.TestCase):
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
         setup = why.Setup(store=store, registered=[], pairs=[], note=None)
-        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
+        with mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()):
             line = why._production_backfill(setup, ["owner/app"], 13, None)
         self.assertIsNone(line)
 
@@ -1458,7 +1489,7 @@ def backfill_context(*, free=3, used=0, branch_ok=None, claimed=None, prefix="",
 def backfill_patched(store, *, context, journal=()):
     full = backfill_full_setup(store)
     patches = [
-        mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+        mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
         mock.patch.object(why.drive, "backfill_ticket_context", lambda **_kw: context),
         mock.patch("korapy.doctor.load_journal_tail", lambda *a, **k: list(journal)),
     ]
@@ -1551,7 +1582,7 @@ class BackfillVerdictTest(unittest.TestCase):
         )
         setup = backfill_full_setup(store)
         patches = [
-            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            mock.patch.object(why.backfill, "load_settings", lambda root: host_backfill_on()),
             mock.patch.object(
                 why.drive,
                 "backfill_ticket_context",

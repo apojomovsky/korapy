@@ -99,6 +99,18 @@ class ResolveLane(unittest.TestCase):
         with self.assertRaises(lane.LaneError):
             lane.resolve_lane("tests", {"lanes.tests": 3, "lanes.wait_s": -1.0})
 
+    def test_the_setting_and_the_flag_share_one_wait_check(self):
+        bad = (float("nan"), float("inf"), float("-inf"), -1, 10**400, True, "5", None)
+        for value in bad:
+            with self.subTest(value=value):
+                with self.assertRaises(lane.LaneError) as direct:
+                    lane.wait_seconds(value, "lanes.wait_s")
+                with self.assertRaises(lane.LaneError) as setting:
+                    lane.resolve_lane("tests", {"lanes.tests": 3, "lanes.wait_s": value})
+                self.assertEqual(str(direct.exception), str(setting.exception))
+        self.assertEqual(lane.wait_seconds(0, "--wait-s"), 0.0)
+        self.assertEqual(lane.wait_seconds(0.5, "--wait-s"), 0.5)
+
 
 class RunInLane(unittest.TestCase):
     def setUp(self):
@@ -201,6 +213,18 @@ class RunInLane(unittest.TestCase):
             self.assertEqual(err.exit_code, 75)
         else:
             self.fail("a full lane past the deadline must raise LaneTimeout")
+
+    def test_the_last_poll_sleeps_only_the_wait_left(self):
+        for wait_s, sleeps in ((0.5, [0.5]), (2.25, [1.0, 1.0, 0.25]), (2.0, [1.0, 1.0])):
+            with self.subTest(wait_s=wait_s):
+                self.clock = Clock()
+                self.flock = FakeFlock()
+                for path in paths("tests", 1, self.env):
+                    self.flock.flock(path)
+                with self.assertRaises(lane.LaneTimeout) as ctx:
+                    self.drive(slots=1, wait_s=wait_s)
+                self.assertEqual(self.clock.sleeps, sleeps)
+                self.assertEqual(ctx.exception.waited_s, wait_s)
 
     def test_a_run_records_its_journal_row(self):
         rows = []
