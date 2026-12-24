@@ -169,20 +169,52 @@ def _canonical(text):
 
 #: The forms a letter with a mark comes in: one character, or a base letter and
 #: a combining mark.
-FORMS = ("NFC", "NFD")
+_FORMS = ("NFC", "NFD")
 
-#: The respellings of a line that hold a non-ASCII term when its own does not.
-_AS_TERM = (_canonical,)
+#: What respells a line in each form, for a pattern.
+_RESPELL = {form: functools.partial(unicodedata.normalize, form) for form in _FORMS}
 
-#: A pattern cannot be respelled, so the line is, in both forms.
-_AS_PATTERN = tuple(functools.partial(unicodedata.normalize, form) for form in FORMS)
+#: Any escape in a pattern, with the parts that name one character in groups.
+_ESCAPE = re.compile(
+    r"\\(?:x(.{2})|u(.{4})|U(.{8})|N\{([^}]+)\}|([0-3][0-7]{2})|.)",
+    re.DOTALL,
+)
 
 
-def names_non_ascii(term):
+def _named_character(escape):
+    """The character an escape in a pattern names, else the escape as it is."""
+    x, u, long, name, octal = escape.groups()
+    if name:
+        return unicodedata.lookup(name)
+    if octal:
+        return chr(int(octal, 8))
+    code = x or u or long
+    return chr(int(code, 16)) if code else escape.group()
+
+
+def _names_non_ascii(term):
     """Whether a rule names a character a legacy encoding could hide."""
     if not term.text.isascii():
         return True
     return term.kind == "pattern" and bool(_NON_ASCII_ESCAPE.search(term.text))
+
+
+def line_forms(term):
+    """The Unicode forms to read a line in for a rule, past the line as written.
+
+    None for an ASCII rule: it hits exactly what is written. A plain term is
+    compared in NFC. A pattern cannot be respelled, so the line takes the form
+    the pattern is written in: in the other one `[^\u00e9]` would match the
+    bare letter of a decomposed `\u00e9`. A pattern that mixes them gets both.
+    The pattern must be one that compiles.
+    """
+    if not _names_non_ascii(term):
+        return ()
+    if term.kind != "pattern":
+        return ("NFC",)
+    written = _ESCAPE.sub(_named_character, term.text)
+    form = "NFD" if any(map(unicodedata.combining, written)) else "NFC"
+    return (form,) if unicodedata.is_normalized(form, written) else _FORMS
 
 
 def may_hide(messages, branch, diff, paths, terms):
@@ -191,7 +223,7 @@ def may_hide(messages, branch, diff, paths, terms):
     So can a NUL: in UTF-16, some characters are bytes that decode to others.
     Only text the scan covers counts, so of the diff only the added lines.
     """
-    if not any(names_non_ascii(term) for term in terms):
+    if not any(_names_non_ascii(term) for term in terms):
         return False
     scanned = [message for _, message in messages]
     scanned.append(branch)
@@ -207,7 +239,7 @@ def _exact_spellings(text):
     UTF-16 spelling counts only when its bytes decode and are too many to be there
     by chance: `may_hide` refuses the rest.
     """
-    spelled = (text, *(unicodedata.normalize(form, text) for form in FORMS))
+    spelled = (text, *(unicodedata.normalize(form, text) for form in _FORMS))
     cased = [form for s in spelled for form in (s, s.lower(), s.upper())]
     utf16 = [gitrun.decode(form.encode(codec)) for form in cased for codec in _UTF16]
     sure = [f for f in utf16 if gitrun.UNDECODABLE not in f and len(f) >= _MIN_UTF16_LEN]
@@ -230,11 +262,10 @@ def _compile(terms, *, binary=False):
     are normal: a binary file, a message as stored."""
     compiled = []
     for term in terms:
-        respellings = ()
-        if names_non_ascii(term):
-            respellings = _AS_PATTERN if term.kind == "pattern" else _AS_TERM
+        respellings = tuple(_canonical for _ in line_forms(term))
         if term.kind == "pattern":
             regex = re.compile(term.text, re.IGNORECASE)
+            respellings = tuple(_RESPELL[form] for form in line_forms(term))
             matcher = functools.partial(_pattern_span, regex=regex)
         elif not term.text.isascii() and binary:
             forms = _exact_spellings(term.text)

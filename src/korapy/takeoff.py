@@ -384,19 +384,18 @@ def _scrub(detail, terms):
     A non-ASCII term is replaced in either Unicode form, as the leak check finds it.
     """
     for term in terms:
-        spelled = [term.text]
-        respelled = leakguard.FORMS if leakguard.names_non_ascii(term) else ()
-        if term.kind != "pattern":
-            spelled += [unicodedata.normalize(form, term.text) for form in respelled]
-            spelled = [re.escape(text) for text in spelled if text]
-        if not spelled:
+        if not term.text:
             continue
+        source = term.text
+        if term.kind != "pattern":
+            spelled = (term.text, unicodedata.normalize("NFC", term.text))
+            source = "|".join(map(re.escape, spelled))
         try:
-            regex = re.compile("|".join(spelled), re.IGNORECASE)
+            regex = re.compile(source, re.IGNORECASE)
         except re.error:
             continue
         detail = regex.sub("[redacted]", detail)
-        for form in respelled:
+        for form in leakguard.line_forms(term):
             other = unicodedata.normalize(form, detail)
             if regex.search(other):
                 detail = regex.sub("[redacted]", other)

@@ -1406,6 +1406,10 @@ class TakeoffCase(unittest.TestCase):
                     with self.subTest(kind=kind, term=form, text=other):
                         self.assertEqual(takeoff._scrub(text, [rule]), "at [redacted] now")
 
+    def test_a_scrubbed_row_keeps_a_letter_the_pattern_excludes(self):
+        rule = leakguard.Term("pattern", "Andr[^\u00e9]", "x")
+        self.assertEqual(takeoff._scrub("at Andr\u00e9 now", [rule]), "at Andr\u00e9 now")
+
     def test_a_base_with_no_common_commit_is_a_usage_error(self):
         self.git("checkout", "-q", "--orphan", "fresh", cwd=self.work)
         self.commit("docs(thing): start over", cwd=self.work)

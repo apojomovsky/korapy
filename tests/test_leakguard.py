@@ -65,6 +65,36 @@ class ScanTest(unittest.TestCase):
                     rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
                     self.assertEqual(len(leakguard.scan(line, rule)), 1)
 
+    def test_a_pattern_does_not_hit_the_letter_it_excludes(self):
+        composed = (
+            ("Andr[^\u00e9]", "Andr\u00e9"),
+            ("caf(?!\u00e9)", "a caf\u00e9"),
+            (r"caf(?!\u00e9)", "a caf\u00e9"),
+            (r"caf(?!\xe9)", "a caf\u00e9"),
+            (r"caf(?!\351)", "a caf\u00e9"),
+            (r"caf(?!\xe9)|\u00fcbe|\U000000fc", "a caf\u00e9"),
+            (r"caf(?!\N{LATIN SMALL LETTER E WITH ACUTE})", "a caf\u00e9"),
+            (r"caf[^\u00e9]|\\u0301", "a caf\u00e9"),
+            ("caf[^\u00e9]|\u9867", "a caf\u00e9"),
+        )
+        for text, line in (
+            *composed,
+            ("cafe(?!\u0301)", "a caf\u00e9"),
+            ("cafe(?!\u0301)", "a cafe\u0301"),
+            (r"cafe(?!\u0301)", "a caf\u00e9"),
+        ):
+            rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
+            with self.subTest(rule=ascii(text), line=ascii(line)):
+                self.assertEqual(leakguard.scan(line, rule), [])
+                self.assertEqual(len(leakguard.scan("Andrew cafes \\u0301", rule)), 1)
+
+    def test_a_pattern_with_a_mark_apart_from_its_letter_matches_either_form(self):
+        for text in ("caf(?:e)\u0301", r"cafe[\u0300-\u036f]", "cafe[\u0301]|\u00fc"):
+            rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
+            for line in ("caf\u00e9", "cafe\u0301"):
+                with self.subTest(rule=ascii(text), line=ascii(line)):
+                    self.assertEqual(len(leakguard.scan(line, rule)), 1)
+
     def test_an_ascii_rule_hits_only_what_is_written(self):
         for kind, text in (("term", "cafe"), ("pattern", "cafe"), ("pattern", "caf[a-z]")):
             rule = terms(leakguard.Term(kind, text, "korapy.toml"))
@@ -173,10 +203,10 @@ class TargetsTest(unittest.TestCase):
 
     def test_a_stored_message_adds_only_what_the_message_does_not_show(self):
         cafe = leakguard.Term("term", "Caf\u00e9", "korapy.toml")
-        messages = [("abc123", "Acme Client\nx")]
-        stored = [("abc123", "Acme Client\nacme client caf\ufffd")]
+        messages = [("abc123", "Acme Client\nx\nAcme Client")]
+        stored = [("abc123", "Acme Client\nacme client caf\ufffd\nAcme Client")]
         found = leakguard.check_messages(messages, terms(TERM, cafe), stored)
-        self.assertEqual([(f.term, f.line) for f in found], [(TERM, 1), (TERM, 2)])
+        self.assertEqual([(f.term, f.line) for f in found], [(TERM, 1), (TERM, 3), (TERM, 2)])
 
     def test_branch_body_and_diff_each_report_their_where(self):
         dashed = leakguard.Term("term", "acme-client", "korapy.toml")
