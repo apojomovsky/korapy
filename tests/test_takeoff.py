@@ -20,7 +20,7 @@ from unittest import mock
 from korapy import heavy, leakcli, leakguard, mergeup, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge
-from tests.test_gitrun import stub_git
+from tests.test_gitrun import NOT_NEWLINES, stub_git
 from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
@@ -1245,6 +1245,18 @@ class TakeoffCase(unittest.TestCase):
                 with mock.patch.object(subprocess, "run", side_effect=failure):
                     with self.assertRaisesRegex(takeoff.TakeoffError, "cannot list main..HEAD"):
                         takeoff._check_leak(self.work, "main", None, [])
+
+    def test_a_term_or_em_dash_after_any_line_separator_fails(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        for char in NOT_NEWLINES:
+            diff = f"+++ b/a\n@@ -0,0 +1,1 @@\n+x{char}\u2014 example-term\n".encode()
+            answers = {"log": b"", "branch": b"work\n", "diff": diff}
+            with self.subTest(char=ascii(char)), stub_git(lambda args: answers[args[0]]):
+                self.assertEqual(
+                    takeoff._check_leak(self.work, "main", None, [term]).status, "fail"
+                )
+                dash = takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
+                self.assertEqual(dash.status, "fail")
 
     def test_a_term_undecodable_bytes_may_hide_is_a_usage_error(self):
         term = leakguard.Term("term", "\u9867\u5ba2", "korapy.toml")

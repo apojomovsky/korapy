@@ -139,7 +139,7 @@ def parse_diff(diff_text, syntax, file_lines=None):
             runs.append((start, current))
         start, current = 0, []
 
-    for line in diff_text.splitlines():
+    for line in gitrun.lines(diff_text):
         if line.startswith("@@"):
             flush()
             match = _HUNK.match(line)
@@ -232,11 +232,11 @@ _git = gitrun.run
 
 
 def _read_lines(path, cwd=None):
-    """File content as lines, or None when it is unreadable."""
+    """File content as the lines git counts, or None when it is unreadable."""
     full = os.path.join(cwd, path) if cwd else path
     try:
-        with open(full, encoding="utf-8", errors="replace") as handle:
-            return handle.read().splitlines()
+        with open(full, encoding="utf-8", errors="replace", newline="") as handle:
+            return gitrun.lines(handle.read())
     except OSError:
         return None
 

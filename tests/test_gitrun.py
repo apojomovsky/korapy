@@ -26,6 +26,10 @@ RAISING = {
     "prose": prose._git,
     "leakcli": inspect.signature(leakcli.collect).parameters["git"].default,
 }
+#: Every character but the newline that ends a line for `str.splitlines` or for
+#: text-mode reads. Each is content to git, so each is content to a gate.
+NOT_NEWLINES = "\x0b\x0c\r\x1c\x1d\x1e\x1f\x85\u2028\u2029"
+
 LOOKUPS = {"gitrun.run_or_none": gitrun.run_or_none, "syncli": syncli.git}
 
 FAILURES = (
@@ -40,8 +44,8 @@ def stub_git(answer):
     """Patch `subprocess.run` with a git whose output is bytes.
 
     `answer(args)` returns stdout bytes or a `(code, stdout, stderr)` triple,
-    or an exception to raise. The bytes are decoded the way the caller asked
-    `subprocess.run` to, so a strict caller fails here as it does on a host.
+    or an exception to raise. A caller that asks `subprocess.run` for text gets
+    what a host gives it: decoded by its rule, every CR turned into a newline.
     """
 
     def fake(cmd, **kwargs):
@@ -49,24 +53,27 @@ def stub_git(answer):
         if isinstance(got, BaseException):
             raise got
         code, out, err = got if isinstance(got, tuple) else (0, got, b"")
-        rule = (kwargs.get("encoding") or "utf-8", kwargs.get("errors") or "strict")
-        return subprocess.CompletedProcess(cmd, code, out.decode(*rule), err.decode(*rule))
+        if kwargs.get("text") or kwargs.get("encoding") or kwargs.get("errors"):
+            rule = (kwargs.get("encoding") or "utf-8", kwargs.get("errors") or "strict")
+            out, err = (
+                raw.decode(*rule).replace("\r\n", "\n").replace("\r", "\n") for raw in (out, err)
+            )
+        return subprocess.CompletedProcess(cmd, code, out, err)
 
     return mock.patch.object(subprocess, "run", side_effect=fake)
 
 
 class GitRunTest(unittest.TestCase):
     def check_call(self, seam, timeout):
-        done = subprocess.CompletedProcess(["git"], 128, "", "fatal")
+        done = subprocess.CompletedProcess(["git"], 128, b"", b"fatal")
         with mock.patch.dict(os.environ, ENV, clear=True):
             with mock.patch.object(subprocess, "run", return_value=done) as run:
-                self.assertIs(seam(["log", "-1"], "/work"), done)
+                proc = seam(["log", "-1"], "/work")
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (128, "", "fatal"))
         run.assert_called_once_with(
             ["git", "log", "-1"],
             cwd="/work",
             capture_output=True,
-            encoding="utf-8",
-            errors="replace",
             env=SCRUBBED,
             timeout=timeout,
         )
@@ -105,6 +112,29 @@ class GitRunTest(unittest.TestCase):
                 with stub_git(lambda args: (1, b"caf\xe9 ok\n", b"b\xe9d\n")):
                     proc = seam(["log"], "/work")
                 self.assertEqual((proc.stdout, proc.stderr), ("caf\ufffd ok\n", "b\ufffdd\n"))
+
+    def test_every_seam_keeps_each_character_git_printed(self):
+        text = f"a{NOT_NEWLINES}b\r\nc\n"
+        for name, seam in (RAISING | LOOKUPS).items():
+            with self.subTest(seam=name):
+                with stub_git(lambda args: text.encode()):
+                    self.assertEqual(seam(["log"], "/work").stdout, text)
+
+
+class LinesTest(unittest.TestCase):
+    def test_only_a_newline_ends_a_line(self):
+        for char in NOT_NEWLINES:
+            with self.subTest(char=ascii(char)):
+                self.assertEqual(gitrun.lines(f"a{char}b\nc"), [f"a{char}b", "c"])
+
+    def test_the_cr_of_a_crlf_is_not_part_of_the_line(self):
+        self.assertEqual(gitrun.lines("a\r\nb\r\n\r\nc\r"), ["a", "b", "", "c"])
+
+    def test_a_final_newline_opens_no_line(self):
+        self.assertEqual(gitrun.lines(""), [])
+        self.assertEqual(gitrun.lines("\n"), [""])
+        self.assertEqual(gitrun.lines("a\n"), ["a"])
+        self.assertEqual(gitrun.lines("a\n\n"), ["a", ""])
 
 
 class ReadTest(unittest.TestCase):

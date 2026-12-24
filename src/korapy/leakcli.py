@@ -33,18 +33,18 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     """
     log = gitrun.read(
         git,
-        ["log", "--format=format:%H%x00%B%x1e", f"{base}..HEAD"],
+        ["log", "-z", "--format=tformat:%H%x00%B", f"{base}..HEAD"],
         cwd,
         f"cannot list {base}..HEAD",
         CollectError,
     )
-    messages = []
-    for record in log.split("\x1e"):
-        record = record.strip("\n")
-        if not record.strip():
-            continue
-        sha, _, message = record.partition("\x00")
-        messages.append((sha, message.strip("\n")))
+    # NUL is the one character a message cannot hold, so it alone separates.
+    fields = log.split("\x00")
+    if fields.pop() or len(fields) % 2:
+        raise CollectError(f"cannot list {base}..HEAD: unexpected git log output")
+    messages = [
+        (sha, message.strip("\n")) for sha, message in zip(fields[::2], fields[1::2], strict=True)
+    ]
     branch = gitrun.read(
         git, ["branch", "--show-current"], cwd, "cannot read the branch name", CollectError
     ).strip()
@@ -58,7 +58,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     body = None
     if body_file is not None:
         try:
-            with open(body_file, encoding="utf-8") as handle:
+            with open(body_file, encoding="utf-8", newline="") as handle:
                 body = handle.read()
         except (OSError, UnicodeDecodeError) as err:
             reason = getattr(err, "strerror", None) or str(err)

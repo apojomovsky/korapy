@@ -33,22 +33,38 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S):
 
     The one decoding rule: UTF-8 on every host, and `UNDECODABLE` for bytes
     that are not. Decoding never raises, and every line and all the ASCII text
-    survive for a scan. Several bad bytes may become one `UNDECODABLE`, and a
-    path holding it may not name the real file. The result encodes as UTF-8
-    (surrogate escapes would not); printing it to an ASCII stdout still raises.
+    survive for a scan, a CR included (text mode would turn it into a newline):
+    split the output with `lines`. Several bad bytes may become one
+    `UNDECODABLE`, and a path holding it may not name the real file. The result
+    encodes as UTF-8 (surrogate escapes would not); printing it to an ASCII
+    stdout still raises.
 
     Raises `OSError` when git cannot start and
     `subprocess.TimeoutExpired` when it hangs.
     """
-    return subprocess.run(
+    proc = subprocess.run(
         ["git", *args],
         cwd=cwd,
         capture_output=True,
-        encoding="utf-8",
-        errors="replace",
         env=clean_env(),
         timeout=timeout,
     )
+    out, err = (raw.decode("utf-8", "replace") for raw in (proc.stdout, proc.stderr))
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def lines(text):
+    """The lines of `text` as git counts them: only a newline ends one.
+
+    The one splitter for text a gate scans. `str.splitlines` also breaks at a
+    form feed, a lone CR, U+2028 and others, which are content to git: the
+    rest of an added line would lose its `+` and go unscanned. The CR of a
+    CRLF ending is dropped, so a match at the end of the line still works.
+    """
+    found = text.split("\n")
+    if not found[-1]:
+        found.pop()
+    return [line.rstrip("\r") for line in found]
 
 
 def run_or_none(args, cwd=None, *, timeout=LOOKUP_TIMEOUT_S):

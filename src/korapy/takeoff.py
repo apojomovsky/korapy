@@ -43,6 +43,7 @@ from typing import NamedTuple
 from korapy import (
     detect,
     gitenv,
+    gitrun,
     heavy,
     leakcli,
     mergeup,
@@ -186,14 +187,7 @@ def production_run_cmd(cmd, cwd, timeout=None):
 def _git(args, cwd):
     """A local git call: a CompletedProcess; a missing git fails closed."""
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=gitenv.clean_env(),
-            timeout=worktrees.GIT_TIMEOUT_S,
-        )
+        return gitrun.run(args, cwd, timeout=worktrees.GIT_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as err:
         raise TakeoffError(f"cannot run git in {cwd}: {err}") from None
 
@@ -438,7 +432,7 @@ def _added_lines_with(base, toplevel, needle):
         raise TakeoffError(f"cannot diff {base}...HEAD: {(diff.stderr or '').strip()}")
     return [
         line[1:80].strip()
-        for line in diff.stdout.splitlines()
+        for line in gitrun.lines(diff.stdout)
         if line.startswith("+") and not line.startswith("+++") and needle in line
     ]
 

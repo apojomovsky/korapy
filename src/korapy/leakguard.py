@@ -129,8 +129,11 @@ def _with_builtins(configured, ops_root, *, host, home, ops_name):
 
 
 def _excerpt(line):
-    """The matching line, stripped and cut to EXCERPT_LEN characters."""
-    return line.strip()[:EXCERPT_LEN]
+    """The matching line, stripped and cut to EXCERPT_LEN characters.
+
+    A line separator inside it prints as a space: a report line stays whole.
+    """
+    return " ".join(line.splitlines()).strip()[:EXCERPT_LEN]
 
 
 def _undecodable_spelling(lowered):
@@ -200,7 +203,7 @@ def scan(text, terms):
     """The first hit of each term on each line of `text` (pure)."""
     compiled = _compile(terms)
     found = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(gitrun.lines(text), 1):
         for term, start in _line_matches(line, compiled):
             found.append(Match(term, number, start + 1, _excerpt(line)))
     return found
@@ -263,7 +266,7 @@ def _added_lines(unified):
     path = None
     lineno = 0
     in_hunk = False
-    for raw in unified.splitlines():
+    for raw in gitrun.lines(unified):
         if raw.startswith("diff --git "):
             in_hunk = False
             path = None

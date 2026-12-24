@@ -3,6 +3,7 @@
 import unittest
 
 from korapy import staged
+from tests.test_gitrun import NOT_NEWLINES
 
 
 class PythonFiles(unittest.TestCase):
@@ -148,6 +149,21 @@ index 111..222 100644
         self.assertEqual(found[0].path, "src/korapy/push.py")
         self.assertEqual(found[0].line, 1)
         self.assertEqual(found[0].rule, staged.RULE_PERSONAL)
+
+    def test_an_added_line_is_scanned_to_its_newline(self):
+        for char in NOT_NEWLINES:
+            for text, rule in (
+                (HIT, staged.RULE_PERSONAL),
+                ("\u2014", staged.RULE_EM_DASH),
+            ):
+                diff = f"+++ b/f\n@@ -0,0 +1,2 @@\n+x{char}y\n+x{char}{text}\n"
+                with self.subTest(char=ascii(char), rule=rule):
+                    (found,) = staged.scan_diff(diff)
+                    self.assertEqual((found.path, found.line, found.rule), ("f", 2, rule))
+
+    def test_a_crlf_conflict_divider_hits(self):
+        (found,) = staged.scan_diff("+++ b/f\n@@ -0,0 +1 @@\n+=======\r\n")
+        self.assertEqual(found.rule, staged.RULE_CONFLICT)
 
     def test_removed_and_context_lines_ignored(self):
         diff = "--- a/f\n+++ b/f\n@@ -5,2 +5,1 @@\n-old " + HIT + " here\n same\n"

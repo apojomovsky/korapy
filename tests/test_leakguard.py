@@ -6,6 +6,7 @@ import unittest
 import unittest.mock
 
 from korapy import leakguard, settings
+from tests.test_gitrun import NOT_NEWLINES
 
 TERM = leakguard.Term("term", "Acme Client", "korapy.toml")
 PATTERN = leakguard.Term("pattern", "acme-[0-9]+", "korapy.toml")
@@ -56,6 +57,18 @@ class ScanTest(unittest.TestCase):
     def test_columns_are_one_based(self):
         (match,) = leakguard.scan("ab Acme Client", terms(TERM))
         self.assertEqual(match.column, 4)
+
+    def test_only_a_newline_ends_a_line(self):
+        for char in NOT_NEWLINES:
+            with self.subTest(char=ascii(char)):
+                (match,) = leakguard.scan(f"x{char}y\nz{char}Acme Client", terms(TERM))
+                self.assertEqual((match.line, match.column), (2, 3))
+
+    def test_the_excerpt_stays_on_one_line(self):
+        for char in NOT_NEWLINES.replace("\x1f", ""):
+            with self.subTest(char=ascii(char)):
+                (match,) = leakguard.scan(f"x{char}Acme Client", terms(TERM))
+                self.assertEqual(match.excerpt, "x Acme Client")
 
 
 class TermsTest(unittest.TestCase):
@@ -178,6 +191,46 @@ class TargetsTest(unittest.TestCase):
         (hit,) = leakguard.check_diff(diff, terms(TERM))
         self.assertEqual(hit.where, "diff a.txt:2")
         self.assertEqual(hit.column, 3)
+
+    def test_an_added_line_is_scanned_to_its_newline(self):
+        for char in NOT_NEWLINES:
+            diff = (
+                "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n"
+                f"@@ -1,2 +1,5 @@\n+x{char}Acme Client\n+fine\n con{char}text\n-re{char}moved\n"
+                f"+x{char}y{char}Acme Client\n"
+            )
+            with self.subTest(char=ascii(char)):
+                found = leakguard.check_diff(diff, terms(TERM))
+                self.assertEqual(
+                    [(f.where, f.column) for f in found], [("diff a.txt:1", 3), ("diff a.txt:4", 5)]
+                )
+
+    def test_a_separator_never_forges_a_header(self):
+        for char in NOT_NEWLINES:
+            diff = (
+                "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,2 @@\n"
+                f"+x{char}diff --git a/b b/b\n+Acme Client\n"
+            )
+            with self.subTest(char=ascii(char)):
+                (hit,) = leakguard.check_diff(diff, terms(TERM))
+                self.assertEqual(hit.where, "diff a.txt:2")
+
+    def test_a_crlf_line_still_matches_at_its_end(self):
+        anchored = leakguard.Term("pattern", "acme client$", "korapy.toml")
+        diff = "+++ b/a.txt\r\n@@ -0,0 +1,2 @@\r\n+fine\r\n+for Acme Client\r\n"
+        for term in (TERM, anchored):
+            with self.subTest(kind=term.kind):
+                (hit,) = leakguard.check_diff(diff, terms(term))
+                self.assertEqual((hit.where, hit.excerpt), ("diff a.txt:2", "for Acme Client"))
+                (hit,) = leakguard.check_body("fine\r\nfor Acme Client\r\n", terms(term))
+                self.assertEqual((hit.line, hit.excerpt), (2, "for Acme Client"))
+
+    def test_undecodable_bytes_are_seen_wherever_the_scan_looks(self):
+        term = leakguard.Term("term", "Caf\u00e9", "korapy.toml")
+        for char in NOT_NEWLINES:
+            with self.subTest(char=ascii(char)):
+                diff = f"+++ b/a.txt\n@@ -0,0 +1,1 @@\n+x{char}\ufffd\n"
+                self.assertTrue(leakguard.may_hide([], "", diff, terms(term)))
 
     def test_a_second_files_header_is_not_scanned_as_content(self):
         dashed = leakguard.Term("term", "acme-client", "korapy.toml")

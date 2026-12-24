@@ -11,7 +11,7 @@ from unittest import mock
 
 from korapy import cli, leakcli, settings
 from korapy.gitenv import clean_env
-from tests.test_gitrun import stub_git
+from tests.test_gitrun import NOT_NEWLINES, stub_git
 
 TERM = "Acme Client"
 
@@ -69,6 +69,10 @@ class RepoCase(unittest.TestCase):
 
     def commit(self, msg, cwd=None):
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg, cwd=cwd)
+
+    def commit_empty(self, msg):
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        self.git(*ident, "commit", "-q", "--allow-empty", "-m", msg)
 
     def write(self, rel, text, root=None):
         with open(os.path.join(root or self.repo, rel), "w", encoding="utf-8") as handle:
@@ -150,6 +154,21 @@ class VerbTest(RepoCase):
         self.assertEqual(code, 1)
         self.assertIn("diff work.txt:2", out)
         self.assertIn("acme-[0-9]+ (korapy.toml)", out)
+
+    def test_real_git_output_is_scanned_past_every_separator(self):
+        ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
+        for number, char in enumerate(NOT_NEWLINES):
+            with self.subTest(char=ascii(char)):
+                base = self.rev("HEAD")
+                with open(os.path.join(self.repo, f"f{number}.txt"), "wb") as handle:
+                    handle.write(f"ok\r\nx{char}Acme Client\r\n".encode())
+                self.git("add", "-A")
+                self.commit(f"ordinary work\n\nx{char}Acme Client")
+                self.commit_empty("ordinary work")
+                code, out, err = self.run_cli("--ops", ops, "--base", base)
+                self.assertEqual(code, 1, err)
+                self.assertIn(f"commit {self.rev('HEAD~1')[:8]}: {TERM}", out)
+                self.assertIn(f"diff f{number}.txt:2: {TERM}", out)
 
     def test_json_pins_the_schema(self):
         ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
@@ -301,19 +320,14 @@ class GitFailureTest(unittest.TestCase):
 
     def run_cli(self, *argv, failing=None, failure=None, message="ordinary work"):
         """The verb with git faked; the `failing` read raises or returns `failure`."""
-        outputs = {"log": f"abc123\x00{message}\n\x1e", "branch": "work\n", "diff": ""}
+        outputs = {"log": f"abc123\x00{message}\n\x00", "branch": "work\n", "diff": ""}
 
-        def fake(cmd, **_kwargs):
-            self.assertEqual(cmd[0], "git")
-            if cmd[1] == failing:
-                if isinstance(failure, BaseException):
-                    raise failure
-                return failure
-            return subprocess.CompletedProcess(cmd, 0, outputs[cmd[1]], "")
+        def answer(args):
+            return failure if args[0] == failing else outputs[args[0]].encode()
 
         out, err = io.StringIO(), io.StringIO()
         # `gitrun` is the only caller: patching here keeps its contract in the test.
-        with mock.patch.object(subprocess, "run", side_effect=fake):
+        with stub_git(answer):
             with redirect_stdout(out), redirect_stderr(err):
                 code = cli.main(["leakcheck", "--ops", self.ops, "--base", "main", *argv])
         return code, out.getvalue(), err.getvalue()
@@ -337,7 +351,7 @@ class GitFailureTest(unittest.TestCase):
                         self.check_refusal(result, doing, reason)
 
     def test_a_nonzero_git_is_exit_4_at_every_read(self):
-        failure = subprocess.CompletedProcess(["git"], 127, "", "git: not found")
+        failure = (127, b"", b"git: not found")
         for read, doing in self.READS:
             for flags in ((), ("--json",)):
                 with self.subTest(read=read, flags=flags):
@@ -349,7 +363,7 @@ class GitFailureTest(unittest.TestCase):
             (3, "git exited with status 3"),
             (-9, "git was killed by signal 9"),
         ):
-            failure = subprocess.CompletedProcess(["git"], status, "", "")
+            failure = (status, b"", b"")
             for read, doing in self.READS:
                 with self.subTest(read=read, status=status):
                     result = self.run_cli(failing=read, failure=failure)
@@ -365,7 +379,7 @@ class GitFailureTest(unittest.TestCase):
 
     def run_bytes(self, *argv, **reads):
         """The verb over a git whose output is bytes; `reads` replaces an answer."""
-        answers = {"log": b"abc123\x00ordinary work\n\x1e", "branch": b"work\n", "diff": b""}
+        answers = {"log": b"abc123\x00ordinary work\n\x00", "branch": b"work\n", "diff": b""}
         answers.update(reads)
         out, err = io.StringIO(), io.StringIO()
         with stub_git(lambda args: answers[args[0]]):
@@ -377,9 +391,52 @@ class GitFailureTest(unittest.TestCase):
     def added(line):
         return b"diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+" + line + b"\n"
 
+    def test_a_term_after_any_line_separator_is_found(self):
+        for char in NOT_NEWLINES:
+            text = f"ordinary{char}Acme Client".encode()
+            for where, reads in (
+                ("commit abc123", {"log": b"abc123\x00" + text + b"\n\x00"}),
+                ("commit def456", {"log": b"abc123\x00x\n\x00def456\x00s\n\n" + text + b"\n\x00"}),
+                ("diff a.txt:1", {"diff": self.added(text)}),
+            ):
+                with self.subTest(char=ascii(char), where=where):
+                    code, out, err = self.run_bytes(**reads)
+                    self.assertEqual((code, err), (1, ""))
+                    self.assertIn(f"{where}: {TERM} (korapy.toml)\n  ordinary", out)
+
+    def test_a_term_after_any_line_separator_in_the_body_is_found(self):
+        path = os.path.join(self.ops, "body.md")
+        for char in NOT_NEWLINES:
+            with open(path, "wb") as handle:
+                handle.write(f"one\r\nx{char}Acme Client\r\n".encode())
+            with self.subTest(char=ascii(char)):
+                code, out, err = self.run_bytes("--body", path, "--json")
+                self.assertEqual((code, err), (1, ""))
+                (finding,) = json.loads(out)["findings"]
+                self.assertEqual((finding["where"], finding["line"]), ("body", 2))
+                self.assertEqual(finding["column"], 3)
+
+    def test_an_empty_message_does_not_shift_the_next_commit(self):
+        log = b"abc123\x00\x00def456\x00land Acme Client\n\x00"
+        code, out, err = self.run_bytes(log=log)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("commit def456: Acme Client", out)
+
+    def test_a_log_that_does_not_pair_up_is_exit_4(self):
+        self.check_refusal(self.run_bytes(log=b"abc123\x00one\n\x00def456\x00"), "cannot list")
+
+    def test_a_rule_bytes_after_a_separator_may_hide_is_exit_4(self):
+        self.configure("terms", "Za\u017c\u00f3\u0142\u0107")
+        raw = "Za\u017c\u00f3\u0142\u0107".encode("cp1250")
+        for char in NOT_NEWLINES:
+            text = b"x" + char.encode() + raw
+            for reads in ({"diff": self.added(text)}, {"log": b"abc123\x00" + text + b"\n\x00"}):
+                with self.subTest(char=ascii(char), read=list(reads)):
+                    self.check_refusal(self.run_bytes(**reads), "undecodable bytes")
+
     def test_undecodable_bytes_without_a_term_are_clean(self):
         for read, text in (
-            ("log", b"abc123\x00caf\xe9\n\x1e"),
+            ("log", b"abc123\x00caf\xe9\n\x00"),
             ("branch", b"caf\xe9\n"),
             ("diff", self.added(b"caf\xe9")),
         ):
@@ -388,7 +445,7 @@ class GitFailureTest(unittest.TestCase):
 
     def test_a_term_beside_undecodable_bytes_is_still_found(self):
         for read, text in (
-            ("log", b"abc123\x00caf\xe9 Acme Client\n\x1e"),
+            ("log", b"abc123\x00caf\xe9 Acme Client\n\x00"),
             ("branch", b"caf\xe9Acme Client\n"),
             ("diff", self.added(b"\xe9Acme Client\xe9")),
         ):
@@ -424,7 +481,7 @@ class GitFailureTest(unittest.TestCase):
             raw = text.encode(codec)
             for reads in (
                 {"diff": self.added(raw)},
-                {"log": b"abc123\x00" + raw + b"\n\x1e"},
+                {"log": b"abc123\x00" + raw + b"\n\x00"},
                 {"branch": raw + b"\n"},
             ):
                 for flags in ((), ("--json",)):

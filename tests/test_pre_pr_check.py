@@ -13,6 +13,7 @@ from unittest import mock
 
 from korapy import checkstamp
 
+from .test_gitrun import NOT_NEWLINES
 from .test_hooks import clean_env
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pre_pr_check.py"
@@ -158,6 +159,13 @@ class Tree(TicketWorktree):
         code, err = self.takeoff()
         self.assertEqual(code, 1)
         self.assertIn("em-dash in an added line", err)
+
+    def test_an_em_dash_after_any_line_separator_is_refused(self):
+        for number, char in enumerate(NOT_NEWLINES):
+            text = f"one{char}\u2014 two\n"
+            self.commit(self.tree, "docs: add a line", name=f"g{number}", text=text)
+        _, err = self.takeoff()
+        self.assertEqual(err.count("em-dash in an added line"), len(NOT_NEWLINES), err)
 
     def test_a_missing_body_is_a_usage_error(self):
         self.body.unlink()
