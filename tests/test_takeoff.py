@@ -1238,6 +1238,13 @@ class TakeoffCase(unittest.TestCase):
             with self.assertRaises(takeoff.TakeoffError):
                 self.gate()
 
+    def test_a_git_that_cannot_run_in_the_leak_check_is_a_usage_error(self):
+        for failure in (FileNotFoundError("git"), subprocess.TimeoutExpired(["git"], 60)):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(subprocess, "run", side_effect=failure):
+                    with self.assertRaisesRegex(takeoff.TakeoffError, "cannot list main..HEAD"):
+                        takeoff._check_leak(self.work, "main", None, [])
+
     def test_production_run_cmd_kills_a_hanging_command(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             takeoff.production_run_cmd("sleep 30", self.work, timeout=1)

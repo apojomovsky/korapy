@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 
 from korapy import diffscope, gitenv, gitrun, leakguard, projects, settings
@@ -24,6 +25,27 @@ class CollectError(Exception):
     """The range, the branch, the diff or the body file could not be read."""
 
 
+def _read_git(git, args, cwd, failing):
+    """stdout of one git read, or `CollectError` starting with `failing`.
+
+    The one translation of every way the read can fail: git cannot start,
+    git hangs, or git answers with a nonzero exit.
+    """
+    try:
+        proc = git(args, cwd)
+    except subprocess.TimeoutExpired as err:
+        raise CollectError(f"{failing}: git timed out after {err.timeout:g} seconds") from None
+    except (OSError, subprocess.SubprocessError) as err:
+        reason = getattr(err, "strerror", None) or str(err)
+        raise CollectError(f"{failing}: cannot run git: {reason}") from None
+    if proc.returncode != 0:
+        reason = (proc.stderr or "").strip()
+        if not reason and proc.returncode < 0:
+            reason = f"git was killed by signal {-proc.returncode}"
+        raise CollectError(f"{failing}: {reason or f'git exited with status {proc.returncode}'}")
+    return proc.stdout
+
+
 def collect(base, cwd, *, git=gitrun.run, body_file=None):
     """`(messages, branch, diff, body)` for the range (all seams injected).
 
@@ -31,23 +53,28 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     branch name (empty when detached), `diff` the unified diff of the range,
     and `body` the body file text (None when no file was given).
     """
-    proc = git(["log", "--format=format:%H%x00%B%x1e", f"{base}..HEAD"], cwd)
-    if proc.returncode != 0:
-        raise CollectError(f"cannot list {base}..HEAD: {(proc.stderr or '').strip()}")
+    log = _read_git(
+        git,
+        ["log", "--format=format:%H%x00%B%x1e", f"{base}..HEAD"],
+        cwd,
+        f"cannot list {base}..HEAD",
+    )
     messages = []
-    for record in proc.stdout.split("\x1e"):
+    for record in log.split("\x1e"):
         record = record.strip("\n")
         if not record.strip():
             continue
         sha, _, message = record.partition("\x00")
         messages.append((sha, message.strip("\n")))
-    proc = git(["branch", "--show-current"], cwd)
-    if proc.returncode != 0:
-        raise CollectError(f"cannot read the branch name: {(proc.stderr or '').strip()}")
-    branch = proc.stdout.strip()
-    proc = git(["diff", "--no-color", "--no-ext-diff", f"{base}..HEAD", "--"], cwd)
-    if proc.returncode != 0:
-        raise CollectError(f"cannot diff {base}..HEAD: {(proc.stderr or '').strip()}")
+    branch = _read_git(
+        git, ["branch", "--show-current"], cwd, "cannot read the branch name"
+    ).strip()
+    diff = _read_git(
+        git,
+        ["diff", "--no-color", "--no-ext-diff", f"{base}..HEAD", "--"],
+        cwd,
+        f"cannot diff {base}..HEAD",
+    )
     body = None
     if body_file is not None:
         try:
@@ -56,7 +83,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
         except (OSError, UnicodeDecodeError) as err:
             reason = getattr(err, "strerror", None) or str(err)
             raise CollectError(f"cannot read body file {body_file}: {reason}") from None
-    return messages, branch, proc.stdout, body
+    return messages, branch, diff, body
 
 
 def _checkout_root(cwd):
@@ -230,7 +257,8 @@ def add_parser(sub) -> None:
         help="scan messages, branch, body and added diff lines for private terms",
         description="Scan <base>..HEAD (commit messages, added diff lines), "
         "the current branch name, and a PR body file when given, against "
-        "the ops root's private terms. Exit 1 names each finding. Finding "
+        "the ops root's private terms. Exit 1 names each finding; "
+        "exit 4 means the range cannot be read. Finding "
         "lines name the matched term, so keep this output on the ops side: "
         "never paste it into the shared side.",
     )
