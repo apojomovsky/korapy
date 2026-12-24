@@ -406,6 +406,12 @@ class GitFailureTest(unittest.TestCase):
         ("patterns", "m\\u00fcller", "m\u00fcller", "latin-1"),
         ("patterns", "m\\xfcller", "m\u00fcller", "latin-1"),
         ("patterns", "m\\374ller", "m\u00fcller", "latin-1"),
+        (
+            "patterns",
+            "m\\N{LATIN SMALL LETTER U WITH DIAERESIS}ller",
+            "m\u00fcller",
+            "latin-1",
+        ),
     )
 
     def configure(self, key, text):
@@ -435,6 +441,10 @@ class GitFailureTest(unittest.TestCase):
             b" caf\xe9\n-caf\xe9\n+clean\n"
         )
         self.assertEqual(self.run_bytes(diff=diff), (0, "", ""))
+
+    def test_a_backslash_in_a_plain_term_is_not_an_escape(self):
+        self.configure("terms", "share\\users")
+        self.assertEqual(self.run_bytes(diff=self.added(b"caf\xe9")), (0, "", ""))
 
     def test_a_finding_wins_over_the_refusal(self):
         self.configure("terms", "Caf\u00e9 Client")
