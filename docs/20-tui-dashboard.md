@@ -507,9 +507,10 @@ since when:
   titles), then one counts line from the server: the slots part,
   the role parts, then the project parts (`3 of 6 slots`,
   `2 workers, 1 reviewer`, `proj-a 1, proj-b 1`, joined on screen
-  with ` | `). The TUI counts
-  nothing itself except the running-long fallback below, for a
-  server without that tally: roles read `agents_summary.by_role`, projects
+  with ` | `). In this line the TUI counts nothing itself except
+  the running-long fallback below, for a server without that
+  tally (the table title and the group dividers do count the rows
+  they list): roles read `agents_summary.by_role`, projects
   read `capacity.by_project` (the only server-sent per-project
   tally; `agents_summary` carries roles, statuses and the
   running-long tally, never

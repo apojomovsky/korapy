@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
 WORDS_RS = ROOT / "tui" / "src" / "words.rs"
+AGENTS_VIEW_RS = ROOT / "tui" / "src" / "agents_view.rs"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 #: Boxed-ledger lines start with one of these; title, verdict, chip,
@@ -417,15 +418,34 @@ class LedgerDocContent(unittest.TestCase):
     def test_the_agents_header_names_its_one_counting_exception(self):
         """#1913: the counts-nothing claim carries its backstop.
 
-        Without a server tally `header_line` counts the rows the
-        server marks running-long, so the bare absolute claim would
-        send a client author past that fallback.
+        `header_line` is the source: without a server tally it counts
+        the rows the server marks running-long. The doc claim must
+        speak of that one line and carry the exception, whatever the
+        exact words; an absolute claim would send a client author
+        past the fallback.
         """
+        source = AGENTS_VIEW_RS.read_text(encoding="utf-8")
+        start = source.index("pub fn header_line(")
+        body = " ".join(source[start : source.index("\n}\n", start)].split())
+        self.assertRegex(
+            body,
+            r"match summary_longs\(snapshot\) \{[^}]*None => build_lines\(snapshot\)"
+            r"[^}]*is_running_long\(line\)[^}]*\.count\(\)",
+        )
         start = self.text.index("### 1.3 The Agents screen")
         header = " ".join(self.text[start : self.text.index("- **Columns.**", start)].split())
-        self.assertIn("The TUI counts nothing itself except the running-long fallback", header)
-        self.assertIn("falls back to counting live rows the server marks running-long", header)
-        self.assertEqual(self.flat.count("counts nothing itself"), 1)
+        claim = r"[^.:;]*\bcounts? nothing\b[^.:;]*"
+        claims = re.findall(claim, header)
+        self.assertTrue(claims, "the header section makes no counts-nothing claim")
+        self.assertEqual(len(re.findall(claim, self.flat)), len(claims))
+        for sentence in claims:
+            with self.subTest(claim=sentence):
+                self.assertRegex(sentence, r"\bline\b")
+                self.assertRegex(
+                    sentence,
+                    r"nothing\b.*\b(?:except|but|besides|apart from|other than)\b.*\brunning-long\b",
+                )
+        self.assertRegex(header, r"without the tally[^.:;]*\bcount[^.:;]*\brunning-long\b")
 
     def test_the_agent_view_footer_reads_the_same_in_bullet_and_sketches(self):
         """#2247: the footer bullet and both sketches draw one bar."""
