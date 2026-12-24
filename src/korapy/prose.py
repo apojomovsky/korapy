@@ -10,10 +10,9 @@ pre-push and in CI.
 import hashlib
 import re
 import os
-import subprocess
 from typing import NamedTuple
 
-from . import diffscope
+from . import diffscope, gitrun
 
 HEADER = "header"
 DOC = "doc"
@@ -228,14 +227,8 @@ class Block(NamedTuple):
     header_lines: int
 
 
-def _git(args, cwd=None):
-    # Scrubbed: hook-inherited GIT_* vars would redirect
-    # every call away from `cwd` to the outer repo.
-    from .gitenv import clean_env
-
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, cwd=cwd, timeout=60, env=clean_env()
-    )
+#: The git seam for the diff reads: tests patch it.
+_git = gitrun.run
 
 
 def _read_lines(path, cwd=None):
