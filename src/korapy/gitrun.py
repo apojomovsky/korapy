@@ -45,6 +45,10 @@ DIFF = (
     "--submodule=short",
 )
 
+#: The start of every log a gate reads messages from: in the encoding `decode`
+#: reads, whatever `i18n.logOutputEncoding` says.
+LOG = ("log", "--encoding=UTF-8")
+
 
 class GitError(RuntimeError):
     """A git read failed: a gate must fail, not pass on what it did not read."""

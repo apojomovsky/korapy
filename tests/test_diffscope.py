@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import addedlines, diffscope, gitrun, prose
+from korapy import addedlines, budget, diffscope, gitrun, prose
 
 LONG_BLOCK = "\n".join(f"// reason line {n}" for n in range(12))
 C_SOURCE = LONG_BLOCK + "\nint value(void)\n{\n    return 1;\n}\n"
@@ -255,6 +255,7 @@ class RealRepoTest(unittest.TestCase):
             ("diff.relative", "true"),
             ("diff.ignoreSubmodules", "all"),
             ("diff.renames", "false"),
+            ("diff.external", "true"),
         ):
             self.git("config", key, value)
             for cwd in (self.repo, os.path.join(self.repo, "docs")):
@@ -274,6 +275,18 @@ class RealRepoTest(unittest.TestCase):
                 diff = gitrun.run(args, self.repo).stdout
                 (added,) = addedlines.added_lines(diff)
                 self.assertEqual(added.text, f"Subproject commit {'1' * 40}")
+
+    def test_the_users_diff_config_changes_no_review_budget(self):
+        self.move(edit=C_SOURCE + "int y;\n")
+        self.write("added.py", "x = 1\n")
+        self.git("add", "-A")
+        self.commit("add")
+        for key, value in (("diff.relative", "true"), ("diff.renames", "false")):
+            self.git("config", key, value)
+            with self.subTest(key=key):
+                docs = os.path.join(self.repo, "docs")
+                self.assertEqual(budget.changed_lines("master", cwd=docs), 2)
+            self.git("config", "--unset", key)
 
     def test_an_edited_move_is_linted_from_a_subdirectory(self):
         self.move(edit=C_SOURCE + "// a \u2014 b\n")

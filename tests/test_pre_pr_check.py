@@ -251,6 +251,13 @@ class Tree(TicketWorktree):
         self.assertEqual(code, 1)
         self.assertRegex(err, r"commit \w+: g\.md:1: em-dash")
 
+    def test_the_output_encoding_garbles_no_message(self):
+        self.commit(self.tree, "feat(x): add the thing", name="g")
+        for encoding in ("UTF-16", "IBM037"):
+            self.run_git(self.tree, "config", "i18n.logOutputEncoding", encoding)
+            with self.subTest(encoding=encoding):
+                self.assertEqual(self.takeoff(), (0, ""))
+
     def test_a_replace_ref_hides_no_commit_the_branch_is_behind(self):
         self.commit(self.main, "docs: newer")
         self.run_git(self.main, "push", "-q", "origin", "master")

@@ -395,7 +395,7 @@ def _check_commits(rules, conventional, toplevel, base, scrub):
     """Every commit in `<base>..HEAD` passes the commit-msg rules."""
     if not conventional:
         return Check("commits", SKIPPED, "git.commits.conventional is false", "", SKIPPED_BY_CONFIG)
-    log = _git(["log", "--format=%H%x00%B%x01", f"{base}..HEAD"], toplevel)
+    log = _git([*gitrun.LOG, "--format=%H%x00%B%x01", f"{base}..HEAD"], toplevel)
     if log.returncode != 0:
         raise TakeoffError(f"cannot list {base}..HEAD: {(log.stderr or '').strip()}")
     found = []

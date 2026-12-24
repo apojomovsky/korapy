@@ -85,7 +85,7 @@ def check_tree(cwd):
 
 def check_commits(cwd, rules):
     found = []
-    listing = ["log", "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
+    listing = [*gitrun.LOG, "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
     log = gitrun.read(gitrun.run, listing, cwd, f"cannot list {BASE}..HEAD")
     for entry in filter(str.strip, log.split("\x01")):
         sha, _, message = entry.strip().partition("\x00")

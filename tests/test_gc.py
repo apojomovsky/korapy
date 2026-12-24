@@ -238,6 +238,13 @@ class GcTest(unittest.TestCase):
         plan = gc.plan(self.repo.path, pr_index={}, root=".worktrees/")
         self.assertEqual(plan.base, diffscope.default_base())
 
+    def test_a_short_base_is_resolved_in_the_audited_repository(self):
+        # The working directory is another repository, without this branch.
+        self.repo.git("branch", "only-here")
+        self.repo.git("tag", "only-here")
+        plan = gc.plan(self.repo.path, base="only-here", pr_index={}, root=".worktrees/")
+        self.assertEqual(plan.base, "refs/heads/only-here")
+
     def test_missing_base_fails_closed_with_a_note(self):
         plan = gc.plan(self.repo.path, pr_index={}, root=".worktrees/")
         self.assertFalse(plan.base_ok)

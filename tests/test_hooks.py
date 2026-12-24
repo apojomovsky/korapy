@@ -135,6 +135,20 @@ class PreCommit(PreCommitRepo):
         self.assertEqual(r.returncode, 1)
         self.assertIn("format check", r.stderr)
 
+    def test_a_replace_ref_hides_no_staged_file(self):
+        def run(*args):
+            result = git(self.repo, *args, env=self.env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        self.stage("notes.md", "just words\n")
+        self.assertEqual(self.commit_staged().returncode, 0)
+        self.stage("a.py", "VALUE   =   1\n")
+        run("replace", "HEAD", run("commit-tree", "-m", "x", run("write-tree")))
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("format check", r.stderr)
+
     def test_a_staged_em_dash_is_refused(self):
         self.stage("a.py", "VALUE = 1\n" + "# " + "\u2014" + "\n")
         r = self.commit_staged()

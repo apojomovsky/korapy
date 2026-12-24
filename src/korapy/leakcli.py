@@ -38,7 +38,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     shown = diffscope.base_name(base)
     log = gitrun.read(
         git,
-        ["log", "-z", "--format=tformat:%H%x00%B", f"{base}..HEAD"],
+        [*gitrun.LOG, "-z", "--format=tformat:%H%x00%B", f"{base}..HEAD"],
         cwd,
         f"cannot list {shown}..HEAD",
         CollectError,

@@ -136,7 +136,11 @@ class VerbTest(RepoCase):
         self.write("notes.md", "Acme Client plans\n")
         self.git("add", "-A")
         self.commit("more ordinary work")
-        for key, value in (("diff.conv.textconv", "true"), ("diff.relative", "true")):
+        for key, value in (
+            ("diff.conv.textconv", "true"),
+            ("diff.external", "true"),
+            ("diff.relative", "true"),
+        ):
             self.git("config", key, value)
             for cwd in (self.repo, os.path.join(self.repo, "sub")):
                 with self.subTest(key=key, cwd=os.path.basename(cwd)):
@@ -144,6 +148,16 @@ class VerbTest(RepoCase):
                     self.assertEqual((code, err), (1, ""))
                     self.assertIn("diff notes.md:1: Acme Client", out)
             self.git("config", "--unset", key)
+
+    def test_a_term_in_a_message_is_found_whatever_the_output_encoding(self):
+        ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
+        self.commit_empty("land Acme Client work")
+        for encoding in ("UTF-16", "IBM037"):
+            self.git("config", "i18n.logOutputEncoding", encoding)
+            with self.subTest(encoding=encoding):
+                code, out, err = self.run_cli("--ops", ops, "--base", self.base)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("land Acme Client work", out)
 
     def test_a_line_in_a_copied_file_is_found_whatever_the_config(self):
         ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
