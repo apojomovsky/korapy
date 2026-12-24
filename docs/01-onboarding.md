@@ -238,8 +238,8 @@ Because `--fix` cannot reach beyond the user and the clones, agents may run it.
   refusing while a live or stale agent entry or a live-held claim names the repo.
   Session directories and review records are keyed by the short
   repository name and are not touched by this verb (see #479).
-  The verb leaves a timestamped backup beside the store (the newest
-  five are kept); to restore one, stop the dispatch timer and copy it
+  The verb leaves a timestamped backup beside the store (only the
+  newest backups are kept); to restore one, stop the dispatch timer and copy it
   back over the store file. After the move, update the clone's origin
   remote and `tracker.repo`, then re-run `doctor`.
 

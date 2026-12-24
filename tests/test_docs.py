@@ -12,7 +12,7 @@ import re
 import unittest
 from pathlib import Path
 
-from korapy import cli, settings, shipgate, snapshot, takeoff, verbs
+from korapy import cli, reponame, settings, shipgate, snapshot, takeoff, verbs
 from tests.test_tui_contract import read_tui_startup_defaults, terminal_section
 from tests.test_verbs import leaf_verbs
 
@@ -786,6 +786,28 @@ class DriveRowDefaults(unittest.TestCase):
         refresh_default = settings.REGISTRY["quota.refresh_after_s"].default
         self.assertIn(f"(default `{fix_default}`)", row)
         self.assertIn(f"(default {refresh_default} seconds)", row)
+
+
+class BackupRetention(unittest.TestCase):
+    """`reponame.BACKUP_KEEP` owns the retention count; no doc repeats it."""
+
+    COUNT_RE = re.compile(
+        r"\bnewest\s+(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:backups\s+)?are\s+kept"
+    )
+
+    def test_no_doc_hardcodes_the_retention_count(self):
+        for path in sorted(DOCS_DIR.rglob("*.md")):
+            with self.subTest(doc=path.name):
+                self.assertIsNone(self.COUNT_RE.search(path.read_text(encoding="utf-8")))
+
+    def test_a_hardcoded_count_is_seen(self):
+        for count in ("five", str(reponame.BACKUP_KEEP)):
+            self.assertRegex(f"(the newest\n  {count} are kept)", self.COUNT_RE)
+
+    def test_the_rename_row_still_names_the_backup(self):
+        text = COMMANDS.read_text(encoding="utf-8")
+        row = next(line for line in text.splitlines() if line.startswith("| `korapy repo rename "))
+        self.assertIn("leaving a backup beside the store (only the newest backups are kept)", row)
 
 
 class DriveBudgetRow(unittest.TestCase):
