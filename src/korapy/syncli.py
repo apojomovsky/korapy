@@ -29,14 +29,12 @@ sent a write.
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from typing import Any
 
-from korapy import board, hold, settings, sync
+from korapy import board, gitrun, hold, settings, sync
 from korapy import tracker as iface
-from korapy.gitenv import clean_env
 from korapy.github import forge as ghforge
 
 OK, NOTHING, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
@@ -51,19 +49,12 @@ def git(args, cwd):
 
     The one seam for the origin lookup: modules outside `syncli`
     read it as `syncli.git`. Tests inject a fake through the
-    `git` parameter instead.
+    `git` parameter instead. The exceptions are verbs that feed the
+    lookup the git seam they already hold for other work: the doctor
+    report (`doctor.production_git`, ADR 0003), `gccli` and `init`
+    (`gc.git`), and the launch path (`worktrees.git`).
     """
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=clean_env(),
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    return gitrun.run_or_none(args, cwd)
 
 
 def _operators(configured, tracker_repo):

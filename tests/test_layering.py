@@ -45,8 +45,6 @@ SEAMS = frozenset(
         "scripts/release.py",
         # Failure notes name the TimeoutExpired type; the module spawns nothing.
         "src/korapy/accounts.py",
-        # Grandfathered local git helper; no injection point yet.
-        "src/korapy/budget.py",
         # Probe seams: the loopback health reader (tests pass fetch) and the
         # systemd unit query (tests pass run).
         "src/korapy/dashboardapi.py",
@@ -68,6 +66,8 @@ SEAMS = frozenset(
         "src/korapy/github/gh_shim.py",
         # The http.client keep-alive seam, one subprocess per read saved.
         "src/korapy/github/transport.py",
+        # The one local git runner behind the read-only git seams.
+        "src/korapy/gitrun.py",
         # Grandfathered CLI runner use.
         "src/korapy/heavycli.py",
         # One subprocess seam per operation, tests inject.
@@ -78,18 +78,14 @@ SEAMS = frozenset(
         "src/korapy/lane.py",
         # Hostname only, no traffic.
         "src/korapy/launch.py",
-        # Local git helper plus hostname; grandfathered.
+        # Hostname only, no traffic.
         "src/korapy/leakcli.py",
-        # Local git seam for the origin lookup.
-        "src/korapy/mergecli.py",
         # Production git runner; only main uses it, tests pass a fake.
         "src/korapy/mergesetup.py",
         # The one git seam here.
         "src/korapy/mergeup.py",
         # Socket address constants only; a pure helper, no traffic.
         "src/korapy/netbind.py",
-        # Grandfathered git helper with scrubbed env.
-        "src/korapy/prose.py",
         # Every git call goes through run.
         "src/korapy/push.py",
         # run defaults to subprocess; tests inject.
@@ -100,14 +96,10 @@ SEAMS = frozenset(
         "src/korapy/registry.py",
         # Grandfathered resource probes.
         "src/korapy/resourcedoctor.py",
-        # Local git seam for the origin lookup.
-        "src/korapy/reviewcli.py",
         # The dashboard server seam over stdlib http.server.
         "src/korapy/serve.py",
         # Hostname and disk usage only, no traffic.
         "src/korapy/snapshot.py",
-        # Local git seam for the origin lookup.
-        "src/korapy/syncli.py",
         # Injected run_cmd and ls-remote seams, no defaults.
         "src/korapy/takeoff.py",
         # The cargo and docker seam: run takes every command, tests inject.
@@ -118,6 +110,29 @@ SEAMS = frozenset(
         "src/korapy/version.py",
         # The one git seam here.
         "src/korapy/worktrees.py",
+    }
+)
+
+#: Modules that spell a ``["git", ...]`` argv. ``gitrun`` is the one
+#: runner; every other entry is a runner or an injected-runner call a
+#: later ticket routes or proves. A new git call goes through ``gitrun``
+#: or an existing seam, never through a new entry here.
+GIT_ARGV = frozenset(
+    {
+        # The one local git runner.
+        "gitrun.py",
+        # The report's own runner, kept separate on purpose (ADR 0003).
+        "doctor.py",
+        # Every call goes through the caller's injected runner.
+        "drive.py",
+        "push.py",
+        # Not routed yet: each has its own timeout or failure contract.
+        "gc.py",
+        "mergesetup.py",
+        "mergeup.py",
+        "takeoff.py",
+        "version.py",
+        "worktrees.py",
     }
 )
 
@@ -252,6 +267,18 @@ def banned_api_hits(source, banned):
     return sorted(found)
 
 
+def git_argv_lines(source):
+    """Lines in ``source`` with a list or tuple literal starting ``"git"``."""
+    return sorted(
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.List, ast.Tuple))
+        and len(node.elts) > 1
+        and isinstance(node.elts[0], ast.Constant)
+        and node.elts[0].value == "git"
+    )
+
+
 def _banned_import(name, banned):
     """Whether importing dotted ``name`` trips a ``banned`` entry."""
     return any(name == entry or name.startswith(entry + ".") for entry in banned)
@@ -355,6 +382,23 @@ class SeamTest(unittest.TestCase):
             "pure cores import no banned API (route through a seam or cut the edge):\n"
             + "\n".join(problems),
         )
+
+
+class GitRunnerTest(unittest.TestCase):
+    def test_only_declared_modules_build_a_git_argv(self):
+        found = {
+            str(path.relative_to(ROOT)): lines
+            for path in sorted(ROOT.rglob("*.py"))
+            if (lines := git_argv_lines(path.read_text(encoding="utf-8")))
+        }
+        extra = {name: lines for name, lines in found.items() if name not in GIT_ARGV}
+        self.assertEqual(extra, {}, "a local git runner: call korapy.gitrun or an existing seam")
+        self.assertEqual(GIT_ARGV - set(found), set(), "stale GIT_ARGV entries: drop them")
+
+    def test_the_collector_sees_each_argv_shape(self):
+        self.assertEqual(git_argv_lines('run(["git", *args], cwd=cwd)\n'), [1])
+        self.assertEqual(git_argv_lines('x = 1\nrun(("git", "status"))\n'), [2])
+        self.assertEqual(git_argv_lines('run(["gh", "git"])\nname = "git"\n'), [])
 
 
 class CollectorTest(unittest.TestCase):
