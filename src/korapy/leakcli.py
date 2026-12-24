@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import socket
-import subprocess
 import sys
 
 from korapy import diffscope, gitenv, gitrun, leakguard, projects, settings
@@ -25,27 +24,6 @@ class CollectError(Exception):
     """The range, the branch, the diff or the body file could not be read."""
 
 
-def _read_git(git, args, cwd, failing):
-    """stdout of one git read, or `CollectError` starting with `failing`.
-
-    The one translation of every way the read can fail: git cannot start,
-    git hangs, or git answers with a nonzero exit.
-    """
-    try:
-        proc = git(args, cwd)
-    except subprocess.TimeoutExpired as err:
-        raise CollectError(f"{failing}: git timed out after {err.timeout:g} seconds") from None
-    except (OSError, subprocess.SubprocessError) as err:
-        reason = getattr(err, "strerror", None) or str(err)
-        raise CollectError(f"{failing}: cannot run git: {reason}") from None
-    if proc.returncode != 0:
-        reason = (proc.stderr or "").strip()
-        if not reason and proc.returncode < 0:
-            reason = f"git was killed by signal {-proc.returncode}"
-        raise CollectError(f"{failing}: {reason or f'git exited with status {proc.returncode}'}")
-    return proc.stdout
-
-
 def collect(base, cwd, *, git=gitrun.run, body_file=None):
     """`(messages, branch, diff, body)` for the range (all seams injected).
 
@@ -53,11 +31,12 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     branch name (empty when detached), `diff` the unified diff of the range,
     and `body` the body file text (None when no file was given).
     """
-    log = _read_git(
+    log = gitrun.read(
         git,
         ["log", "--format=format:%H%x00%B%x1e", f"{base}..HEAD"],
         cwd,
         f"cannot list {base}..HEAD",
+        CollectError,
     )
     messages = []
     for record in log.split("\x1e"):
@@ -66,14 +45,15 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
             continue
         sha, _, message = record.partition("\x00")
         messages.append((sha, message.strip("\n")))
-    branch = _read_git(
-        git, ["branch", "--show-current"], cwd, "cannot read the branch name"
+    branch = gitrun.read(
+        git, ["branch", "--show-current"], cwd, "cannot read the branch name", CollectError
     ).strip()
-    diff = _read_git(
+    diff = gitrun.read(
         git,
         ["diff", "--no-color", "--no-ext-diff", f"{base}..HEAD", "--"],
         cwd,
         f"cannot diff {base}..HEAD",
+        CollectError,
     )
     body = None
     if body_file is not None:
@@ -211,7 +191,12 @@ def _as_json(findings):
 
 def cmd_leakcheck(args):
     """Run the verb. Finding lines name the matched term: ops side only."""
-    cwd = os.getcwd()
+    try:
+        cwd = os.getcwd()
+    except OSError as err:
+        reason = err.strerror or err
+        print(f"korapy leakcheck: cannot read the working directory: {reason}", file=sys.stderr)
+        return USAGE
     base = diffscope.default_base(args.base)
     try:
         ops_root = find_ops_root(cwd, args.ops)

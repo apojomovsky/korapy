@@ -20,6 +20,7 @@ from unittest import mock
 
 from korapy import budget as bu
 from korapy import settings as S
+from tests.test_gitrun import CANNOT_RUN, stub_git
 
 
 def resolve_settings(**kw):
@@ -245,6 +246,38 @@ class CliTest(unittest.TestCase):
             rc = cli.main(["budget", "--base", "HEAD~3"])
         self.assertEqual(rc, 0)
         self.assertIn("HEAD~3", out.getvalue())
+
+
+class GitFailureTest(unittest.TestCase):
+    """Both budget spellings over a fake git."""
+
+    def spellings(self, answer):
+        from korapy import cli
+
+        results = []
+        for call in (lambda argv: cli.main(["budget", *argv]), bu.main_cli):
+            out, err = io.StringIO(), io.StringIO()
+            with stub_git(answer), redirect_stdout(out), redirect_stderr(err):
+                code = call(["--base", "main"])
+            results.append((code, out.getvalue(), err.getvalue()))
+        return results
+
+    def test_a_git_that_cannot_run_is_exit_4(self):
+        for failure, reason in CANNOT_RUN:
+            for code, out, err in self.spellings(lambda args, failure=failure: failure):
+                self.assertEqual((code, out), (4, ""), err)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertIn(reason, err)
+
+    def test_undecodable_output_still_counts_every_line(self):
+        for code, out, err in self.spellings(lambda args: b"4\t1\tcaf\xe9.py\n2\t0\tb.py\n"):
+            self.assertEqual((code, err), (0, ""))
+            self.assertIn("diff scope: 7 changed lines", out)
+
+    def test_an_unresolved_base_stays_an_unknown_budget(self):
+        for code, out, _ in self.spellings(lambda args: (128, b"", b"fatal: b\xe9d")):
+            self.assertEqual(code, 0)
+            self.assertIn("does not resolve", out)
 
 
 class RegistrationTest(unittest.TestCase):

@@ -11,6 +11,7 @@ from unittest import mock
 
 from korapy import cli, leakcli, settings
 from korapy.gitenv import clean_env
+from tests.test_gitrun import stub_git
 
 TERM = "Acme Client"
 
@@ -361,6 +362,47 @@ class GitFailureTest(unittest.TestCase):
         code, out, err = self.run_cli(message="land Acme Client work")
         self.assertEqual(code, 1, err)
         self.assertIn(TERM, out)
+
+    def run_bytes(self, *argv, **reads):
+        """The verb over a git whose output is bytes; `reads` replaces an answer."""
+        answers = {"log": b"abc123\x00ordinary work\n\x1e", "branch": b"work\n", "diff": b""}
+        answers.update(reads)
+        out, err = io.StringIO(), io.StringIO()
+        with stub_git(lambda args: answers[args[0]]):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["leakcheck", "--ops", self.ops, "--base", "main", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def added(line):
+        return b"diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+" + line + b"\n"
+
+    def test_undecodable_bytes_without_a_term_are_clean(self):
+        for read, text in (
+            ("log", b"abc123\x00caf\xe9\n\x1e"),
+            ("branch", b"caf\xe9\n"),
+            ("diff", self.added(b"caf\xe9")),
+        ):
+            with self.subTest(read=read):
+                self.assertEqual(self.run_bytes(**{read: text}), (0, "", ""))
+
+    def test_a_term_beside_undecodable_bytes_is_still_found(self):
+        for read, text in (
+            ("log", b"abc123\x00caf\xe9 Acme Client\n\x1e"),
+            ("branch", b"caf\xe9Acme Client\n"),
+            ("diff", self.added(b"\xe9Acme Client\xe9")),
+        ):
+            with self.subTest(read=read):
+                code, out, err = self.run_bytes(**{read: text})
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(TERM, out)
+
+    def test_a_deleted_working_directory_is_exit_4(self):
+        gone = FileNotFoundError(2, "No such file or directory")
+        for flags in ((), ("--json",)):
+            with self.subTest(flags=flags):
+                with mock.patch.object(os, "getcwd", side_effect=gone):
+                    self.check_refusal(self.run_cli(*flags), "working directory", "No such file")
 
 
 class GuardTermsTest(RepoCase):

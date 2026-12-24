@@ -26,6 +26,16 @@ class ScanTest(unittest.TestCase):
         (match,) = leakguard.scan("see ACME-42 here", terms(PATTERN))
         self.assertEqual((match.line, match.column), (1, 5))
 
+    def test_a_non_ascii_term_matches_its_undecodable_spelling(self):
+        term = leakguard.Term("term", "Caf\u00e9 Client", "korapy.toml")
+        for line in ("the caf\u00e9 client", "the CAF\ufffd Client"):
+            with self.subTest(line=line):
+                (match,) = leakguard.scan(line, terms(term))
+                self.assertEqual((match.line, match.column), (1, 5))
+        for line in ("the cafe client", "the caf\ufffd", "\ufffd"):
+            with self.subTest(line=line):
+                self.assertEqual(leakguard.scan(line, terms(term)), [])
+
     def test_clean_text_matches_nothing(self):
         self.assertEqual(leakguard.scan("ordinary work", terms(TERM, PATTERN)), [])
 

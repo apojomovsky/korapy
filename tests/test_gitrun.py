@@ -13,6 +13,11 @@ from unittest import mock
 from korapy import budget, gitrun, leakcli, prose, syncli
 
 ENV = {"PATH": "/bin", "GIT_DIR": "/outer/.git", "GIT_CONFIG_NOSYSTEM": "1"}
+CANNOT_RUN = (
+    (FileNotFoundError(2, "No such file or directory", "git"), "cannot run git: No such file"),
+    (PermissionError(13, "Permission denied", "git"), "cannot run git: Permission denied"),
+    (subprocess.TimeoutExpired(["git"], 60), "git timed out after 60 seconds"),
+)
 SCRUBBED = {"PATH": "/bin", "GIT_CONFIG_NOSYSTEM": "1"}
 
 RAISING = {
@@ -31,6 +36,25 @@ FAILURES = (
 )
 
 
+def stub_git(answer):
+    """Patch `subprocess.run` with a git whose output is bytes.
+
+    `answer(args)` returns stdout bytes or a `(code, stdout, stderr)` triple,
+    or an exception to raise. The bytes are decoded the way the caller asked
+    `subprocess.run` to, so a strict caller fails here as it does on a host.
+    """
+
+    def fake(cmd, **kwargs):
+        got = answer(cmd[1:])
+        if isinstance(got, BaseException):
+            raise got
+        code, out, err = got if isinstance(got, tuple) else (0, got, b"")
+        rule = (kwargs.get("encoding") or "utf-8", kwargs.get("errors") or "strict")
+        return subprocess.CompletedProcess(cmd, code, out.decode(*rule), err.decode(*rule))
+
+    return mock.patch.object(subprocess, "run", side_effect=fake)
+
+
 class GitRunTest(unittest.TestCase):
     def check_call(self, seam, timeout):
         done = subprocess.CompletedProcess(["git"], 128, "", "fatal")
@@ -41,7 +65,8 @@ class GitRunTest(unittest.TestCase):
             ["git", "log", "-1"],
             cwd="/work",
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             env=SCRUBBED,
             timeout=timeout,
         )
@@ -73,6 +98,48 @@ class GitRunTest(unittest.TestCase):
                 with mock.patch.object(subprocess, "run", side_effect=ValueError("bad")):
                     with self.assertRaises(ValueError):
                         seam(["log"], "/work")
+
+    def test_no_seam_raises_on_undecodable_output(self):
+        for name, seam in (RAISING | LOOKUPS).items():
+            with self.subTest(seam=name):
+                with stub_git(lambda args: (1, b"caf\xe9 ok\n", b"b\xe9d\n")):
+                    proc = seam(["log"], "/work")
+                self.assertEqual((proc.stdout, proc.stderr), ("caf\ufffd ok\n", "b\ufffdd\n"))
+
+
+class ReadTest(unittest.TestCase):
+    """`read` and `attempt`: the one translation of a failed git read."""
+
+    def test_a_git_that_cannot_run_raises_the_callers_error(self):
+        class GateError(Exception):
+            pass
+
+        for reader in (gitrun.read, gitrun.attempt):
+            for failure, reason in CANNOT_RUN:
+                with self.subTest(reader=reader.__name__, failure=type(failure).__name__):
+                    git = mock.Mock(side_effect=failure)
+                    with self.assertRaisesRegex(gitrun.GitError, f"^cannot look: {reason}"):
+                        reader(git, ["log"], "/work", "cannot look")
+                    with self.assertRaisesRegex(GateError, f"^cannot look: {reason}"):
+                        reader(git, ["log"], "/work", "cannot look", GateError)
+
+    def test_a_nonzero_exit_fails_a_read_on_one_line(self):
+        for code, stderr, reason in (
+            (
+                128,
+                "fatal: bad revision\nhint: look again\n",
+                "fatal: bad revision hint: look again",
+            ),
+            (3, "", "git exited with status 3"),
+            (-9, "", "git was killed by signal 9"),
+        ):
+            with self.subTest(code=code):
+                done = subprocess.CompletedProcess(["git"], code, "half", stderr)
+                git = mock.Mock(return_value=done)
+                with self.assertRaises(gitrun.GitError) as caught:
+                    gitrun.read(git, ["log"], "/work", "cannot look")
+                self.assertEqual(str(caught.exception), f"cannot look: {reason}")
+                self.assertIs(gitrun.attempt(git, ["log"], "/work", "cannot look"), done)
 
 
 if __name__ == "__main__":

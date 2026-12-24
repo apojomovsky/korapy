@@ -268,24 +268,28 @@ def extract(base, cwd=None):
             continue
         file_lines = _read_lines(path, cwd=cwd)
         if file_lines is None:
+            if gitrun.UNDECODABLE in path:
+                raise diffscope.DiffError(f"cannot read {path}: its name is not UTF-8")
             continue
         span = header_span(file_lines, syntax)
+        failing = f"cannot diff {path}"
         if change.old_path:
             # Blob to blob: the old path may still exist in HEAD (a move
             # that left a compatibility symlink never pairs as a rename,
             # and a range diff then charges the whole new file). The base
             # blob is the copy source, so only truly new lines surface.
-            diff = _git(["diff", "-U0", f"{base}:{change.old_path}", f"HEAD:{path}"], cwd=cwd)
-            if diff.returncode != 0:
-                # The base blob is gone (deleted and re-added mid-range):
-                # fall back to a paired range diff.
-                diff = _git(
-                    ["diff", "-M", "-U0", f"{base}...HEAD", "--", change.old_path, path], cwd=cwd
-                ).stdout
-            else:
-                diff = diff.stdout
+            blobs = ["diff", "-U0", f"{base}:{change.old_path}", f"HEAD:{path}"]
+            proc = gitrun.attempt(_git, blobs, cwd, failing, diffscope.DiffError)
+            # A failure means the base blob is gone (deleted and re-added
+            # mid-range): fall back to a paired range diff.
+            diff = proc.stdout if proc.returncode == 0 else None
+            pathspec = [change.old_path, path]
         else:
-            diff = _git(["diff", "-M", "-U0", f"{base}...HEAD", "--", path], cwd=cwd).stdout
+            diff = None
+            pathspec = [path]
+        if diff is None:
+            in_range = ["diff", "-M", "-U0", f"{base}...HEAD", "--", *pathspec]
+            diff = gitrun.read(_git, in_range, cwd, failing, diffscope.DiffError)
         for start, lines in parse_diff(diff, syntax, file_lines):
             kind = classify(lines[0], start, span, syntax)
             normalized = normalize(lines)

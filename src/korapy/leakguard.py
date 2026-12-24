@@ -10,7 +10,7 @@ import os
 import re
 from typing import NamedTuple
 
-from korapy import settings
+from korapy import gitrun, settings
 
 #: A term's source for a configured entry.
 CONFIG_SOURCE = "korapy.toml"
@@ -133,6 +133,18 @@ def _excerpt(line):
     return line.strip()[:EXCERPT_LEN]
 
 
+def _undecodable_spelling(lowered):
+    """A regex for a term whose non-ASCII characters may not have decoded.
+
+    A file in a legacy encoding reaches the scan with `gitrun.UNDECODABLE`
+    in their place, so that counts as a match: the guard fails closed.
+    """
+    return "".join(
+        re.escape(char) if char.isascii() else f"[{re.escape(char)}{gitrun.UNDECODABLE}]"
+        for char in lowered
+    )
+
+
 def _compile(terms):
     """Each term as a ``(term, matcher)`` pair; the matcher maps a line to a
     ``(start, end)`` span or None. The one place that compiles patterns."""
@@ -141,6 +153,9 @@ def _compile(terms):
         if term.kind == "pattern":
             regex = re.compile(term.text, re.IGNORECASE)
             compiled.append((term, lambda line, regex=regex: _span(regex.search(line))))
+        elif not term.text.isascii():
+            regex = re.compile(_undecodable_spelling(term.text.lower()))
+            compiled.append((term, lambda line, regex=regex: _span(regex.search(line.lower()))))
         else:
             lowered = term.text.lower()
             compiled.append((term, lambda line, lowered=lowered: _substr(line, lowered)))
