@@ -2178,6 +2178,22 @@ class DriveReclaimVerbTest(unittest.TestCase):
                                                         code = drivehub.cmd_drive(args)
         return code, out.getvalue(), err.getvalue(), rmi
 
+    def test_reclaim_rereads_live_units_and_entries_before_removing(self):
+        target = self.old_build_dir()
+        with mock.patch.object(
+            drivehub.drive, "manual_reclaim", return_value=drivehub.drive.OK
+        ) as manual:
+            self.run_reclaim(
+                self.write_ops(),
+                ["entry"],
+                [],
+                argparse.Namespace(drive_verb="reclaim", plan=False, json=False, max_paths=None),
+            )
+        passed = manual.call_args.kwargs
+        self.assertEqual(passed["entries_fn"](), ["entry"])
+        self.assertEqual(passed["live_fn"](), set())
+        self.assertTrue(os.path.exists(target))
+
     def test_reclaim_sweeps_dirs_and_images_then_stamps(self):
         import time
 

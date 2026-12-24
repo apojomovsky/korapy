@@ -875,6 +875,59 @@ class RunAnswerSettlementTest(unittest.TestCase):
         self.assertIn("lists again", logged)
         self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
 
+    def test_launcher_error_quoting_a_permanent_reason_keeps_retrying(self):
+        # Any relabel attempt would call the tracker factory, which refuses here.
+
+        def no_tracker(repo):
+            raise AssertionError("no label for a launcher error")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        for text in ("port unclaimed", "resumes exhausted", "no driving project"):
+            with self.subTest(text=text):
+
+                def failing_launch(*args, **kwargs):
+                    raise RuntimeError(text)
+
+                events = []
+                result, _logged = self.settle(
+                    [self.board_item(tracker_updated_at=1000.0)],
+                    {("app", 12): [body]},
+                    tracker_factory=no_tracker,
+                    launcher=failing_launch,
+                    answered_max_age_s=60,
+                    events=events,
+                )
+                self.assertEqual(result["refused"], [("app", 12, text)])
+                self.assertEqual(events, [])
+
+    def test_mixed_refusals_relabel_only_the_permanent_ticket(self):
+        labeled, tracker_factory, wanted = self.resume_labels()
+
+        def failing_launch(*args, **kwargs):
+            raise RuntimeError("unclaimed port")
+
+        comments = {
+            ("app", number): [
+                answer.comment_body(
+                    marker=answer.marker_line("app", number), chosen="ship it", option=2, total=2
+                )
+            ]
+            for number in (12, 13)
+        }
+        result, _logged = self.settle(
+            [
+                self.board_item(number=12, tracker_updated_at=1000.0),
+                self.board_item(number=13, agent="", tracker_updated_at=1000.0),
+            ],
+            comments,
+            tracker_factory=tracker_factory,
+            launcher=failing_launch,
+            answered_max_age_s=60,
+        )
+        self.assertEqual(len(result["refused"]), 2)
+        self.assertEqual(labeled, [("app", 13, wanted)])
+
     def test_stale_backoff_resume_refusal_keeps_retrying_without_relabeling(self):
         # Any relabel attempt would call the tracker factory, which refuses here.
 

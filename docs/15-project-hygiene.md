@@ -309,6 +309,10 @@ then ticket-keyed directories, then images, all bounded by
 one sweep reaches the images a just-removed worktree was pinning:
 after the worktree removals the sweep re-resolves the live tags
 without the removed worktrees before planning the images.
+Just before each phase removes anything, the sweep (the automatic
+one and `drive reclaim`) re-reads the live units and the registry, so
+an agent started since the plan keeps its worktree, with the reason;
+an unreadable registry keeps them all.
 
 ### 4.6 Unremovable entries
 

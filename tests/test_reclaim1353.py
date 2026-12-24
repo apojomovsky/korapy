@@ -6,6 +6,7 @@ images a just-removed worktree was pinning. Fakes only: no git, no
 docker, no network, no real state dirs.
 """
 
+import dataclasses
 import errno
 import io
 import os
@@ -426,6 +427,9 @@ class WorktreeSweepTest(unittest.TestCase):
         images=(),
         live=frozenset(),
         max_paths=25,
+        entries=None,
+        entries_fn=None,
+        live_fn=None,
     ):
         removed = []
 
@@ -445,8 +449,10 @@ class WorktreeSweepTest(unittest.TestCase):
             list_images=lambda prefix: list(images),
             list_containers=lambda: [],
             resolve_tags=lambda script, checkouts: set(),
-            entries=[finished_entry("acme", 1102)],
+            entries=[finished_entry("acme", 1102)] if entries is None else entries,
             live=None if live is None else set(live),
+            entries_fn=entries_fn,
+            live_fn=live_fn,
             list_worktrees=lambda root, setting: empty_listing(),
             worktrees_setting=".worktrees/",
             env=self.env,
@@ -531,6 +537,136 @@ class WorktreeSweepTest(unittest.TestCase):
         )
         self.assertEqual(removed, [])
         self.assertTrue(any(path == kept for kept, _reason in outcome.kept))
+
+    def two_worktree_sweep(self, **readers):
+        """Two merged worktrees (1102, 1103) planned safe, then re-checked."""
+        ops = self.write_ops()
+        first = self.wt_path(ops)
+        second = os.path.join(os.path.dirname(first), "1103-slug")
+        os.makedirs(second)
+        plan = self.merged_plan(first)
+        plan.registered.extend(
+            dataclasses.replace(row, path=second, branch="feat/1103-slug")
+            for row in list(plan.registered)
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({}, None),
+            git_run=lambda args, cwd: None,
+            **readers,
+        )
+        self.assertTrue(outcome.swept)
+        return outcome, removed, first, second
+
+    def open_entry(self, agent, started_at):
+        return {
+            "id": agent,
+            "started_at": started_at,
+            "last_seen": NOW,
+            "ticket": {"repo": "acme", "number": 1102},
+        }
+
+    def test_unit_started_since_the_plan_keeps_only_its_worktree(self):
+        outcome, removed, first, second = self.two_worktree_sweep(live_fn=lambda: {("acme", 1102)})
+        self.assertEqual(removed, [second])
+        self.assertEqual(outcome.kept, [(first, "a live unit holds ticket acme-1102")])
+
+    def test_units_started_on_both_tickets_keep_both_worktrees(self):
+        outcome, removed, first, second = self.two_worktree_sweep(
+            live_fn=lambda: {("acme", 1102), ("acme", 1103)}
+        )
+        self.assertEqual(removed, [])
+        self.assertEqual({path for path, _reason in outcome.kept}, {first, second})
+
+    def test_entry_opened_since_the_plan_keeps_only_its_worktree(self):
+        outcome, removed, first, second = self.two_worktree_sweep(
+            entries_fn=lambda: [
+                finished_entry("acme", 1102),
+                self.open_entry("agent-new", NOW - 1),
+            ]
+        )
+        self.assertEqual(removed, [second])
+        self.assertEqual(outcome.kept, [(first, "an agent opened ticket acme-1102 since the plan")])
+
+    def test_second_agent_on_an_already_open_ticket_keeps_the_worktree(self):
+        old = self.open_entry("agent-old", NOW - 500)
+        _outcome, removed, _first, second = self.two_worktree_sweep(
+            entries=[old],
+            entries_fn=lambda: [old, self.open_entry("agent-new", NOW - 1)],
+        )
+        self.assertEqual(removed, [second])
+
+    def test_entry_already_open_at_the_plan_changes_nothing(self):
+        old = self.open_entry("agent-old", NOW - 500)
+        _outcome, removed, first, second = self.two_worktree_sweep(
+            entries=[old], entries_fn=lambda: [old]
+        )
+        self.assertEqual(sorted(removed), [first, second])
+
+    def test_unreadable_live_reread_keeps_every_worktree(self):
+        def raising():
+            raise OSError("units unreadable")
+
+        for live_fn in (raising, lambda: None):
+            with self.subTest(live_fn=live_fn):
+                self.setUp()
+                outcome, removed, first, second = self.two_worktree_sweep(live_fn=live_fn)
+                self.assertEqual(removed, [])
+                self.assertEqual(
+                    sorted(outcome.kept),
+                    [(first, "live units unreadable"), (second, "live units unreadable")],
+                )
+
+    def test_unreadable_registry_reread_keeps_every_worktree(self):
+        def raising():
+            raise OSError("registry unreadable")
+
+        for entries_fn in (raising, lambda: None):
+            with self.subTest(entries_fn=entries_fn):
+                self.setUp()
+                outcome, removed, first, second = self.two_worktree_sweep(entries_fn=entries_fn)
+                self.assertEqual(removed, [])
+                self.assertEqual(
+                    sorted(outcome.kept),
+                    [
+                        (first, "registry unreadable at apply"),
+                        (second, "registry unreadable at apply"),
+                    ],
+                )
+
+    def test_manual_reclaim_keeps_a_worktree_whose_unit_started_mid_sweep(self):
+        ops = self.write_ops()
+        path = self.wt_path(ops)
+        removed = []
+        out = io.StringIO()
+        code = drive.manual_reclaim(
+            [ops],
+            now=NOW,
+            out=out,
+            err=io.StringIO(),
+            max_paths=25,
+            make_remove=lambda roots: removed.append,
+            remove_image=removed.append,
+            scan=lambda root: [],
+            list_images=lambda prefix: [],
+            list_containers=lambda: [],
+            resolve_tags=lambda script, checkouts: set(),
+            entries=[],
+            live=set(),
+            entries_fn=lambda: [],
+            live_fn=lambda: {("acme", 1102)},
+            list_worktrees=lambda root, setting: empty_listing(),
+            worktrees_setting=".worktrees/",
+            state_path=None,
+            env=self.env,
+            gc_plan=lambda clone, **kwargs: self.merged_plan(path),
+            pr_index_fn=lambda clone: ({}, None),
+            git_run=lambda args, cwd: None,
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertEqual(removed, [])
+        self.assertIn("a live unit holds ticket acme-1102", out.getvalue())
 
     def test_open_pr_worktree_stays_silent(self):
         ops = self.write_ops()
