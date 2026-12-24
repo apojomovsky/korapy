@@ -1090,6 +1090,20 @@ class GatherWiring(unittest.TestCase):
         rows = tickets.build_section(now=T0, **found)
         self.assertEqual([row["stage"] for row in rows], ["working"])
 
+    def test_gather_judges_live_workers_by_the_callers_registry_view(self):
+        from unittest import mock
+
+        from korapy import registry, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_claim_without_a_pull()
+        held = {"project": "proj-a", "repo": "repo-a", "number": 1}
+        rows = [({"id": "unit-1", "role": "worker", "ticket": held}, registry.LIVE)]
+        with mock.patch.object(registry, "visible", side_effect=AssertionError("read twice")):
+            found = tickets.gather(now=T0, drive_view={}, registry_view=rows)
+        self.assertEqual(found["live_workers"], {(REPO, 1)})
+
     def test_gather_reviewer_only_claim_stays_queued(self):
         from korapy import registry, tickets
 

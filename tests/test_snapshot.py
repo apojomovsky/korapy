@@ -2568,38 +2568,30 @@ class DefaultUnitTrees(unittest.TestCase):
     UNIT = "korapy-agent-lib-5"
 
     def test_unit_ids_under_known_prefixes_are_read(self):
-        from korapy import snapshot as snap
-
         entries = [{"id": self.UNIT, "host": HOST}]
         with mock.patch("korapy.units.tree_table", return_value="TABLE") as table:
-            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), "TABLE")
+            self.assertEqual(registry.default_unit_trees(entries, ["korapy-agent-"], HOST), "TABLE")
         table.assert_called_once_with([self.UNIT])
 
     def test_foreign_and_other_host_ids_are_never_read(self):
-        from korapy import snapshot as snap
-
         entries = [
             {"id": "codex-abc", "host": HOST},
             {"id": self.UNIT, "host": "host-2"},
         ]
         with mock.patch("korapy.units.tree_table", return_value={}) as table:
-            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+            self.assertEqual(registry.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
         table.assert_called_once_with([])
 
     def test_hostless_ids_are_never_read(self):
-        from korapy import snapshot as snap
-
         entries = [{"id": self.UNIT}]
         with mock.patch("korapy.units.tree_table", return_value={}) as table:
-            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+            self.assertEqual(registry.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
         table.assert_called_once_with([])
 
     def test_an_unreadable_table_reads_as_no_table(self):
-        from korapy import snapshot as snap
-
         entries = [{"id": self.UNIT, "host": HOST}]
         with mock.patch("korapy.units.tree_table", side_effect=OSError("no bus")):
-            self.assertIsNone(snap.default_unit_trees(entries, ["korapy-agent-"], HOST))
+            self.assertIsNone(registry.default_unit_trees(entries, ["korapy-agent-"], HOST))
 
     def test_collect_kwargs_forwards_the_table_to_visible(self):
         seen = {}
@@ -2609,7 +2601,14 @@ class DefaultUnitTrees(unittest.TestCase):
             seen.update(kw)
             return view_rows
 
+        gathered = {}
+
+        def fake_gather(**kw):
+            gathered.update(kw)
+            return {"issues": []}
+
         with (
+            mock.patch("korapy.tickets.gather", side_effect=fake_gather),
             mock.patch("korapy.snapshot._settings_root", return_value=None),
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
@@ -2631,6 +2630,8 @@ class DefaultUnitTrees(unittest.TestCase):
             kwargs = snapshot.collect_kwargs()
         self.assertEqual(kwargs["unit_trees"], "TABLE")
         self.assertEqual(seen.get("trees"), "TABLE")
+        # The ticket section judges workers by these same rows.
+        self.assertIs(gathered.get("registry_view"), view_rows)
 
 
 class CollectKwargsOpsRoot(unittest.TestCase):

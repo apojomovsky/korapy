@@ -3983,7 +3983,11 @@ def _default_live(registered, *, mapping=None, git=None):
     return {
         (project, *project_tracker_key(project, (repo, number), mapping))
         for project, repo, number in launch.admission_state(
-            registered, units.list_units, registry.config(), ""
+            registered,
+            units.list_units,
+            registry.config(),
+            "",
+            trees=registry.host_trees(registered=registered),
         )
     }
 

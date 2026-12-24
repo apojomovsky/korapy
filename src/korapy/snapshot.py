@@ -679,32 +679,6 @@ def default_transcript_ages(registry_view, unit_tickets=None, now=None, host=Non
     return out
 
 
-def default_unit_trees(entries, prefixes, host):
-    """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
-
-    The thin seam `collect_kwargs` reads through (tests inject fakes at
-    this name): entries are the registry entries as `registry.load_all`
-    returns. An entry without a recorded host is never queried: the
-    judge (`registry.status`) treats a hostless entry as foreign, so
-    querying it would only spend a manager read on a table the judge
-    ignores. None when the manager cannot be asked, so the caller reads
-    heartbeat-only liveness, never worse; {} when no entry names a
-    unit, without touching the manager at all.
-    """
-    from korapy import units
-
-    try:
-        ids = [
-            entry.get("id")
-            for entry in entries or ()
-            if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
-        ]
-        wanted = units.agent_units(ids, prefixes or ())
-        return units.tree_table(sorted(wanted))
-    except Exception:  # noqa: BLE001 - an unreadable table reads as no table
-        return None
-
-
 def _missing_unit_entry(unit, ticket, host):
     """The registry-shaped entry for a live unit the registry never saw (pure).
 
@@ -1889,18 +1863,18 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - without names nothing is attributable
         registered = exc
     try:
-        if isinstance(registered, Exception):
-            prefixes = {resolved["agents.unit_prefix"]}
-        else:
-            prefixes = {entry.unit_prefix for entry in registered}
-            prefixes.add(resolved["agents.unit_prefix"])
         # The registry dir is read twice per snapshot: once here for the
         # unit table and once inside `registry.visible`. An agent that
         # registers between the two reads has no tree, so its row reads
         # heartbeat-only for one snapshot (fail-closed, never worse)
         # and self-heals on the next.
         loaded_entries = registry.load_all()
-        unit_trees = default_unit_trees(loaded_entries, prefixes, host)
+        unit_trees = registry.host_trees(
+            resolved["agents.unit_prefix"],
+            registered=() if isinstance(registered, Exception) else registered,
+            entries=loaded_entries,
+            host=host,
+        )
     except Exception:  # noqa: BLE001 - without a table liveness reads heartbeat-only
         loaded_entries = []
         unit_trees = None
@@ -2033,7 +2007,11 @@ def collect_kwargs() -> dict:
     try:
         tickets_view = tickets.build_section(
             now=now,
-            **tickets.gather(now=now, drive_view=drive_view),
+            **tickets.gather(
+                now=now,
+                drive_view=drive_view,
+                registry_view=() if isinstance(registry_view, Exception) else registry_view,
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         tickets_view = exc
