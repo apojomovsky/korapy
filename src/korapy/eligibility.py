@@ -61,7 +61,9 @@ class LinkedPull:
     epoch seconds. `merged_at` is when the pull merged, else 0.0; the
     gate scopes a merged pull against the merge time, falling back to
     `updated_at` only when the listing carries no merge time. Both
-    default to zero for rows built without a tracker read.
+    default to zero for rows built without a tracker read. `author`
+    is the pull's login and `from_fork` whether its branch lives in a
+    fork; an unknown author reads as an outside one.
     """
 
     number: int
@@ -70,6 +72,8 @@ class LinkedPull:
     review: str = ""
     updated_at: float = 0.0
     merged_at: float = 0.0
+    author: str = ""
+    from_fork: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,16 @@ def merged_in_scope(pull, claimed_at):
     if not isinstance(merged_at, (int, float)) or merged_at >= claimed_at:
         return True
     return False
+
+
+def open_pulls(pulls) -> list:
+    """The open pull requests among a row's linked pulls, in order. Pure.
+
+    The one open-pull rule behind the gate, the area lock, the review
+    and merge steps and the sweeps. Unreadable pulls (None) read as
+    none open here; readers that must fail closed check None first.
+    """
+    return [pull for pull in pulls or () if getattr(pull, "state", "") == "open"]
 
 
 def merged_pull(row: TicketRow):
@@ -306,7 +320,7 @@ def area_hold(candidate: TicketRow, rows, *, prefix: str, hold_until_merged: boo
                 holds = True
             else:
                 try:
-                    holds = any(getattr(pull, "state", "") == "open" for pull in pulls)
+                    holds = bool(open_pulls(pulls))
                 except TypeError:
                     holds = False
         if not holds:

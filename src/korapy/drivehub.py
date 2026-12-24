@@ -996,6 +996,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 max_unknown_passes=max_unknown_passes,
                 unknown_streak_path=streak_path,
                 worker_resumes=inputs.get("worker_resumes"),
+                operators=inputs.get("operators"),
                 worker_resume_max=host_settings["drive.worker_resume_max"],
                 worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
                 project_order=drive.ordered_projects(

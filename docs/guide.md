@@ -333,7 +333,8 @@ tickets carrying that label select: `korapy init` writes
 `ready = "ready"` for new projects, while existing projects keep
 dispatching everything until they set it. A ticket
 with an open linked pull stays selected: the gate refuses the fresh
-start on it, routes a finished worker to a reviewer takeover, and
+start on it, routes a finished worker to a reviewer (even when its
+claim is already released, given exactly one open pull), and
 grades an approving record as merge-ready, so the row stays visible
 instead of reading as withdrawn. The same file carries the project's slot
 `floor` and `ceiling`: with the host total full, a project below its

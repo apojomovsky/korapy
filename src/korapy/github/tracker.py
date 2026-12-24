@@ -210,6 +210,23 @@ def _parse_created_at(payload):
         raise _fail(f"bad created_at {text!r}") from None
 
 
+def _fork_flag(payload) -> bool | None:
+    """Whether a pulls-endpoint object comes from a fork, else None. Pure.
+
+    A null ``head.repo`` (the source repository was deleted) never
+    heals, so it reads as a fork; a missing or odd flag reads as None
+    and the caller fails closed its own way.
+    """
+    head = payload.get("head") if isinstance(payload, dict) else None
+    if not isinstance(head, dict) or "repo" not in head:
+        return None
+    head_repo = head["repo"]
+    if head_repo is None:
+        return True
+    fork = head_repo.get("fork") if isinstance(head_repo, dict) else None
+    return fork if isinstance(fork, bool) else None
+
+
 def _parse_names(entries, field):
     """Label or assignee names from a payload list, else ``TrackerError``."""
     if not isinstance(entries, list):
@@ -339,22 +356,10 @@ class GithubTracker:
                 raise
             except ValueError as err:
                 raise _fail(f"pull {repo}#{number} is not JSON: {err}") from err
-            fork = None
-            deleted = False
-            if isinstance(payload, dict):
-                head = payload.get("head")
-                if isinstance(head, dict):
-                    head_repo = head.get("repo")
-                    if head_repo is None and "repo" in head:
-                        deleted = True
-                    elif isinstance(head_repo, dict):
-                        fork = head_repo.get("fork")
-            if deleted:
-                self._forks[key] = True
-            else:
-                if not isinstance(fork, bool):
-                    raise _fail(f"pull {repo}#{number} has no fork flag")
-                self._forks[key] = fork
+            fork = _fork_flag(payload)
+            if fork is None:
+                raise _fail(f"pull {repo}#{number} has no fork flag")
+            self._forks[key] = fork
         return self._forks[key]
 
     def _parse(self, repo, payload, *, forks=True) -> iface.TrackerItem:
@@ -370,9 +375,11 @@ class GithubTracker:
         merged encoding, so its items keep reading ``"closed"``. The
         merge time rides along as ``merged_at`` (0.0 when the payload
         carries none), so the scope reads the merge, not the last
-        activity. With ``forks`` False the fork lookup is skipped
-        (the item reads as not from a fork): the pulls index needs no
-        fork info and must not spend a call per pull request on it.
+        activity. With ``forks`` False the fork lookup is skipped and
+        the flag comes from the payload's own ``head``: the pulls
+        index must not spend a call per pull request on it. A payload
+        with no readable flag then reads as from a fork, failing
+        closed.
         """
         if not isinstance(payload, dict):
             raise _fail(f"item is not an object: {payload!r}")
@@ -424,7 +431,7 @@ class GithubTracker:
             updated_at=updated_at,
             merged_at=merged_at,
             created_at=created_at,
-            from_fork=(self._from_fork(repo, number) if forks else False)
+            from_fork=(self._from_fork(repo, number) if forks else _fork_flag(payload) is not False)
             if kind == "pr"
             else False,
             agent=field_value_of(labels, "agent"),
@@ -599,8 +606,8 @@ class GithubTracker:
         pages run out (then the index is partial and ``complete`` is
         False). A missing or malformed page is a ``TrackerError``,
         never a partial list. The parse skips the per-pull fork
-        lookup: the index needs no fork info, and one extra call per
-        pull request is what the per-ticket lookup cost before.
+        lookup, which would cost one extra call per pull request: the
+        fork flag comes from the listing's own ``head``.
         """
         by_issue: dict[int, list] = {}
         closed_by_issue: dict[int, list] = {}

@@ -228,6 +228,21 @@ class AreaGateTest(unittest.TestCase):
         self.assertEqual((gated.verdict, gated.code), ("skip", "area"))
         self.assertEqual(gated.reason, "app#12: area `ci` held by app#34 pull #56, start refused")
 
+    def test_two_pulls_holding_the_area_are_both_named(self):
+        holder = row(
+            number=34,
+            labels=["area:ci"],
+            pulls=(LinkedPull(number=56, state="open"), LinkedPull(number=41, state="open")),
+        )
+        # The overrides map takes the per-area path, same words.
+        for caps in (None, {"area:ci": 1}):
+            with self.subTest(caps=caps):
+                reason = drive.area_refusal(
+                    row(number=12, labels=["area:ci"]), [holder], prefix="area:", area_caps=caps
+                )
+                assert reason is not None
+                self.assertIn("held by app#34 pulls #56, #41, start refused", reason)
+
     def test_unreadable_pulls_fail_closed_naming_the_outage(self):
         candidate = gate_candidate()
         holder = row(number=34, labels=["area:ci"], pulls=None)

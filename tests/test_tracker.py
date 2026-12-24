@@ -1552,6 +1552,33 @@ class PullsIndexTest(unittest.TestCase):
         base = self.OPEN if state == "open" else self.CLOSED
         self.gh.add(base if page == 1 else base + f"&page={page}", pulls)
 
+    def test_the_listing_carries_author_and_fork_without_a_call(self):
+        no_flag = pr_payload(12, "Closes #7")
+        no_flag["head"] = {"ref": "topic-12", "repo": {}}
+        deleted = pr_payload(11, "Closes #7")
+        deleted["head"] = {"ref": "topic-11", "repo": None}
+        self.listing(
+            [
+                pr_payload(9, "Closes #7"),
+                pr_payload(10, "Closes #7", fork=True, user={"login": "stranger"}),
+                deleted,
+                no_flag,
+            ]
+        )
+        found = self.adapter.pulls_index("acme/app", 5)
+        self.assertEqual(
+            [(item.number, item.author, item.from_fork) for item in found.by_issue[7]],
+            [
+                (9, "alice", False),
+                (10, "stranger", True),
+                (11, "alice", True),
+                # No readable flag: read as a fork, failing closed.
+                (12, "alice", True),
+            ],
+        )
+        self.assertEqual(found.calls, 1)
+        self.assertEqual(len(self.gh.calls), 1)
+
     def numbers(self, found, number):
         return sorted(item.number for item in found.by_issue.get(number, ()))
 

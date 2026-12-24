@@ -36,6 +36,10 @@ def done(argv, returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 
+#: The maintainers the plan inputs carry to the gate.
+OPERATORS = {"acme/lib": ["alice"]}
+
+
 class TableRun:
     """A `run` fake answering list-units and show from a unit table."""
 
@@ -289,7 +293,7 @@ class ForeignHoldersTest(unittest.TestCase):
             mock.patch.object(drive.projects, "load_all", return_value=[project]),
             mock.patch.object(drive.settings, "repo_names", return_value=["lib"]),
             mock.patch.object(drive.syncli, "repo_operators", return_value=({}, None)),
-            mock.patch.object(drive, "production_operators", return_value=(None, None)),
+            mock.patch.object(drive, "production_operators", return_value=(OPERATORS, None)),
             mock.patch.object(drive, "shared_hold_label_problem", return_value=None),
             mock.patch.object(drive, "production_repo_maps", return_value={}),
             mock.patch.object(drive, "production_stuck_inputs", return_value=(None, None, None)),
@@ -312,6 +316,7 @@ class ForeignHoldersTest(unittest.TestCase):
                 now=123.0, git=lambda *args: done(args)
             )
         self.assertIsNone(problem)
+        self.assertEqual(inputs["operators"], OPERATORS)
         self.assertEqual(inputs["held_worktrees"], {})
         self.assertNotIn("\n", note)
         self.assertIn("cannot read unit directories", note)

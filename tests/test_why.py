@@ -826,6 +826,28 @@ class ProductionPlanRowOpenPrTest(unittest.TestCase):
         self.assertEqual(found["verdict"], "skip")
         self.assertIn("pull #9 is open, not a fresh start", found["reason"])
 
+    def test_a_released_finished_worker_reads_as_the_pass_routes_it(self):
+        # The plan row judges the pull author by the same operators.
+        # Only the kind is pinned: this store holds no pull row, so the
+        # hold check on the pull's labels skips the routed review.
+        for author, kind in (("alice", "review"), ("stranger", "start")):
+            with self.subTest(author=author):
+                fake = FakeTracker([reading(repo="acme/app", number=7, updated_at=1900.0)])
+                fake.index["acme/app"] = {
+                    7: [reading(repo="acme/app", number=9, kind="pr", author=author)]
+                }
+                setup = self.setup_with()
+                assert isinstance(setup.inputs, dict)
+                setup.inputs["finished_for"] = {("acme/app", 7): ("agent-7", "worker", "ok")}
+                setup.inputs["operators"] = {"acme/app": ["alice"]}
+                index_for = drive.pulls_index_for(lambda repo: fake)
+                with mock.patch.object(
+                    drive, "production_pull_index", return_value=(index_for, None)
+                ):
+                    found = why._production_plan_row(setup, ["acme/app"], 7)
+                assert found is not None
+                self.assertEqual(found["kind"], kind, found["reason"])
+
     def test_pull_index_problem_is_a_setup_error(self):
         with mock.patch.object(
             drive, "production_pull_index", return_value=(None, "test pulls problem")
