@@ -1086,7 +1086,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
         )
         by_repo: dict = {}
         for project in registered:
-            root_entries = resolved[project.root]
+            root_entries = drive.resolved_entries(resolved, project.root)
             mapping, problem = trackers.production_trackers(
                 project.root,
                 list(root_entries),

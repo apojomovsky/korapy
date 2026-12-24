@@ -72,8 +72,9 @@ FRESH_KINDS = ("start", "research")
 WAITING_KINDS = ("resume", "fix", "review")
 
 #: Every dispatch kind: fresh starts plus the in-flight work that may use
-#: the reserve. The one tuple of valid kinds; the launch gate validates
-#: against it.
+#: the reserve. The one tuple of valid kinds: the launch gate, the policy
+#: answers, the gate order and the timeline all read it or its two parts,
+#: never a tuple of their own.
 KINDS = FRESH_KINDS + WAITING_KINDS
 
 

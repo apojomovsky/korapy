@@ -14,7 +14,7 @@ import unittest
 from collections.abc import Iterable
 from unittest import mock
 
-from korapy import board, boardcli, boardstatus, registry, repomaps, settings, sync, units
+from korapy import board, boardcli, boardstatus, drive, registry, repomaps, settings, sync, units
 from korapy import tracker as iface
 from korapy import projects as projects_mod
 from korapy.github.board import BoardSchema, FieldDef
@@ -772,33 +772,25 @@ class LiveAgreementCase(SweepCase):
         )
 
     def loop_live(self, store, now):
-        """The pass's own live set over the store's claims."""
-        live_units, agent_states, agent_tickets = repomaps.production_status_inputs(
-            self.registered, now=now, path=self.regdir
-        )
-        return repomaps.status_live_keys(
-            store.claims_all(),
-            live_units=live_units,
-            agent_states=agent_states,
-            agent_tickets=agent_tickets,
-        )
+        """The pass's own live set over the store's claims.
 
-    def loop_live_without_units(self, store, now):
-        """The pass's live set when the unit listing is down: registry only.
-
-        Mirrors the pass's per-source degradation (a dead unit listing
-        reads as no live units while the registry inputs survive), so
-        the sweep's agreement with it pins the shared resolver instead
-        of the outage.
+        Built by the pass's real input builder
+        (`drive.production_plan_inputs`), so a change to how the pass
+        degrades or keys its liveness shows up here. Only the foreign
+        worktree read is faked: it asks the host's service manager.
         """
-        agent_states, _, agent_tickets = repomaps.production_stuck_inputs(
-            self.registered, now=now, path=self.regdir
-        )
-        return repomaps.status_live_keys(
+        with (
+            mock.patch.dict(os.environ, {"KORAPY_STATE": self.tmp.name}),
+            mock.patch.object(drive, "foreign_worktree_holders", return_value={}),
+        ):
+            inputs, _note, problem = drive.production_plan_inputs(now=now)
+        self.assertIsNone(problem)
+        assert inputs is not None
+        return drive.status_live_keys(
             store.claims_all(),
-            live_units=frozenset(),
-            agent_states=agent_states,
-            agent_tickets=agent_tickets,
+            live_units=inputs["live_units"],
+            agent_states=inputs["agent_states"],
+            agent_tickets=inputs["agent_tickets"],
         )
 
     def break_units(self):
@@ -851,7 +843,7 @@ class LiveAgreementCase(SweepCase):
         with mock.patch("sys.stderr", err), self.open_store() as store:
             live = self.sweep_live(store, T0)
             self.assertEqual(live, {(REPO, 7)})
-            self.assertEqual(live, self.loop_live_without_units(store, T0))
+            self.assertEqual(live, self.loop_live(store, T0))
         self.assertIn("cannot read live units", err.getvalue())
 
     def test_unit_outage_keeps_a_stale_registry_claim_for_both(self):
@@ -863,7 +855,7 @@ class LiveAgreementCase(SweepCase):
         with mock.patch("sys.stderr", err), self.open_store() as store:
             live = self.sweep_live(store, T0)
             self.assertEqual(live, {(REPO, 7)})
-            self.assertEqual(live, self.loop_live_without_units(store, T0))
+            self.assertEqual(live, self.loop_live(store, T0))
         self.assertIn("cannot read live units", err.getvalue())
 
     def test_unit_outage_newest_registry_entry_wins_for_both(self):
@@ -885,7 +877,7 @@ class LiveAgreementCase(SweepCase):
         with mock.patch("sys.stderr", err), self.open_store() as store:
             live = self.sweep_live(store, T0)
             self.assertEqual(live, set())
-            self.assertEqual(live, self.loop_live_without_units(store, T0))
+            self.assertEqual(live, self.loop_live(store, T0))
         tracker = FakeBoardTracker([card(7, status="Claimed")])
         code = self.sweep([entry()], [tracker], plan=True, live=live)
         self.assertEqual(code, 1)
@@ -901,7 +893,7 @@ class LiveAgreementCase(SweepCase):
         with mock.patch("sys.stderr", err), self.open_store() as store:
             live = self.sweep_live(store, T0)
             self.assertEqual(live, set())
-            self.assertEqual(live, self.loop_live_without_units(store, T0))
+            self.assertEqual(live, self.loop_live(store, T0))
         tracker = FakeBoardTracker([card(7, status="Claimed")])
         code = self.sweep([entry()], [tracker], plan=True, live=live)
         self.assertEqual(code, 1)

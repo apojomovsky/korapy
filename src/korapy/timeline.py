@@ -177,10 +177,9 @@ RELEASE_CAUSES = (
 #: resume event carries. Anything else reads as absent.
 RESUME_OUTCOMES = ("failed", "timed-out")
 
-#: Start kinds the drive journals: the admission fresh kinds plus the
-#: resume, fix and review proceedings (`drive.SUMMARY_KINDS`).
-#: Anything else reads as a plain start.
-START_KINDS = admission.FRESH_KINDS + ("resume", "fix", "review")
+#: Start kinds the drive journals: every dispatch kind. Anything else
+#: reads as a plain start.
+START_KINDS = admission.KINDS
 
 #: The pulls-listing budget for one timeline read: the drive pass's
 #: own cap vocabulary would pull ``drive`` (and its socket seam) into
