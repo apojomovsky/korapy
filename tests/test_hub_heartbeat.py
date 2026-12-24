@@ -263,10 +263,46 @@ class InstallHeartbeatTimerTest(unittest.TestCase):
             hubcli.install_heartbeat_timer(env=home_env(), run=run, beat_s=30)
         self.assertEqual(ctx.exception.exit_code, 3)
 
+    def test_every_step_reaches_the_shared_run_step(self):
+        from korapy import drive, hubcli, units
+
+        def seam(argv, timeout):
+            return proc("")
+
+        with mock.patch.object(units, "run_step", side_effect=[proc(""), proc("")]) as reached:
+            hubcli.install_heartbeat_timer(env=home_env(), run=seam, beat_s=30)
+        self.assertEqual(
+            reached.call_args_list,
+            [
+                mock.call(seam, ["systemctl", "--user", *step], drive.TIMER_TIMEOUT_S)
+                for step in (
+                    ["daemon-reload"],
+                    ["enable", "--now", hubcli.HEARTBEAT_TIMER_NAME],
+                )
+            ],
+        )
+
+    def test_a_raise_on_the_second_step_is_exit_3(self):
+        from korapy import hubcli, units
+
+        def run(argv, timeout):
+            if "enable" in argv:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return proc("")
+
+        with self.assertRaises(units.Unreachable) as ctx:
+            hubcli.install_heartbeat_timer(env=home_env(), run=run, beat_s=30)
+        self.assertEqual(ctx.exception.exit_code, 3)
+        self.assertIn("enable --now", str(ctx.exception))
+
     def test_an_unrunnable_systemctl_is_exit_3(self):
         from korapy import hubcli, units
 
-        for error in (OSError("noexec"), subprocess.SubprocessError("broken")):
+        for error in (
+            OSError("noexec"),
+            subprocess.SubprocessError("broken"),
+            subprocess.TimeoutExpired(["systemctl"], 30),
+        ):
             with self.subTest(error=repr(error)):
 
                 def run(argv, timeout, _error=error):

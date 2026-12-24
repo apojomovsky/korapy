@@ -170,7 +170,7 @@ def _exit_code(err):
 
 
 def _root(args):
-    root = args.root or settings.find_root(os.getcwd())
+    root = settings.resolve_root(args.root)
     if not root:
         raise launch.LaunchError(
             f"no {settings.PROJECT_FILE} above the working directory: pass --root"

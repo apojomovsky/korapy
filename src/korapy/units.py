@@ -85,9 +85,10 @@ def run_step(run, argv, timeout):
     `Unreachable` (exit 3), exactly like the production seam's
     returncode-127 answer: a seam raising `TimeoutExpired` must not
     escape as a traceback. Only the raise maps here; the caller grades
-    the returned result. `serve` and the drive timer install reach this
-    helper instead of spelling the mapping inline (`serve` never names
-    `subprocess` itself, which its import closure forbids).
+    the returned result. `serve`, the drive timer install and the
+    heartbeat install reach this helper instead of spelling the mapping
+    inline (`serve` never names `subprocess` itself, which its import
+    closure forbids).
     """
     try:
         return run(argv, timeout=timeout)
