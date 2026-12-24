@@ -313,16 +313,23 @@ Launch is one worker, one branch, one pull request:
   sets. Same-area serialization thus becomes cooperation: one worker
   in the area, no lock contention, where today two tickets would
   serialize across two workers.
-- One branch: the lead's. `worktrees.branch_for` ties a branch to one
-  ticket number (`_check_branch` refuses any other), so a batch
-  branch is always created as one member's branch; the lead is the
-  lowest member number, deterministically. When a re-scope keeps the
-  existing branch after the lead leaves, the creation-time name
-  persists and ownership passes to the new lowest member without a
-  rename: the loop carries the existing branch forward instead of
-  re-deriving it from the new lead's number, and any `_check_branch`
-  carve-out for that handoff belongs to step 2. The worktree is created for the
-  lead; every member keeps its own scratch dir
+- One branch, created as the lead's. `worktrees.branch_for` ties a
+  branch to one ticket number (`_check_branch` refuses any other), so
+  a batch branch is always created as one member's branch; the lead is
+  the lowest member number, deterministically. When a revert-in-place
+  re-scope keeps the existing branch after the lead leaves, the
+  creation-time name persists and ownership passes to the new lowest
+  member without a rename: the owner is then the lowest remaining
+  member, not the number in the name, and the loop carries the
+  existing branch forward instead of re-deriving it from the new
+  lead's number. The branch-number check stays creation-only: it runs
+  where a launch creates or finds a ticket's branch by that ticket's
+  number (`branch_for`, `ensure_worktree`), and a kept branch gets no
+  check against its new owner. Asked for the new lead's number,
+  `ensure_worktree` never finds the kept branch (and refuses it when
+  named), so step 2 carries the worktree forward without that lookup.
+  The worktree is created for the lead; every member keeps its own
+  scratch dir
   (`paths.ticket_scratch_dir` stays the one resolver) and the brief
   names each one.
 - Held members release through the backfill path. A held member
@@ -441,7 +448,8 @@ The ticket's acceptance split, after approval:
 2. The batch state and launch path. Deterministic ids, mint-before-
    gate with the provisional holder exclusion, gate-all gate,
    batch-waiting withhold, one-id claims with the area re-check
-   exclusion and hub grant symmetry, lead branch, held release
+   exclusion and hub grant symmetry, lead branch (its name kept after
+   a revert-in-place re-scope, section 3), held release
    through backfill, all-transient dissolve past `max_gate_waits`,
    journal events. Tests with a fake store, fake claims and a fake
    hub: members gate singly when dissolved, the second member never

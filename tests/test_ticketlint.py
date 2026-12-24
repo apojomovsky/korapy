@@ -14,6 +14,7 @@ import inspect
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -107,6 +108,12 @@ def findings_for(body, **kwargs):
     kwargs.setdefault("tracker", FakeTracker())
     kwargs.setdefault("repo", REPO)
     return {finding.rule: finding for finding in ticketlint.lint(body, **kwargs)}
+
+
+def r1_section():
+    """The R1 section of `docs/ticketing.md`, as one line."""
+    text = TICKETING.read_text(encoding="utf-8")
+    return " ".join(text.split("\n## R1 ")[1].split("\n## ")[0].split())
 
 
 class RuleIds(unittest.TestCase):
@@ -289,6 +296,42 @@ class R1QuotaWindow(unittest.TestCase):
             "## Acceptance\n"
         )
         self.assertIn("R1", findings_for(mixed))
+
+    def test_the_documented_window_is_the_one_the_check_uses(self):
+        windows = re.findall(r"at most (\d+) characters", r1_section())
+        self.assertEqual(len(windows), 1)
+        gap = int(windows[0])
+        for size, fires in ((gap, True), (gap + 1, False)):
+            filler = " " + "x" * (size - 2) + " "
+            for body in (f"quota{filler}87%", f"87%{filler}quota"):
+                with self.subTest(body=body):
+                    hit = ticketlint.check_r1(body)
+                    self.assertEqual(hit is not None, fires)
+
+    def test_a_quota_percentage_in_code_still_fires(self):
+        for body in ("```\nquota at 87%\n```\n", "The log said `quota at 87%` twice.\n"):
+            with self.subTest(body=body):
+                self.assertIsNotNone(ticketlint.check_r1(body))
+        self.assertRegex(r1_section(), r"(?i)quota[^.]*fires inside fenced code")
+
+    def test_every_kind_but_handles_fires_in_code(self):
+        private = {
+            "email address": PRIVATE_EMAIL,
+            "home path": PRIVATE_HOME,
+            "IPv4 address": PRIVATE_IP,
+            "IPv6 address": PRIVATE_IPV6,
+            "host name": "db.internal",
+            "quota percentage": "quota at 87%",
+        }
+        for kind, value in private.items():
+            for body in (f"```\n{value}\n```\n", f"The log said `{value}` twice.\n"):
+                with self.subTest(kind=kind, body=body):
+                    found = findings_for(body)
+                    self.assertIn("R1", found)
+                    self.assertIn(re.sub(r"IPv\d", "IP", kind), found["R1"].detail)
+        for body in ("```\n@someone-else\n```\n", "The log said `@someone-else` twice.\n"):
+            with self.subTest(kind="account handle", body=body):
+                self.assertIsNone(ticketlint.check_r1(body))
 
 
 class R2BareRefs(unittest.TestCase):

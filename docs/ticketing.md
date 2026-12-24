@@ -31,12 +31,16 @@ usage percentages tied to a deployment. Host names count only under
 private suffixes (`local`, `lan`, `home`, `internal`, `intranet`,
 `corp`, tailnet `ts.net` names); any other hostname reads as prose
 the check cannot tell from a word, so keep those out by hand. Quota
-or usage percentages count only when the number sits within a few
-words of the keyword (as in `quota at 87%`); a percentage further
-out reads as prose the check cannot tie to a deployment, so reword
-those by hand.
+or usage percentages count only when at most 12 characters on the same
+line separate the number and the keyword, in either order (as in
+`quota at 87%`). The window is deliberate: a percentage further out
+reads as prose the check cannot tie to a deployment, so a longer
+phrasing (`usage is currently at about 87%`) passes the check, and you
+reword it by hand.
 Handles inside fenced code or inline code never count (a decorator in
-pasted code is not a mention). Check: the R1 lint finding;
+pasted code is not a mention). Every other R1 kind, a quota percentage
+included, fires inside fenced code and inline code too: a leak in a
+fence is still a leak. Check: the R1 lint finding;
 never file while it fires.
 
 ## R2 refs

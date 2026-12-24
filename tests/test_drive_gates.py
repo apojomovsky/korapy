@@ -10,14 +10,17 @@ import calendar
 import inspect
 import io
 import os
+import re
 from dataclasses import replace
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from korapy import (
     accounts,
     admission,
+    backfill,
     board,
     drive,
     eligibility,
@@ -32,6 +35,9 @@ from korapy.github import tracker as ghtracker
 from tests.test_drive import assert_quiet_except_bucket, driven_for, policy_source, stored
 from tests.test_eligibility import item as board_item
 from tests.test_tracker import FakeRun, FakeTracker, pr_payload, reading
+
+
+DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
 
 
 def request(repo="app", number=7, kind="start", weight=0.0):
@@ -537,6 +543,14 @@ class HeldWorktreeGateTest(unittest.TestCase):
         self.assertIn("fresh start", gated.reason)
 
 
+def outside_work_rule():
+    """The dispatch-loop paragraph on work started outside the loop."""
+    for paragraph in DISPATCH_LOOP.read_text(encoding="utf-8").split("\n\n"):
+        if paragraph.startswith("Work started outside the loop"):
+            return paragraph
+    raise AssertionError("docs/04-dispatch-loop.md lost its outside-the-loop paragraph")
+
+
 class HoldGateTest(unittest.TestCase):
     def test_a_hold_label_on_the_ticket_skips(self):
         gated = gate(
@@ -545,6 +559,39 @@ class HoldGateTest(unittest.TestCase):
         )
         self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
         self.assertIn("hold", gated.reason)
+
+    def test_hold_keeps_every_documented_kind_off_the_ticket(self):
+        rule = outside_work_rule()
+        spans = re.findall(r"`([^`]+)`", rule)
+        self.assertEqual({span for span in spans if span in admission.KINDS}, set(admission.KINDS))
+        self.assertIn("board.hold_label", spans)
+        worker = drive.mint_agent("app", 7, host="host-1", now=1000.0)
+        for kind in admission.KINDS:
+            agent = worker if kind in ("resume", "fix", "review") else ""
+            fields = (
+                {"finished": {("app", 7): (worker, "worker", "ok")}} if kind == "review" else {}
+            )
+            for labels, held in ((["hold"], True), ([], False)):
+                with self.subTest(kind=kind, labels=labels):
+                    gated = gate(
+                        entry(kind=kind, row_=row(agent=agent)),
+                        read_labels=labels_for({("issue", "app", 7): labels}),
+                        **fields,
+                    )
+                    self.assertEqual(gated.code == "hold", held, gated.reason)
+                    self.assertEqual(gated.verdict == "skip", held, gated.reason)
+
+    def test_the_documented_backfill_exception_to_hold_is_real(self):
+        rule = outside_work_rule()
+        self.assertIn("`drive.backfill.enabled`", rule)
+        self.assertIn("`drive.backfill.classes`", rule)
+        config = backfill.BackfillConfig(enabled=True)
+        for priority, released in (("low", True), ("normal", False)):
+            with self.subTest(priority=priority):
+                ticket = backfill.HeldTicket(
+                    project="blue", repo="app", number=7, labels=("hold",), priority=priority
+                )
+                self.assertEqual(backfill.static_reason(ticket, config) is None, released)
 
     def test_unreadable_ticket_labels_skip_fail_closed(self):
         gated = gate(

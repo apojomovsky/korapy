@@ -637,6 +637,18 @@ either way.
   live check that fails for any reason (including a tracker outage)
   skips the claim rather than using the stale row.
 
+Work started outside the loop (an agent or a person working a ticket by
+hand) has no claim verb yet. Until one ships, the hold label
+(`board.hold_label`, `hold` unless the project renames it) is the
+supported way to keep the loop off a ticket: while the ticket carries
+it, the gate refuses every kind (`start`, `research`, `resume`, `fix`
+and `review`) and the stuck sweep never restarts it. Add the label
+before the outside work starts, since a pass reads the labels its last
+sync stored and a hold never stops a unit that already runs, and
+remove it when the loop may take the ticket again. One exception: with
+`drive.backfill.enabled` on, the backfill may lift the hold from a
+ticket whose priority is in `drive.backfill.classes`.
+
 Orphaned claims are recovered, not adopted, by the loop. Adoption from
 tracker labels happens only in the full resync path (`sync.resync_repo`
 via `Store.adopt_claim`), never in a drive pass. Each pass instead
