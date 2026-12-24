@@ -273,7 +273,7 @@ class TargetsTest(unittest.TestCase):
         for char in NOT_NEWLINES:
             with self.subTest(char=ascii(char)):
                 diff = f"+++ b/a.txt\n@@ -0,0 +1,1 @@\n+x{char}\ufffd\n"
-                self.assertTrue(leakguard.may_hide([], "", diff, terms(term)))
+                self.assertTrue(leakguard.may_hide([], "", diff, [], terms(term)))
 
     def test_a_second_files_header_is_not_scanned_as_content(self):
         dashed = leakguard.Term("term", "acme-client", "korapy.toml")

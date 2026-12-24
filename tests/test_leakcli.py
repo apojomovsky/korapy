@@ -17,6 +17,11 @@ from tests.test_gitrun import NOT_NEWLINES, stub_git
 TERM = "Acme Client"
 
 
+def read_name(args):
+    """Which read of `leakcli.collect` a git argv is: the listing is a `diff` too."""
+    return "paths" if "--name-status" in args else args[0]
+
+
 class RepoCase(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ)
@@ -145,7 +150,7 @@ class VerbTest(RepoCase):
             return subprocess.CompletedProcess(args, 0, "", "")
 
         leakcli.collect("main", self.repo, git=git)
-        (diff,) = [args for args in calls if args[0] == "diff"]
+        (diff,) = [args for args in calls if read_name(args) == "diff"]
         self.assertEqual(diff, [*addedlines.DIFF_ARGV, "main..HEAD", "--"])
 
     def test_a_clean_repo_exits_0(self):
@@ -401,6 +406,128 @@ class BinaryFileTest(RepoCase):
                 self.assertEqual(len(err.splitlines()), 1)
 
 
+class PathTest(RepoCase):
+    """The verb on file paths: a term there needs no added line to leak."""
+
+    FOUND = "example-term (korapy.toml)"
+
+    def setUp(self):
+        super().setUp()
+        self.ops = self.make_ops('[private]\nterms = ["example-term"]\n')
+
+    def land(self, name, data=b""):
+        path = os.path.join(os.fsencode(self.repo), os.fsencode(name))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        self.land_tree()
+
+    def land_tree(self):
+        self.git("add", "-A")
+        self.commit("ordinary work")
+
+    def move(self, old, new):
+        os.makedirs(os.path.dirname(os.path.join(self.repo, new)), exist_ok=True)
+        self.git("mv", old, new)
+        self.land_tree()
+
+    def check(self, base=None, cwd=None):
+        return self.run_cli("--ops", self.ops, "--base", base or self.base, cwd=cwd)
+
+    def check_paths(self, base, *paths):
+        """The verb finds the term in exactly `paths`, and nowhere else."""
+        code, out, err = self.check(base)
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(out.splitlines()[::2], [f"path {path}: {self.FOUND}" for path in paths])
+
+    def test_a_term_in_the_path_of_a_new_file_is_found(self):
+        for name, data in (
+            ("example-term/a.txt", b"ordinary\n"),
+            ("example-term/empty.txt", b""),
+            ("docs/Example-Term/deep/a.txt", b""),
+            ("docs/x-EXAMPLE-TERM.png", b"\x89PNG\x00\xff\n"),
+            ("with space/example-term b.txt", b""),
+            ("caf\u00e9/example-term.txt", b""),
+        ):
+            with self.subTest(name=name):
+                base = self.rev("HEAD")
+                self.land(name, data)
+                self.check_paths(base, name)
+
+    def test_an_odd_name_is_scanned_whole_on_one_report_line(self):
+        for name, shown in (
+            ("one\nexample-term\ttwo", "one example-term two"),
+            ('"example-term"\\', '"example-term"\\'),
+            (b"\xe9example-term\xff", "\ufffdexample-term\ufffd"),
+        ):
+            with self.subTest(name=name):
+                base = self.rev("HEAD")
+                self.land(name)
+                self.check_paths(base, shown)
+
+    def test_a_term_that_spans_the_separator_is_found(self):
+        self.make_ops('[private]\nterms = ["example/term"]\npatterns = ["^top/.*x$"]\n')
+        self.land("an-example/term-b/a.txt")
+        self.land("top/deep/x")
+        code, out, err = self.check()
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("path an-example/term-b/a.txt: example/term (korapy.toml)", out)
+        self.assertIn("path top/deep/x: ^top/.*x$ (korapy.toml)", out)
+
+    def test_a_rename_to_or_from_a_private_path_is_found(self):
+        self.land("clean.txt", b"ordinary\n" * 9)
+        clean = self.rev("HEAD")
+        self.move("clean.txt", "example-term/a.txt")
+        private = self.rev("HEAD")
+        self.check_paths(clean, "example-term/a.txt")
+        self.move("example-term/a.txt", "clean.txt")
+        self.check_paths(private, "example-term/a.txt")
+        # The scan is of the net diff: there and back is no change.
+        self.assertEqual(self.check(clean), (0, "", ""))
+
+    def test_a_copy_to_a_private_path_is_found_whatever_the_config(self):
+        self.land("clean.txt", b"ordinary\n" * 9)
+        base = self.rev("HEAD")
+        self.git("config", "diff.renames", "copies")
+        self.land("example-term.txt", b"ordinary\n" * 9)
+        self.check_paths(base, "example-term.txt")
+
+    def test_a_deleted_private_path_is_found(self):
+        self.land("example-term/a.txt", b"ordinary\n")
+        base = self.rev("HEAD")
+        self.git("rm", "-q", "example-term/a.txt")
+        self.land_tree()
+        self.check_paths(base, "example-term/a.txt")
+
+    def test_a_change_in_place_at_a_private_path_is_clean(self):
+        self.land("example-term/a.txt", b"ordinary\n")
+        base = self.rev("HEAD")
+        self.land("example-term/a.txt", b"more\n")
+        self.git("update-index", "--chmod=+x", "example-term/a.txt")
+        self.commit("ordinary work")
+        self.assertEqual(self.check(base), (0, "", ""))
+
+    def test_the_users_diff_config_hides_no_path(self):
+        os.makedirs(os.path.join(self.repo, "sub"))
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},example-term")
+        self.commit("ordinary work")
+        for key, value in (("diff.relative", "true"), ("diff.ignoreSubmodules", "all")):
+            self.git("config", key, value)
+            with self.subTest(key=key):
+                code, out, err = self.check(cwd=os.path.join(self.repo, "sub"))
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(f"path example-term: {self.FOUND}", out)
+            self.git("config", "--unset", key)
+
+    def test_a_non_utf8_path_a_non_ascii_rule_may_hide_is_exit_4(self):
+        self.make_ops('[private]\nterms = ["Za\u017c\u00f3\u0142\u0107"]\n')
+        self.land("Za\u017c\u00f3\u0142\u0107".encode("cp1250") + b"/a.txt")
+        code, out, err = self.check()
+        self.assertEqual((code, out), (4, ""))
+        self.assertIn("cannot scan: ", err)
+        self.assertEqual(len(err.splitlines()), 1)
+
+
 class GitFailureTest(unittest.TestCase):
     """The verb over a fake git: no real git and no repository."""
 
@@ -409,6 +536,7 @@ class GitFailureTest(unittest.TestCase):
         ("log", "cannot list main..HEAD"),
         ("branch", "cannot read the branch name"),
         ("diff", "cannot diff main..HEAD"),
+        ("paths", "cannot list the paths in main..HEAD"),
     )
     RAISES = (
         (FileNotFoundError(2, "No such file or directory", "git"), "cannot run git: No such file"),
@@ -431,10 +559,11 @@ class GitFailureTest(unittest.TestCase):
 
     def run_cli(self, *argv, failing=None, failure=None, message="ordinary work"):
         """The verb with git faked; the `failing` read raises or returns `failure`."""
-        outputs = {"log": f"abc123\x00{message}\n\x00", "branch": "work\n", "diff": ""}
+        outputs = {"log": f"abc123\x00{message}\n\x00", "branch": "work\n", "diff": "", "paths": ""}
 
         def answer(args):
-            return failure if args[0] == failing else outputs[args[0]].encode()
+            read = read_name(args)
+            return failure if read == failing else outputs[read].encode()
 
         out, err = io.StringIO(), io.StringIO()
         # `gitrun` is the only caller: patching here keeps its contract in the test.
@@ -490,10 +619,10 @@ class GitFailureTest(unittest.TestCase):
 
     def run_bytes(self, *argv, **reads):
         """The verb over a git whose output is bytes; `reads` replaces an answer."""
-        answers = {"log": b"abc123\x00ordinary work\n\x00", "branch": b"work\n", "diff": b""}
-        answers.update(reads)
+        answers = {"log": b"abc123\x00ordinary work\n\x00", "branch": b"work\n"}
+        answers.update({"diff": b"", "paths": b"", **reads})
         out, err = io.StringIO(), io.StringIO()
-        with stub_git(lambda args: answers[args[0]]):
+        with stub_git(lambda args: answers[read_name(args)]):
             with redirect_stdout(out), redirect_stderr(err):
                 code = cli.main(["leakcheck", "--ops", self.ops, "--base", "main", *argv])
         return code, out.getvalue(), err.getvalue()
@@ -542,6 +671,11 @@ class GitFailureTest(unittest.TestCase):
                 log = b"abc123\x00one\n\x00" + last
                 self.check_refusal(self.run_bytes(log=log), "cannot list")
 
+    def test_a_path_listing_that_does_not_pair_up_is_exit_4(self):
+        for listing in (b"A\x00a.txt", b"A\x00", b"A\x00a\x00D\x00", b"\x00a\x00", b"A\x00\x00"):
+            with self.subTest(listing=listing):
+                self.check_refusal(self.run_bytes(paths=listing), "cannot list the paths")
+
     def test_a_rule_bytes_after_a_separator_may_hide_is_exit_4(self):
         self.configure("terms", "Za\u017c\u00f3\u0142\u0107")
         raw = "Za\u017c\u00f3\u0142\u0107".encode("cp1250")
@@ -556,6 +690,7 @@ class GitFailureTest(unittest.TestCase):
             ("log", b"abc123\x00caf\xe9\n\x00"),
             ("branch", b"caf\xe9\n"),
             ("diff", self.added(b"caf\xe9")),
+            ("paths", b"A\x00caf\xe9\x00"),
         ):
             with self.subTest(read=read):
                 self.assertEqual(self.run_bytes(**{read: text}), (0, "", ""))
@@ -565,6 +700,7 @@ class GitFailureTest(unittest.TestCase):
             ("log", b"abc123\x00caf\xe9 Acme Client\n\x00"),
             ("branch", b"caf\xe9Acme Client\n"),
             ("diff", self.added(b"\xe9Acme Client\xe9")),
+            ("paths", b"A\x00\xe9Acme Client\xe9\x00"),
         ):
             with self.subTest(read=read):
                 code, out, err = self.run_bytes(**{read: text})
@@ -600,6 +736,8 @@ class GitFailureTest(unittest.TestCase):
                 {"diff": self.added(raw)},
                 {"log": b"abc123\x00" + raw + b"\n\x00"},
                 {"branch": raw + b"\n"},
+                {"paths": b"A\x00dir/" + raw + b"\x00"},
+                {"paths": b"D\x00" + raw + b"/a.txt\x00"},
             ):
                 for flags in ((), ("--json",)):
                     with self.subTest(rule=rule, codec=codec, read=list(reads), flags=flags):
