@@ -328,13 +328,20 @@ class CommitForms(PreCommitRepo):
     def test_an_index_the_hook_cannot_read_refuses_the_commit(self):
         corrupt = Path(self.tmp.name) / "corrupt"
         corrupt.write_text("not an index")
+        # Git still lists names from an index cut inside an entry, so only
+        # the second diff, the scanned one, fails on it.
+        cut = Path(self.tmp.name) / "cut"
+        self.stage("a.md", self.DASH)
+        cut.write_bytes((self.repo / ".git" / "index").read_bytes()[:60])
+        unread = "pre-commit: cannot read the index"
         cases = {
-            "unset": {},
-            "empty": {"GIT_INDEX_FILE": ""},
-            "missing": {"GIT_INDEX_FILE": str(Path(self.tmp.name) / "missing")},
-            "corrupt": {"GIT_INDEX_FILE": str(corrupt)},
+            "unset": ({}, unread),
+            "empty": ({"GIT_INDEX_FILE": ""}, unread),
+            "missing": ({"GIT_INDEX_FILE": str(Path(self.tmp.name) / "missing")}, unread),
+            "corrupt": ({"GIT_INDEX_FILE": str(corrupt)}, unread),
+            "cut": ({"GIT_INDEX_FILE": str(cut)}, "pre-commit: staged scan refused"),
         }
-        for name, extra in cases.items():
+        for name, (extra, reason) in cases.items():
             with self.subTest(index=name):
                 result = subprocess.run(
                     [str(HOOKS / "pre-commit")],
@@ -343,7 +350,7 @@ class CommitForms(PreCommitRepo):
                     text=True,
                     env=dict(self.env, **extra),
                 )
-                self.assert_refused(result, "pre-commit: cannot read the index")
+                self.assert_refused(result, reason)
 
     def test_the_checks_inherit_no_repository_variable(self):
         # The index is for the hook's own two reads: a check that inherited

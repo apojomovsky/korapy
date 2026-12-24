@@ -9,7 +9,8 @@
 # ruff checks read the worktree files of the Python names in it, which is
 # exact whenever the index matches the worktree and approximate when it
 # does not; the scan reads the diff itself, so it is always exact.
-# Anything the hook misses, `make check` and CI still catch.
+# `make check` and CI repeat the format and ruff checks, takeoff repeats
+# the em-dash rule; only this scan looks for personal data and markers.
 set -uo pipefail
 
 # Git exports GIT_DIR, GIT_INDEX_FILE and friends for the repo being
