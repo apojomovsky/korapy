@@ -490,21 +490,64 @@ def _read_parents(tree):
     return parents
 
 
+#: Mapping methods that look a key up: the call spellings of a subscript.
+KEY_ACCESSORS = ("get", "pop", "setdefault", "__getitem__")
+
+
+def _is_registry(node):
+    """Whether `node` names the settings registry, which holds metadata, not values."""
+    return (isinstance(node, ast.Name) and node.id == "REGISTRY") or (
+        isinstance(node, ast.Attribute) and node.attr == "REGISTRY"
+    )
+
+
 def _is_reader_literal(node, parents):
     """Whether a key literal or alias name `node` sits in a read position.
 
-    Only a literal consumed as a lookup key (`resolved["a.key"]`), a
-    call argument (`settings.get("a.key", ...)`), or a return value
-    counts: a key named in a `==`/`in` check or parked in a
-    tuple/list/dict/set container names the setting without reading
+    Only a literal consumed as a lookup key (`resolved["a.key"]`), the
+    key argument of a `KEY_ACCESSORS` call (`resolved.get("a.key", ...)`),
+    or a return value counts: a key named in a `==`/`in` check, parked
+    in a tuple/list/dict/set container, assigned to
+    (`table["a.key"] = 1`), looked up in the registry's metadata
+    (`REGISTRY["a.key"].default`), or passed to any other call (a
+    display row, an error message) names the setting without reading
     its resolved value. The same test covers an alias load (`A_KEY`
     bound to the key): any other load position names the setting
     without reading it.
     """
     parent = parents.get(id(node))
+    if isinstance(parent, ast.Subscript):
+        return (
+            parent.slice is node
+            and isinstance(parent.ctx, ast.Load)
+            and not _is_registry(parent.value)
+        )
     if isinstance(parent, ast.keyword):
+        call = parents.get(id(parent))
+        in_key_slot = parent.arg == "key"
+    else:
+        call = parent
+        in_key_slot = isinstance(call, ast.Call) and call.args[:1] == [node]
+    if isinstance(call, ast.Call):
+        func = call.func
+        return (
+            in_key_slot
+            and isinstance(func, ast.Attribute)
+            and func.attr in KEY_ACCESSORS
+            and not _is_registry(func.value)
+        )
+    return isinstance(parent, ast.Return)
+
+
+def _scopes(node, parents):
+    """The ids of the scopes around `node`, innermost first, `None` for the module."""
+    scopes = []
+    parent = parents.get(id(node))
+    while parent is not None:
+        if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            scopes.append(id(parent))
         parent = parents.get(id(parent))
-    return isinstance(parent, (ast.Subscript, ast.Call, ast.Return))
+    return [*scopes, None]
 
 
 def _subscript_templates(tree):
@@ -535,16 +578,19 @@ def find_unread_keys(keys, root):
 
     A key counts as read when its quoted literal appears in `src/korapy`
     outside its register call consumed as a lookup key (a subscript
-    slice), a call argument, or a return value, or when an alias name
-    bound to the key (`KEY = "a.key"`) is loaded there in the same
-    read positions, or when a subscript f-string template covers its
-    namespace. A literal or alias parked in a tuple/list/dict/set
-    container or named in a `==`/`in` check does not count, and
-    neither does a bare alias assignment with no load of the name.
+    slice), the key argument of a mapping accessor (`KEY_ACCESSORS`), or
+    a return value, or when an alias name bound to the key
+    (`KEY = "a.key"`) is loaded in the same read positions within the
+    function (or module) that binds it, or when a subscript f-string
+    template covers its namespace. A literal or alias parked in a tuple/list/dict/set
+    container, named in a `==`/`in` check or passed to any other call
+    (`parse_duration(value, "a.key")`) does not count, and neither does
+    a bare alias assignment with no load of the name.
     Comments and docstrings never match: only string constants, name
     loads, and subscript shapes are walked. The walk is a cheap gate,
-    not a dataflow proof: a name reused for another value in the same
-    file still counts for every key it was bound to there.
+    not a dataflow proof: a name rebound to another value in the same
+    scope still counts for every key it was bound to there, and a
+    lookup in any mapping but the registry itself counts.
     """
     wanted = set(keys)
     read = set()
@@ -557,7 +603,7 @@ def find_unread_keys(keys, root):
         def inside_register(node):
             return any(start <= node.lineno <= end for start, end in spans)
 
-        aliases: dict[str, set[str]] = {}
+        aliases: dict[tuple[int | None, str], set[str]] = {}
         alias_values = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign) and not inside_register(node):
@@ -570,8 +616,9 @@ def find_unread_keys(keys, root):
                 ):
                     targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
                     if targets:
+                        scope = _scopes(node, parents)[0]
                         for target in targets:
-                            aliases.setdefault(target, set()).add(value.value)
+                            aliases.setdefault((scope, target), set()).add(value.value)
                         alias_values.add((value.lineno, value.col_offset))
             elif isinstance(node, ast.AnnAssign) and not inside_register(node):
                 value = node.value
@@ -582,7 +629,8 @@ def find_unread_keys(keys, root):
                     and not inside_register(value)
                 ):
                     if isinstance(node.target, ast.Name):
-                        aliases.setdefault(node.target.id, set()).add(value.value)
+                        scope = _scopes(node, parents)[0]
+                        aliases.setdefault((scope, node.target.id), set()).add(value.value)
                         alias_values.add((value.lineno, value.col_offset))
         for node in ast.walk(tree):
             if (
@@ -598,10 +646,12 @@ def find_unread_keys(keys, root):
                 isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
                 and not inside_register(node)
-                and node.id in aliases
+                and _is_reader_literal(node, parents)
             ):
-                if _is_reader_literal(node, parents):
-                    read.update(aliases[node.id])
+                for scope in _scopes(node, parents):
+                    if (scope, node.id) in aliases:
+                        read.update(aliases[scope, node.id])
+                        break
         templates.update(_subscript_templates(tree))
     for key in wanted - read:
         for template in templates:
@@ -788,19 +838,60 @@ class SettingReaderWalk(unittest.TestCase):
         }
         self.assertEqual(self.find(files, ["a.key"]), set())
 
-    def test_a_call_argument_read_counts(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'value = settings.get("a.key")\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
+    def reads(self, line):
+        """Whether `line` alone counts as a reader of `a.key`."""
+        return self.find({"b.py": line + "\n"}, ["a.key"]) == set()
 
-    def test_a_keyword_argument_read_counts(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'value = render(key="a.key")\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
+    def test_an_accessor_key_argument_counts(self):
+        for method in KEY_ACCESSORS:
+            for line in (
+                f'value = resolved.{method}("a.key")',
+                f'value = resolved.{method}("a.key", 1)',
+                f'value = resolved.{method}(key="a.key")',
+                f'A_KEY = "a.key"\nvalue = resolved.{method}(A_KEY)',
+            ):
+                with self.subTest(line=line):
+                    self.assertTrue(self.reads(line))
+
+    def test_a_non_accessor_call_argument_is_unread(self):
+        for line in (
+            'rows = max_time_rows("a.key", value)',
+            'seconds = parse_duration(value, "a.key")',
+            'seconds = accounts.parse_duration(value, "a.key")',
+            'value = render(key="a.key")',
+            'A_KEY = "a.key"\nseconds = parse_duration(value, A_KEY)',
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(self.reads(line))
+
+    def test_an_accessor_fallback_argument_is_unread(self):
+        for line in (
+            'value = resolved.get("other", "a.key")',
+            'value = resolved.get("other", default="a.key")',
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(self.reads(line))
+
+    def test_a_subscript_write_is_unread(self):
+        for line in ('table["a.key"] = 1', 'del table["a.key"]'):
+            with self.subTest(line=line):
+                self.assertFalse(self.reads(line))
+
+    def test_a_registry_metadata_lookup_is_unread(self):
+        for line in (
+            'value = settings.REGISTRY["a.key"].default',
+            'value = REGISTRY["a.key"].default',
+            'value = settings.REGISTRY.get("a.key")',
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(self.reads(line))
+
+    def test_an_alias_counts_only_in_the_scope_that_binds_it(self):
+        bind = 'def bind():\n    key = "a.key"\n'
+        self.assertFalse(self.reads(bind + "def other(key):\n    return table[key]"))
+        self.assertTrue(self.reads(bind + "    return resolved[key]"))
+        self.assertTrue(self.reads(bind + "    return lambda: resolved[key]"))
+        self.assertTrue(self.reads('KEY = "a.key"\ndef read():\n    return resolved[KEY]'))
 
     def test_a_returned_literal_counts(self):
         files = {

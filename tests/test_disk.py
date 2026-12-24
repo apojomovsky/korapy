@@ -41,6 +41,15 @@ def _forbidden_remove(roots):
 diskcli.production_remove = _forbidden_remove  # ty: ignore[invalid-assignment]
 
 
+def _defined_here(target):
+    """Whether this test module defines `target`: the one ownership test.
+
+    Compared against this module by name, never against a parent class,
+    so an alias to another module's class or function is never ours.
+    """
+    return getattr(target, "__module__", None) == __name__
+
+
 def _target_reaches_marker(target, marker):
     try:
         source = inspect.getsource(target)
@@ -70,9 +79,9 @@ def _class_seam_users(cls, cls_name, marker, _seen=None):
         else:
             targets = (raw,)
         for target in targets:
+            if not _defined_here(target):
+                continue
             if inspect.isclass(target):
-                if getattr(target, "__module__", None) != cls.__module__:
-                    continue
                 if id(target) not in _seen:
                     users.update(
                         _class_seam_users(target, f"{cls_name}.{member_name}", marker, _seen)
@@ -101,7 +110,7 @@ def _module_seam_users(namespace, marker):
             continue
         if not callable(func):
             continue
-        if getattr(func, "__module__", None) != __name__:
+        if not _defined_here(func):
             continue
         if _target_reaches_marker(func, marker):
             users.add(func_name)
@@ -121,15 +130,16 @@ def _direct_real_seam_users():
     methods, `@staticmethod`, `@classmethod` and `@property` members are
     all pinned. Only the defining class reports a member: inherited
     helpers are attributed to their base, not to every subclass. Nested
-    classes recurse and report as `Outer.Inner.member`. A class alias
-    pointing outside this module is ignored, not attributed. Attribute
+    classes recurse and report as `Outer.Inner.member`. A class or
+    function alias pointing outside this module is ignored, not
+    attributed (`_defined_here` decides both). Attribute
     aliases with no retrievable source (such as a `functools.partial`
     alias) are not pinned by this guard.
     """
     marker = "_REAL_PRODUCTION_REMOVE"
     users = set(_module_seam_users(globals(), marker))
     for cls_name, cls in globals().items():
-        if not inspect.isclass(cls) or cls.__module__ != __name__:
+        if not inspect.isclass(cls) or not _defined_here(cls):
             continue
         users.update(_class_seam_users(cls, cls_name, marker))
     return frozenset(users)
@@ -1392,6 +1402,48 @@ class SeamGuardResolutionTest(unittest.TestCase):
                 return "ok"
 
         self.assertEqual(_class_seam_users(Dummy, "Dummy", self.SENTINEL), frozenset())
+
+    def test_foreign_function_aliases_are_ignored(self):
+        def foreign(*args):
+            return "PIN_SENTINEL_XYZ"
+
+        def local(*args):
+            return "PIN_SENTINEL_XYZ"
+
+        foreign.__module__ = "foreign.module"
+
+        def members(func):
+            return {
+                "plain": func,
+                "static": staticmethod(func),
+                "bound": classmethod(func),
+                "prop": property(func),
+            }
+
+        self.assertEqual(
+            _class_seam_users(type("Dummy", (), members(foreign)), "Dummy", self.SENTINEL),
+            frozenset(),
+        )
+        self.assertEqual(
+            _class_seam_users(type("Dummy", (), members(local)), "Dummy", self.SENTINEL),
+            frozenset({"Dummy.plain", "Dummy.static", "Dummy.bound", "Dummy.prop"}),
+        )
+
+    def test_ownership_never_follows_the_parent_class_module(self):
+        class Nested:
+            def helper(self):
+                return "PIN_SENTINEL_XYZ"
+
+        class Parent:
+            Inner = Nested
+
+        Parent.__module__ = "foreign.module"
+        self.assertEqual(
+            _class_seam_users(Parent, "Parent", self.SENTINEL),
+            frozenset({"Parent.Inner.helper"}),
+        )
+        Nested.__module__ = "foreign.module"
+        self.assertEqual(_class_seam_users(Parent, "Parent", self.SENTINEL), frozenset())
 
     def test_inherited_members_attribute_to_the_defining_class(self):
         class Base:
