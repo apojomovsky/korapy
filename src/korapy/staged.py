@@ -266,6 +266,6 @@ def scan_diff(diff):
     return found
 
 
-def format_report(findings):
-    """The hook's stderr lines for `findings`, empty when the scan is clean."""
-    return [f"pre-commit: {f.path}:{f.line}: {f.rule}: {f.excerpt}" for f in findings]
+def format_report(findings, source="pre-commit"):
+    """A report line per finding, starting with `source`; empty when the scan is clean."""
+    return [f"{source}: {f.path}:{f.line}: {f.rule}: {f.excerpt}" for f in findings]

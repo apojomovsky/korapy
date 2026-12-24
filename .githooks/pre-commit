@@ -9,8 +9,10 @@
 # ruff checks read the worktree files of the Python names in it, which is
 # exact whenever the index matches the worktree and approximate when it
 # does not; the scan reads the diff itself, so it is always exact.
-# `make check` and CI repeat the format and ruff checks, takeoff repeats
-# the em-dash rule; only this scan looks for personal data and markers.
+# `make check` and CI repeat the format and ruff checks. Takeoff
+# and pre-push repeat the scan over every commit of the branch
+# (src/korapy/rangescan.py), because git runs no pre-commit hook for
+# `git rebase --continue`, `git am`, or a merge or cherry-pick it concludes.
 set -uo pipefail
 
 # Git exports GIT_DIR, GIT_INDEX_FILE and friends for the repo being

@@ -158,14 +158,14 @@ class Tree(TicketWorktree):
         self.commit(self.tree, "docs: add a line", name="g", text="one — two\n")
         code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line", err)
+        self.assertIn("g:1: em-dash", err)
 
     def test_an_em_dash_after_any_line_separator_is_refused(self):
         for number, char in enumerate(NOT_NEWLINES):
             text = f"one{char}\u2014 two\n"
             self.commit(self.tree, "docs: add a line", name=f"g{number}", text=text)
         _, err = self.takeoff()
-        self.assertEqual(err.count("em-dash in an added line"), len(NOT_NEWLINES), err)
+        self.assertEqual(err.count(":1: em-dash"), len(NOT_NEWLINES), err)
 
     def test_an_em_dash_on_a_line_that_starts_with_plus_plus_is_refused(self):
         self.commit(self.tree, "docs: add a line", name="g h", text="one\n++ \u2014 two\n")
@@ -174,7 +174,7 @@ class Tree(TicketWorktree):
             with self.subTest(color=color):
                 code, err = self.takeoff()
                 self.assertEqual(code, 1)
-                self.assertIn("em-dash in an added line at g h:2: '++ ", err)
+                self.assertIn(": g h:2: em-dash", err)
 
     def test_a_textconv_driver_hides_no_em_dash(self):
         self.run_git(self.tree, "config", "diff.conv.textconv", "true")
@@ -182,7 +182,7 @@ class Tree(TicketWorktree):
         self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
         code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line at g.md:1: ", err)
+        self.assertIn(": g.md:1: em-dash", err)
 
     def test_an_em_dash_counts_in_binary_looking_text_not_in_a_blob(self):
         (self.tree / "a.png").write_bytes(b"\x89PNG\x00\xff\n" + "\u2014\n".encode())
@@ -192,7 +192,20 @@ class Tree(TicketWorktree):
         self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
         code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line at g.md:1: ", err)
+        self.assertIn(": g.md:1: em-dash", err)
+
+    def test_a_line_a_later_commit_removes_is_refused(self):
+        lines = {
+            "conflict-marker": "<" * 7 + " ours\n",
+            "personal-data": "write to jane@" + "private.example\n",
+        }
+        for text in lines.values():
+            self.commit(self.tree, "docs: add a line", name="g.md", text=text)
+        self.commit(self.tree, "docs: remove it", name="g.md", text="clean\n")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        for rule in lines:
+            self.assertRegex(err, rf"pre-pr-check: commit \w+: g\.md:1: {rule}")
 
     def test_a_diff_from_git_is_read_at_the_seam(self):
         real = check.gitrun.run
@@ -203,14 +216,16 @@ class Tree(TicketWorktree):
                 return subprocess.CompletedProcess(args, 0, diff, "")
             return real(args, cwd, **kwargs)
 
+        self.commit(self.tree, "feat(x): add the thing", name="g")
         with mock.patch.object(check.gitrun, "run", fake):
             code, err = self.takeoff()
         self.assertEqual(code, 1)
-        self.assertIn("em-dash in an added line at g:3: ", err)
+        self.assertIn(": g:3: em-dash", err)
 
     def test_a_failed_git_read_is_exit_4_not_clean(self):
         real = check.gitrun.run
-        for read in ("log", "diff"):
+        self.commit(self.tree, "feat(x): add the thing", name="g")
+        for read in ("log", "rev-list", "diff"):
 
             def broken(args, cwd=None, *, failing=read, **kwargs):
                 if args[0] == failing:
