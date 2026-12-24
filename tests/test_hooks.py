@@ -8,7 +8,7 @@ import unittest
 from importlib import resources
 from pathlib import Path
 
-from korapy import addedlines
+from korapy import addedlines, rangescan
 
 HOOKS = Path(__file__).resolve().parent.parent / ".githooks"
 
@@ -482,6 +482,39 @@ class PrePush(Repo):
         r = git(self.repo, "push", "-q", "origin", ":master", env=self.env)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refusing", r.stderr)
+
+
+class RefsFile(Repo):
+    """The hook reads the pushed refs back from a file: a lost write is no pass."""
+
+    hooks = ("pre-push",)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes a read-only file")
+    def test_a_refs_file_that_cannot_be_written_refuses_the_push(self):
+        root = Path(self.tmp.name)
+        saved = root / "saved"
+        saved.touch(mode=0o444)
+        shims = root / "shims"
+        shims.mkdir()
+        (shims / "mktemp").write_text(f"#!/bin/sh\necho '{saved}'\n")
+        (shims / "mktemp").chmod(0o755)
+        src = Path(__file__).resolve().parent.parent / "src"
+        env = dict(
+            self.env,
+            PATH=f"{shims}{os.pathsep}{self.env['PATH']}",
+            PYTHONPATH=str(src),
+            KORAPY_CACHE=str(root / "cache"),
+        )
+        remote = root / "remote.git"
+        git(self.repo, "init", "-q", "--bare", str(remote), env=self.env)
+        self.assertEqual(self.commit("write to jane@" + "private.example").returncode, 0)
+        r = git(self.repo, "push", "-q", str(remote), "master", env=env)
+        self.assertNotEqual(r.returncode, 0, "the push went through")
+        self.assertIn("pre-push: cannot save the pushed refs", r.stderr)
+
+    def test_the_hook_names_the_base_the_scan_names(self):
+        text = (HOOKS / "pre-push").read_text()
+        self.assertIn(f'git merge-base "$to" {rangescan.BASE} ', text)
 
 
 class SharedProof(PrePush):

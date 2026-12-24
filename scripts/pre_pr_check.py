@@ -10,7 +10,8 @@ Blocking checks (exit 1, with a fix line each):
   - the tree is clean, and not behind `origin/master`
   - every commit since `origin/master` passes the commit-msg rules
   - no commit since `origin/master` adds a line the pre-commit scan refuses
-    (em-dash, conflict marker, personal data, bare ignore)
+    (em-dash, conflict marker, personal data, bare ignore), and neither does
+    the branch as a whole, so a merge brings back no line that master removed
   - the PR body has real newlines, links the branch's ticket with
     `Closes #N` or `Refs #N`, and has a non-empty `## Review` section
   - with --test, the suite passes, or a fresh matrix stamp proves
@@ -37,6 +38,7 @@ from korapy import checkstamp, gitrun, lane, rangescan, shipgate
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
 BASE = rangescan.BASE
+BASE_NAME = BASE.removeprefix("refs/remotes/")
 BRANCH_RE = re.compile(r"^[a-z]+/(\d+)-[\w.-]+$")
 LINK_RE = re.compile(r"\b(?:closes|fixes|resolves|refs)\s+#(\d+)\b", re.IGNORECASE)
 CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
@@ -72,11 +74,11 @@ def check_tree(cwd):
     if git(["status", "--porcelain"], cwd).stdout.strip():
         found.append("uncommitted changes: commit or stash them")
     if git(["rev-parse", "--verify", "--quiet", BASE], cwd).returncode != 0:
-        found.append(f"{BASE} does not resolve: git fetch origin")
+        found.append(f"{BASE_NAME} does not resolve: git fetch origin")
         return found, branch
     behind = git(["rev-list", "--count", f"HEAD..{BASE}"], cwd).stdout.strip()
     if behind not in ("", "0"):
-        found.append(f"{behind} commit(s) behind {BASE}: git merge {BASE}")
+        found.append(f"{behind} commit(s) behind {BASE_NAME}: git merge {BASE_NAME}")
     return found, branch
 
 
@@ -89,7 +91,9 @@ def check_commits(cwd, rules):
         merge = len(git(["rev-list", "--parents", "-n1", sha], cwd).stdout.split()) > 2
         for problem in rules.problems(message, merge):
             found.append(f"commit {sha[:7]}: {problem}")
-    return found + rangescan.scan(["HEAD"], [BASE], cwd, git=gitrun.run)
+    lines = rangescan.scan(["HEAD"], [BASE], cwd, git=gitrun.run)
+    lines += rangescan.scan_net("HEAD", BASE, cwd, git=gitrun.run)
+    return found + lines + ([rangescan.HINT] if lines else [])
 
 
 def check_body(text, branch):

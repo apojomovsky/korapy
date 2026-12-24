@@ -125,6 +125,39 @@ class Merges(ScanRepo):
         (line,) = self.scan("side")
         self.assertIn(f"commit {sha[:7]}: b.md:2: conflict-marker", line)
 
+    def test_a_merge_does_not_report_a_line_of_its_first_parent_again(self):
+        self.sides(("b.md", EMAIL), ("c.md", "theirs\n"))
+        sha = self.git("rev-parse", "HEAD")
+        self.git("merge", "-q", "--no-edit", "side")
+        (line,) = self.scan()
+        self.assertIn(f"commit {sha[:7]}: b.md:1: ", line)
+
+
+class Net(ScanRepo):
+    def test_a_line_a_merge_keeps_after_the_base_removed_it_is_found(self):
+        self.commit("a.md", EMAIL)
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit("b.md", "topic\n")
+        self.git("checkout", "-q", "master")
+        fixed = self.commit("a.md", "clean\n")
+        self.git("checkout", "-q", "topic")
+        self.git("merge", "-q", "--no-commit", "--no-ff", "master")
+        self.commit("a.md", EMAIL)
+        self.assertEqual(self.scan(fixed), [])
+        (line,) = rangescan.scan_net("HEAD", fixed, str(self.repo), git=gitrun.run)
+        self.assertIn("branch diff: a.md:1: personal-data", line)
+
+
+class Replaced(ScanRepo):
+    def test_a_replace_ref_hides_no_line(self):
+        clean = self.commit("a.md", "clean\n")
+        self.git("reset", "-q", "--hard", self.base)
+        bad = self.commit("a.md", EMAIL)
+        self.git("replace", bad, clean)
+        self.assertEqual(len(self.scan()), 1)
+        net = rangescan.scan_net("HEAD", self.base, str(self.repo), git=gitrun.run)
+        self.assertEqual(len(net), 1)
+
 
 class FailClosed(ScanRepo):
     def test_a_range_git_cannot_read_raises(self):
@@ -138,12 +171,16 @@ class FailClosed(ScanRepo):
         for failing in ("rev-list", "diff"):
 
             def broken(args, cwd=None, *, failing=failing):
-                if args[0] == failing:
+                if failing in args:
                     return subprocess.CompletedProcess(args, 128, "", "fatal: broken\n")
                 return gitrun.run(args, cwd)
 
             with self.subTest(failing=failing), self.assertRaises(gitrun.GitError):
                 rangescan.scan(["HEAD"], [self.base], str(self.repo), git=broken)
+
+    def test_a_branch_diff_git_cannot_read_raises(self):
+        with self.assertRaises(gitrun.GitError):
+            rangescan.scan_net("HEAD", "nope", str(self.repo), git=gitrun.run)
 
 
 class PrePushRefs(ScanRepo):
@@ -162,8 +199,20 @@ class PrePushRefs(ScanRepo):
         code, err = self.push(row)
         self.assertEqual(code, 1)
         self.assertIn(f"pre-push: commit {bad[:7]}: a.md:1: personal-data", err)
-        self.git("update-ref", f"refs/remotes/{rangescan.BASE}", bad)
+        self.assertIn("whole history was scanned: run git fetch origin first", err)
+        self.git("update-ref", rangescan.BASE, self.base)
+        code, err = self.push(row)
+        self.assertEqual(code, 1)
+        self.assertNotIn("git fetch origin", err)
+        self.assertIn("rewrite the unpushed commit", err)
+        self.git("update-ref", rangescan.BASE, bad)
         self.assertEqual(self.push(row), (0, ""))
+
+    def test_a_tag_named_like_the_base_hides_no_commit(self):
+        self.git("update-ref", rangescan.BASE, self.base)
+        bad = self.commit("a.md", EMAIL)
+        self.git("tag", "origin/master", bad)
+        self.assertEqual(self.push(f"refs/heads/x {bad} refs/heads/x {ZERO}")[0], 1)
 
     def test_an_existing_branch_is_scanned_from_its_remote_tip(self):
         bad = self.commit("a.md", EMAIL)

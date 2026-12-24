@@ -13,8 +13,26 @@ import sys
 
 from korapy import addedlines, gitrun, staged
 
-#: The branch every range starts from: what it holds is already public.
-BASE = "origin/master"
+#: The branch every range starts from: what it holds is already public. The
+#: full name, because a local tag called `origin/master` wins over the short one.
+BASE = "refs/remotes/origin/master"
+
+#: What to do about a finding, for the end of a report.
+HINT = (
+    "a later commit does not remove the line from the branch history: rewrite the "
+    "unpushed commit that adds it; when it is already pushed, tell the maintainer"
+)
+
+
+def _read(git, args, cwd, failing):
+    """One git read of the real objects: a `git replace` ref would show others."""
+    return gitrun.read(git, ["--no-replace-objects", *args], cwd, failing)
+
+
+def _diff(git, revisions, cwd, failing):
+    """The findings in the lines the diff of `revisions` adds."""
+    args = [*addedlines.DIFF_ARGV, "-U0", *revisions, "--"]
+    return staged.scan_diff(_read(git, args, cwd, failing))
 
 
 def _added_by(sha, parents, cwd, git):
@@ -25,16 +43,10 @@ def _added_by(sha, parents, cwd, git):
     """
     if not parents:
         empty = ["hash-object", "-t", "tree", "/dev/null"]
-        parents = [gitrun.read(git, empty, cwd, "cannot name the empty tree").strip()]
+        parents = [_read(git, empty, cwd, "cannot name the empty tree").strip()]
     found = None
     for parent in parents:
-        diff = gitrun.read(
-            git,
-            [*addedlines.DIFF_ARGV, "-U0", parent, sha, "--"],
-            cwd,
-            f"cannot diff commit {sha[:7]}",
-        )
-        hits = staged.scan_diff(diff)
+        hits = _diff(git, [parent, sha], cwd, f"cannot diff commit {sha[:7]}")
         found = hits if found is None else [hit for hit in found if hit in hits]
         if not found:
             return []
@@ -46,7 +58,7 @@ def scan(tips, bases, cwd, *, git):
     if not tips:
         return []
     revisions = [f"{tip}^{{commit}}" for tip in tips] + [f"^{base}" for base in bases]
-    listed = gitrun.read(
+    listed = _read(
         git,
         ["rev-list", "--reverse", "--topo-order", "--parents", *revisions, "--"],
         cwd,
@@ -57,6 +69,16 @@ def scan(tips, bases, cwd, *, git):
         sha, *parents = row.split()
         report += staged.format_report(_added_by(sha, parents, cwd, git), f"commit {sha[:7]}")
     return report
+
+
+def scan_net(tip, base, cwd, *, git):
+    """A report line per finding in what `tip` as a whole adds to `base`.
+
+    `scan` charges a merge with no line that a parent has, so it misses one
+    that `base` removed and the merge kept: merging `tip` would bring it back.
+    """
+    found = _diff(git, [f"{base}...{tip}"], cwd, f"cannot diff {base}...{tip}")
+    return staged.format_report(found, "branch diff")
 
 
 def _pushed(text):
@@ -86,9 +108,15 @@ def pre_push(refs_file, cwd=None, *, git=gitrun.run):
         tips, bases = _pushed(text)
         lookup = ["rev-parse", "--verify", "--quiet", f"{BASE}^{{commit}}"]
         # Without the base the range is only longer, so nothing goes unscanned.
-        if gitrun.attempt(git, lookup, cwd, f"cannot resolve {BASE}").returncode == 0:
+        based = gitrun.attempt(git, lookup, cwd, f"cannot resolve {BASE}").returncode == 0
+        if based:
             bases.append(BASE)
         found = scan(tips, bases, cwd, git=git)
+        if found and based:
+            found.append(HINT)
+        elif found:
+            missing = f"there is no {BASE} here, so the whole history was scanned"
+            found.append(f"{missing}: run git fetch origin first, then push again")
     except gitrun.GitError as err:
         found = [f"{err}; an unread range is refused (try: git fetch origin)"]
     for line in found:
