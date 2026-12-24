@@ -14,6 +14,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from korapy import lane
 
@@ -407,6 +408,13 @@ class LaneDirModes(unittest.TestCase):
         for part in (os.path.join(tmp.name, "state"), lane.lane_dir(env)):
             with self.subTest(part=part):
                 self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
+
+    def test_live_flock_closes_the_handle_when_locking_fails(self):
+        # The suite guard fails this test when the file stays open.
+        with tempfile.TemporaryDirectory(prefix="korapy-lane-flock-") as tmp:
+            with mock.patch.object(lane.fcntl, "flock", side_effect=OSError("no locks")):
+                with self.assertRaisesRegex(OSError, "no locks"):
+                    lane.live_flock(os.path.join(tmp, "slot.lock"))
 
     def test_live_flock_with_a_bare_filename_locks_in_the_working_directory(self):
         tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-flock-cwd-")

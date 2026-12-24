@@ -673,9 +673,9 @@ def _write_entries(entries, root=None):
         "w", encoding="utf-8", dir=os.path.dirname(path), delete=False
     )
     try:
-        for entry in entries:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
-        handle.close()
+        with handle:
+            for entry in entries:
+                handle.write(json.dumps(entry, sort_keys=True) + "\n")
         os.replace(handle.name, path)
     except BaseException:
         with contextlib.suppress(OSError):

@@ -1032,9 +1032,10 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
         self.assertNotIn("candidates", err.getvalue())
 
 
-def backfill_store(path, items):
-    """A board store holding open rows with labels, priority and body."""
+def backfill_store(test, path, items):
+    """A board store of open rows with labels, priority and body, closed with `test`."""
     store = board.open_store(os.path.join(path, "board.sqlite"))
+    test.addCleanup(store.close)
     for repo, number, labels, priority, title, body in items:
         store.upsert_item(
             board.Item(
@@ -1148,6 +1149,7 @@ class BackfillLineTest(unittest.TestCase):
     def test_production_line_for_a_held_low_ticket(self):
         tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
@@ -1162,6 +1164,7 @@ class BackfillLineTest(unittest.TestCase):
     def test_production_line_refuses_a_blocked_label(self):
         tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low", "design"], "low", "Finding", "body 13")],
         )
@@ -1176,6 +1179,7 @@ class BackfillLineTest(unittest.TestCase):
     def test_production_line_folds_duplicates(self):
         tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
+            self,
             tmp.name,
             [
                 ("owner/app", 13, ["hold", "priority:low"], "low", "Same", "same body"),
@@ -1193,6 +1197,7 @@ class BackfillLineTest(unittest.TestCase):
     def test_production_line_absent_for_unheld_tickets(self):
         tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["priority:low"], "low", "Finding", "body 13")],
         )
@@ -1206,6 +1211,7 @@ class BackfillLineTest(unittest.TestCase):
     def test_production_line_absent_when_disabled(self):
         tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
@@ -1221,6 +1227,7 @@ class BackfillLineTest(unittest.TestCase):
         ops = os.path.join(tmp.name, "ops")
         os.makedirs(ops)
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
@@ -1251,6 +1258,7 @@ class BackfillLineTest(unittest.TestCase):
         ops = os.path.join(tmp.name, "ops")
         os.makedirs(ops)
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
@@ -1307,6 +1315,7 @@ class BackfillLineTest(unittest.TestCase):
         ops = os.path.join(tmp.name, "ops")
         os.makedirs(ops)
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
@@ -1326,6 +1335,7 @@ class BackfillLineTest(unittest.TestCase):
     def test_production_line_absent_for_an_undriven_repo(self):
         tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
@@ -1531,6 +1541,7 @@ class BackfillVerdictTest(unittest.TestCase):
     ):
         tmp = support.tmp_dir(self, "korapy-why-verdict-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, list(labels), priority, "Finding", "body 13")],
         )
@@ -1599,6 +1610,7 @@ class BackfillVerdictTest(unittest.TestCase):
     def test_an_unresolvable_context_falls_back_to_the_static_line(self):
         tmp = support.tmp_dir(self, "korapy-why-verdict-")
         store = backfill_store(
+            self,
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )

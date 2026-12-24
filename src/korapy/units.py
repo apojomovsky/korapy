@@ -835,6 +835,11 @@ def controllers_path(uid=None):
     return os.path.join(CGROUP_ROOT, "user.slice", f"user-{uid}.slice", "cgroup.controllers")
 
 
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
 def read_controllers(path=None, *, read=None):
     """The controllers delegated to the user slice, as a frozenset of names.
 
@@ -844,7 +849,7 @@ def read_controllers(path=None, *, read=None):
     """
     target = path or controllers_path()
     try:
-        text = read(target) if read is not None else open(target, encoding="utf-8").read()
+        text = read(target) if read is not None else _read_text(target)
     except OSError as err:
         raise UnitsError(f"cannot read the delegated controllers at {target}: {err}") from None
     return frozenset(text.split())

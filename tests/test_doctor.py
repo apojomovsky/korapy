@@ -1369,6 +1369,7 @@ class ProductionHubGathering(unittest.TestCase):
         refused = urllib.error.HTTPError(
             HUB_URL + "/v1/version", 500, "Not Found", Message(), io.BytesIO(b"{}")
         )
+        self.addCleanup(refused.close)
         refused.close = mock.Mock(side_effect=OSError("no fd to close"))
         with mock.patch("urllib.request.urlopen", side_effect=refused):
             probe = doctor.load_hub_probe(HUB_URL, None)

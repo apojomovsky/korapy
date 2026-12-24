@@ -15,6 +15,9 @@ protection. Three layers:
   refuse every non-loopback address, which covers urllib (quota readers,
   the fleet API) in-process.
 
+A fourth check fails, by name, each test that leaves a file, a socket or a
+database open (``_run_closing``).
+
 Each record names the running test: ``TestCase.run`` exports its id in
 ``KORAPY_GUARD_TEST``. The run fails when the log holds records. The check
 runs from the ``load_tests`` wrapper in ``tests/__init__.py``; an atexit
@@ -27,6 +30,7 @@ wrapper used by the shim.
 
 import atexit
 import errno
+import gc
 import ipaddress
 import os
 import re
@@ -37,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 
 CALLER_ENV = "KORAPY_GUARD_TEST"
 SHIM_TOOLS = (
@@ -64,6 +69,7 @@ _REFUSED = "korapy suite: external connection refused"
 
 _LOG = ""  # the run log; install() sets it
 _checked = False
+_frozen = False
 _real = {}
 
 
@@ -329,6 +335,67 @@ def _outside_guard_path():
     )
 
 
+# --- leaks -----------------------------------------------------------------
+
+
+#: The warnings about a handle that holds a descriptor: a file, a socket, a
+#: database, or a named temp file. A leak without one shows no new descriptor,
+#: so nothing would tie it to the test that made it.
+_OPEN_HANDLE = re.compile(r"unclosed|Implicitly cleaning up <_TemporaryFileWrapper")
+
+
+def _open_fds():
+    """The descriptors this process holds open."""
+    return set(os.listdir("/proc/self/fd"))
+
+
+def _run_closing(real_run, case, result):
+    """Run ``case``, then fail it by name when it left a file or a database open.
+
+    Python warns about an unclosed handle when it frees it, on whatever
+    stderr is current then, so a leak surfaces in an unrelated test. Here the
+    warnings are recorded, and the handles are freed before the next test
+    starts: the attributes the test set on its case go, then the collector
+    takes the cycles. It runs only when a new descriptor is open, because a
+    collection after every test slows the suite. Named temp files
+    warn on Python 3.12 and later, databases on 3.13 and later.
+    """
+    global _frozen
+    if not _frozen:
+        # Discovery is over, so every loaded module lives for the whole run:
+        # keep them out of the collections below, which are then cheap.
+        _frozen = True
+        gc.collect()
+        gc.freeze()
+    leaks = []
+    with warnings.catch_warnings():
+        show = warnings.showwarning
+
+        def record_leak(message, category, filename, lineno, file=None, line=None):
+            if issubclass(category, ResourceWarning) and _OPEN_HANDLE.match(str(message)):
+                leaks.append(f"{message} (freed at {filename}:{lineno})")
+            else:
+                show(message, category, filename, lineno, file, line)
+
+        warnings.simplefilter("always", ResourceWarning)
+        warnings.showwarning = record_leak  # ty: ignore[invalid-assignment]
+        before = set(vars(case))
+        fds = _open_fds()
+        returned = real_run(case, result)
+        for name in set(vars(case)) - before:
+            delattr(case, name)
+        if _open_fds() - fds:
+            gc.collect()
+    outcome = result if result is not None else returned
+    if leaks and outcome is not None:
+        shown = "\n".join(f"  {leak}" for leak in leaks)
+        try:
+            raise AssertionError(f"the test left {len(leaks)} handle(s) open:\n{shown}")
+        except AssertionError:
+            outcome.addFailure(case, sys.exc_info())
+    return returned
+
+
 # --- install ---------------------------------------------------------------
 
 
@@ -386,7 +453,7 @@ def install():
     def run(self, result=None):
         os.environ[CALLER_ENV] = self.id()
         try:
-            return real_run(self, result)
+            return _run_closing(real_run, self, result)
         finally:
             os.environ.pop(CALLER_ENV, None)
 

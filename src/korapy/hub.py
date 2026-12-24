@@ -681,10 +681,10 @@ def backup_hub(source: str, dest: str) -> str:
             except sqlite3.Error as err:
                 raise HubError(f"cannot write backup {dest}: {err}") from None
             try:
-                os.chmod(dest, paths.FILE_MODE)
-            except OSError as err:
-                raise HubError(f"cannot secure backup {dest}: {err}") from None
-            try:
+                try:
+                    os.chmod(dest, paths.FILE_MODE)
+                except OSError as err:
+                    raise HubError(f"cannot secure backup {dest}: {err}") from None
                 src.backup(dst)
             except sqlite3.Error as err:
                 raise HubError(f"cannot copy hub store {source} to {dest}: {err}") from None

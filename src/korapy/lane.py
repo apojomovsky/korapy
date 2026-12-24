@@ -265,6 +265,9 @@ def live_flock(path):
     except BlockingIOError:
         handle.close()
         return None
+    except BaseException:
+        handle.close()
+        raise
     return handle
 
 

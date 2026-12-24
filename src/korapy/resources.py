@@ -1385,6 +1385,11 @@ def parse_pressure(
     )
 
 
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
 def read_pressure(*, read=None, cpu_count=None):
     """`(Pressure, notes)` from the kernel files through `read(path)`.
 
@@ -1396,14 +1401,14 @@ def read_pressure(*, read=None, cpu_count=None):
     texts = {}
     for path in (LOADAVG_PATH, MEMINFO_PATH):
         try:
-            texts[path] = read(path) if read is not None else open(path, encoding="utf-8").read()
+            texts[path] = read(path) if read is not None else _read_text(path)
         except OSError as err:
             notes.append(f"pressure file {path} unreadable: {err}")
             texts[path] = None
     stalls = {}
     for path in (PRESSURE_CPU_PATH, PRESSURE_MEMORY_PATH):
         try:
-            stalls[path] = read(path) if read is not None else open(path, encoding="utf-8").read()
+            stalls[path] = read(path) if read is not None else _read_text(path)
         except OSError:
             stalls[path] = None
     if cpu_count is None:
@@ -1468,7 +1473,7 @@ def read_slice_use(slice_dir, *, read=None):
     for name in (MEMORY_CURRENT, PIDS_CURRENT, CPU_STAT):
         path = os.path.join(slice_dir, name)
         try:
-            texts[name] = read(path) if read is not None else open(path, encoding="utf-8").read()
+            texts[name] = read(path) if read is not None else _read_text(path)
         except OSError as err:
             notes.append(f"slice file {path} unreadable: {err}")
             texts[name] = None

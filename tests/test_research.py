@@ -370,6 +370,7 @@ class SettleResearchTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = board.open_store(os.path.join(self.tmp.name, "board.db"))
+        self.addCleanup(self.store.close)
         self.store.upsert_item(
             board.Item(
                 repo="app",

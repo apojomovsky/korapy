@@ -7,6 +7,8 @@ every refusal maps to exit 75 at the launch seam. Configuration mistakes
 raise ``LimitsError`` (exit 4).
 """
 
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -1260,6 +1262,21 @@ class ReadPressure(unittest.TestCase):
         self.assertIsNone(reading.cpu_some_avg10)
         self.assertEqual(notes, [])
 
+    def test_the_default_reader_closes_the_files(self):
+        # The suite guard fails this test when a file stays open.
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("loadavg", LOADAVG), ("meminfo", MEMINFO), ("cpu", "")):
+                Path(tmp, name).write_text(text, encoding="utf-8")
+            with (
+                mock.patch.object(R, "LOADAVG_PATH", os.path.join(tmp, "loadavg")),
+                mock.patch.object(R, "MEMINFO_PATH", os.path.join(tmp, "meminfo")),
+                mock.patch.object(R, "PRESSURE_CPU_PATH", os.path.join(tmp, "cpu")),
+                mock.patch.object(R, "PRESSURE_MEMORY_PATH", os.path.join(tmp, "absent")),
+            ):
+                reading, notes = R.read_pressure(cpu_count=2)
+        self.assertEqual((reading.load_per_cpu, reading.mem_available_pct), (0.4, 55.0))
+        self.assertEqual(notes, [])
+
 
 class SliceUseParse(unittest.TestCase):
     def test_parses_the_three_leaf_files(self):
@@ -1302,6 +1319,13 @@ class ReadSliceUse(unittest.TestCase):
         self.assertIsNone(measured.cpu_usage_usec)
         self.assertEqual(len(notes), 3)
         self.assertTrue(all("cannot read" in note for note in notes))
+
+    def test_the_default_reader_closes_the_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, R.PIDS_CURRENT).write_text("3\n", encoding="utf-8")
+            measured, notes = R.read_slice_use(tmp)
+        self.assertEqual(measured.pids, 3)
+        self.assertEqual(len(notes), 2)
 
 
 class CapacityReport(unittest.TestCase):
