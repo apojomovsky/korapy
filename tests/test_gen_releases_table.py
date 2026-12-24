@@ -208,6 +208,27 @@ class MissingMarkers(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual(len(message.strip().splitlines()), 1)
 
+    def test_duplicated_markers_exit_4_before_fetch(self):
+        start, end = TABLE_START, TABLE_END
+        shapes = {
+            "start twice": [start, start, end],
+            "end twice": [start, end, end],
+            "valid pair after a stray end": [end, start, end],
+            "two pairs": [start, end, start, end],
+        }
+        for name, markers in shapes.items():
+            for argv in ([], ["--check"]):
+                with self.subTest(shape=name, argv=argv):
+                    text = "before\n" + "\nrow\n".join(markers) + "\nafter\n"
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "doc.md"
+                        path.write_text(text, encoding="utf-8")
+                        code, message, fetch = self._run_main(argv, path)
+                        self.assertEqual(path.read_text(encoding="utf-8"), text)
+                    self.assertEqual(code, 4)
+                    fetch.assert_not_called()
+                    self.assertEqual(len(message.strip().splitlines()), 1)
+
     def test_check_without_markers_exits_4_before_fetch(self):
         path = self._doc_without_markers()
         try:
@@ -251,6 +272,10 @@ class UnknownScope(unittest.TestCase):
 
     def test_blank_titles_are_not_reported(self):
         self.assertEqual(unknown_titles([entry(""), {"title": ""}, {"title": None}]), [])
+
+    def test_whitespace_only_titles_are_not_reported(self):
+        rows = [entry(" "), entry("\t \n"), entry("v0.3.0 Showcase")]
+        self.assertEqual(unknown_titles(rows), ["v0.3.0 Showcase"])
 
     def test_write_warns_naming_the_unknown_title(self):
         rows = [entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1)]
