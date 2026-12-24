@@ -182,6 +182,15 @@ class Tree(TicketWorktree):
                 self.assertEqual(len(err.splitlines()), 1, err)
                 self.assertIn("fatal: broken hint: x", err)
 
+    def test_a_failed_git_read_is_listed_beside_a_tree_problem(self):
+        (self.tree / "loose").write_text("x")
+        failure = check.gitrun.GitError("cannot diff: fatal: broken")
+        with mock.patch.object(check, "check_commits", side_effect=failure):
+            code, err = self.takeoff()
+        self.assertEqual(code, 1, err)
+        self.assertIn("uncommitted changes", err)
+        self.assertIn("pre-pr-check: cannot diff: fatal: broken\n", err)
+
     def test_an_unresolved_base_still_names_its_fix(self):
         with mock.patch.object(check, "BASE", "origin/none"):
             code, err = self.takeoff()
