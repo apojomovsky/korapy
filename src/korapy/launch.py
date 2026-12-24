@@ -595,7 +595,8 @@ def admit(
     if running:
         raise units.UnitExists(
             f"#{number} of {tgt.repo} already has a live agent: "
-            f"unit {', '.join(running)} is still running"
+            f"unit {', '.join(running)} is still running; wait for it to end or run "
+            f"`systemctl --user stop {' '.join(running)}`, then try again"
         )
     if (tgt.repo, number) in from_registry:
         raise units.UnitExists(
@@ -725,9 +726,8 @@ def _logged_from_leaves(leaves):
 def _logged_units(tgt, number):
     """Every unit the ticket's session logs prove this ticket started.
 
-    The proof-of-ownership set: the holder gate fires only on live
-    holders outside it, so resuming the session a still-running unit
-    of our own runs never trips on itself.
+    The proof-of-ownership set: admission reads these units whatever
+    their prefix, and refuses the ticket while one of them is alive.
     """
     return _logged_from_leaves(_leaves(tgt, number))
 
@@ -750,18 +750,15 @@ def _unit_alive(trees, unit):
 
 
 def _foreign_holder(tgt, number, workdir, *, run):
-    """The live unit holding `workdir` that this ticket did not start, else None.
+    """The live unit holding `workdir`, whoever started it, else None.
 
     The holder comes from the one worktree-ownership resolver
     (`units.live_holder`), which sees every launcher's units, not
-    only the registry. A holder the ticket's own logs prove ours
-    reads as ours: admission already refuses a live unit of our own,
-    so the gate stays silent for it and the start proceeds.
+    only the registry. The ticket's own units count too: admission
+    refuses a live one it can read, and this gate catches one it could
+    not (no tree reading and a stale heartbeat).
     """
-    holder = units.live_holder(os.path.realpath(workdir), run=run)
-    if holder is None or holder in _logged_units(tgt, number):
-        return None
-    return holder
+    return units.live_holder(os.path.realpath(workdir), run=run)
 
 
 def _held_refusal(tgt, number, holder, workdir):

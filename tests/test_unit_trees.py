@@ -34,6 +34,9 @@ from tests.test_launch import OpsCase, roomy
 #: registered under another, so only the registry can count them.
 PREFIX = "korapy-agent-"
 
+#: The production reader, kept before `OpsCase` patches the fake over it.
+TREE_TABLE = units.tree_table
+
 
 class TreesCase(OpsCase):
     def setUp(self):
@@ -409,6 +412,37 @@ class EarlierPrefix(TreesCase):
         unit = self.moved()
         self.system.manager_down = True
         self.assert_refused(unit)
+
+    def test_failed_tree_reads_and_a_stale_heartbeat_still_refuse(self):
+        # Ticket 2455: admission counts nothing here, so only the
+        # worktree holder check still sees the ticket's own unit.
+        unit = self.moved()
+        self.silence(unit, 900)
+        self.system.manager_down = True
+        self.assertIn(f"is held by live unit {unit}", self.assert_refused(unit))
+
+    def test_the_refusal_names_the_way_out(self):
+        unit = self.moved()
+        self.assertIn(f"`systemctl --user stop {unit}`", self.assert_refused(unit))
+        self.system.finish(unit)
+        self.start()
+        self.assertTrue(self.ended(unit))
+
+    def test_a_failed_unit_is_dead_and_a_starting_or_stopping_one_is_alive(self):
+        def table(names):
+            return TREE_TABLE(names, run=self.system.run)
+
+        unit = self.moved()
+        with mock.patch.object(units, "tree_table", table):
+            for state in ("activating", "deactivating"):
+                with self.subTest(state=state):
+                    self.system.units[unit] = state
+                    self.assertIs(table([unit])[unit]["alive"], True)
+                    self.assert_refused(unit)
+            self.system.units[unit] = "failed"
+            self.assertIs(table([unit])[unit]["alive"], False)
+            self.assertEqual(self.start(), "ops-agent-lib-5-r1")
+            self.assertTrue(self.ended(unit))
 
     def test_a_unit_the_manager_does_not_answer_for_is_never_closed(self):
         unit = self.moved()

@@ -3433,13 +3433,13 @@ class WorktreeHolderTest(OpsCase):
         self.assertIn("other-launcher-lib-5", str(caught.exception))
         self.assertEqual(len(self.system.started), started)
 
-    def test_the_ticket_own_live_unit_is_refused_by_admission_not_the_holder_gate(self):
+    def test_the_ticket_own_live_unit_is_refused_by_admission_and_the_holder_gate(self):
         unit, workdir = self.start()
         registry.done(unit)
         self.assertEqual(self.system.workdirs.get(unit), workdir)
         self.assertEqual(units.live_holder(workdir, run=self.system.run), unit)
         held = launch._foreign_holder(self.target("lib"), 5, workdir, run=self.system.run)
-        self.assertIsNone(held)
+        self.assertEqual(held, unit)
         started = len(self.system.started)
         with self.assertRaises(units.UnitExists) as caught:
             self.resume(list_fn=lambda prefix: [])
