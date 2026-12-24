@@ -1,5 +1,8 @@
 """The pre-commit scan: format-file selection and staged-line rules."""
 
+import random
+import re
+import time
 import unittest
 
 from korapy import staged
@@ -225,19 +228,72 @@ index 111..222 100644
 
     def test_noise_in_a_binary_file_is_not_an_email_address(self):
         for noise in (
-            "q@" + "\u0416.x",
-            "q@" + "x.y",
-            "q@" + "xy.z",
-            "\u0416@" + "xy.zz",
-            "q@" + "x.yy",
+            "qqq@" + "\u0416\u0416.xx",
+            "qqq@" + "xy.z",
+            "qqq@" + "x.yy",
+            "qqq@" + "xy.zZ",
+            "qqq@" + "xy.zz9",
+            "\u0416\u0416\u0416@" + "xy.zz",
+            "qq@" + "xy.zz",
+            # Seen in a sound font file.
+            "H@" + "5hE.JH",
         ):
             with self.subTest(noise=noise):
                 self.assertEqual(staged.scan_diff(self.blob(noise)), [])
                 self.assertEqual(len(staged.scan_line(noise)), 1)
 
-    def test_a_long_run_of_word_characters_is_scanned_fast(self):
-        # Without the shortcut this search is quadratic: hours, not milliseconds.
-        self.assertEqual(staged.personal_hits("U" * 2_000_000), [])
+    def test_an_address_in_a_binary_file_is_found(self):
+        for address in (HIT, HIT.upper(), "me.too+x@" + "a.private.io"):
+            for text in (address, f"\ufffd{address}\0", f"<{address}>.", f"see {address}, x"):
+                with self.subTest(text=text):
+                    (found,) = staged.scan_diff(self.blob(text))
+                    self.assertEqual(found.excerpt, f"email address {address!r}")
+
+    def test_a_long_run_is_scanned_in_linear_time(self):
+        # A quadratic search takes seconds on each of these; a linear one, milliseconds.
+        run = "U" * 40_000
+        joined = "ab\0" * 14_000
+        for name, text in {
+            "a run": run,
+            "a run before an at sign": f"{run} @",
+            "a run after an at sign": f"@{run}",
+            "a run between dots": f"@{'ab.' * 14_000}",
+            "strings a NUL ends": f"{joined}@",
+            "digits": "1" * 40_000 + " @",
+            "spaces": "#" + " " * 40_000 + "noqa:" + " " * 40_000 + "@",
+            "slashes": "/home" * 8_000 + " @",
+        }.items():
+            for scan in (staged.scan_line, staged.bare_noqa, self.scan_binary):
+                with self.subTest(name=name, scan=scan.__name__):
+                    start = time.process_time()
+                    scan(text)
+                    self.assertLess(time.process_time() - start, 1)
+
+    @staticmethod
+    def scan_binary(text):
+        return staged.scan_binary([("f", 1, text)])
+
+    def test_the_fast_search_finds_what_a_plain_one_finds(self):
+        plain = {
+            staged.EMAIL: r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+            staged.BINARY_EMAIL: (
+                r"[A-Za-z0-9_.+-]{3,}@(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]{2,}"
+                r"\.(?:[a-z]{2,}|[A-Z]{2,})(?![A-Za-z0-9])"
+            ),
+        }
+        rng = random.Random(2479)
+        hits = 0
+        for _ in range(30_000):
+            text = "".join(rng.choices("abAB1@@..+-_ \u00e9\0", k=rng.randrange(6, 40)))
+            for search, pattern in plain.items():
+                expected = re.findall(pattern, text)
+                hits += len(expected)
+                self.assertEqual(list(search.find(text)), expected, ascii(text))
+        self.assertGreater(hits, 1000)
+
+    def test_an_address_right_after_an_allowed_one_is_found(self):
+        text = "x@" + "example.com+" + HIT
+        self.assertEqual(len(staged.personal_hits(text)), 1)
 
     def test_text_without_added_lines_is_clean(self):
         self.assertEqual(staged.scan_diff("not a diff at all\n"), [])

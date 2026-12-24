@@ -49,14 +49,40 @@ CONFLICT_RES = (
     re.compile(r"^\|{7} "),
 )
 
+
+class EmailSearch:
+    """The email addresses in a text, in time linear in its length.
+
+    A plain search tries every start inside a long run of word characters, and
+    binary files are full of such runs. Only the start of a run can matter, or
+    the place where the last address ended.
+    """
+
+    def __init__(self, local, least, domain):
+        address = f"[{local}]{{{least},}}@{domain}"
+        self._here = re.compile(address)
+        self._next = re.compile(f"(?<![{local}]){address}")
+
+    def find(self, text):
+        """Each address, left to right: what `finditer` of the pattern gives."""
+        end = 0
+        while match := self._here.match(text, end) or self._next.search(text, end):
+            yield match.group(0)
+            end = match.end()
+
+
 #: An email address, user at some domain. The allowlist below names the
 #: domains the public tree may carry.
-EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+EMAIL = EmailSearch(r"\w.+-", 1, r"[\w-]+(?:\.[\w-]+)+")
 
-#: An email address in a binary file. A few random bytes often read as a short one,
-#: and a refused image has no fix, so there it takes ASCII, a domain of two
-#: characters and a top-level domain of two letters.
-BINARY_EMAIL_RE = re.compile(r"[A-Za-z0-9_.+-]+@(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]{2,}\.[A-Za-z]{2,}")
+#: An email address in a binary file. Chance bytes often read as a short one,
+#: and a refused image has no fix, so there it takes ASCII, a local part of
+#: three characters, a domain of two, and a whole top-level domain in one case.
+BINARY_EMAIL = EmailSearch(
+    "A-Za-z0-9_.+-",
+    3,
+    r"(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]{2,}\.(?:[a-z]{2,}|[A-Z]{2,})(?![A-Za-z0-9])",
+)
 
 #: Domains an added line may mention: the documentation domains and the
 #: project's own invalid domain for example addresses.
@@ -136,26 +162,24 @@ def _ipv4_allowed(octets):
     return any(quad[: len(prefix)] == tuple(prefix) for prefix in ALLOWED_IPV4[1:])
 
 
-def personal_hits(text, email_re=EMAIL_RE):
+def personal_hits(text, email=EMAIL):
     """The personal-data patterns in `text`: emails, IPs, home paths.
 
     Returns one short reason per hit. Allowlisted documentation values
     (example domains, loopback and TEST-NET addresses) never hit.
     """
     for reading in addedlines.readings(text):
-        hits = _personal_hits(reading, email_re)
+        hits = _personal_hits(reading, email)
         if hits:
             return hits
     return []
 
 
-def _personal_hits(text, email_re):
+def _personal_hits(text, email):
     hits = []
-    # The search is quadratic in a long run of word characters, so skip it when
-    # it cannot match: such runs pad binary files.
-    for match in email_re.finditer(text) if "@" in text else ():
-        if not _email_allowed(match.group(0)):
-            hits.append(f"email address {match.group(0)!r}")
+    for address in email.find(text):
+        if not _email_allowed(address):
+            hits.append(f"email address {address!r}")
     for match in IPV4_RE.finditer(text):
         if not _ipv4_allowed(match.groups()):
             hits.append(f"IP address {match.group(0)!r}")
@@ -205,7 +229,7 @@ def scan_binary(lines):
     """
     found = []
     for path, lineno, text in lines:
-        for hit in personal_hits(text, BINARY_EMAIL_RE):
+        for hit in personal_hits(text, BINARY_EMAIL):
             found.append(Finding(path, lineno, RULE_PERSONAL, hit))
     return found
 

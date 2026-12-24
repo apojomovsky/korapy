@@ -149,6 +149,12 @@ def _undecodable_spelling(lowered):
     )
 
 
+#: UTF-16 as a file holds it, in either byte order.
+_UTF16 = ("utf-16-le", "utf-16-be")
+
+#: Two CJK characters are four bytes in UTF-16, often four ordinary letters.
+_MIN_UTF16_LEN = 8
+
 #: A regex escape that can name a character outside ASCII.
 _NON_ASCII_ESCAPE = re.compile(r"\\(?:x[89a-f]|[uUN]|[23][0-7]{2})", re.IGNORECASE)
 
@@ -174,14 +180,35 @@ def may_hide(messages, branch, diff, terms):
     return any(gitrun.UNDECODABLE in text or addedlines.NUL in text for text in scanned)
 
 
-def _compile(terms):
+def _exact_spellings(text):
+    """How a non-ASCII term may read in a binary file, lowered.
+
+    Undecodable bytes are normal there, so none stands for a character. A
+    UTF-16 spelling counts only when its bytes decode and are too many to be there
+    by chance: `may_hide` refuses the rest.
+    """
+    cased = (text, text.lower(), text.upper())
+    utf16 = [gitrun.decode(form.encode(codec)) for form in cased for codec in _UTF16]
+    sure = [f for f in utf16 if gitrun.UNDECODABLE not in f and len(f) >= _MIN_UTF16_LEN]
+    return {form.lower() for form in (*cased, *sure)}
+
+
+def _exact_span(line, spellings):
+    return next((span for span in (_substr(line, form) for form in spellings) if span), None)
+
+
+def _compile(terms, *, binary=False):
     """Each term as a ``(term, matcher)`` pair; the matcher maps a line to a
-    ``(start, end)`` span or None. The one place that compiles patterns."""
+    ``(start, end)`` span or None. The one place that compiles patterns.
+    `binary` is for the lines of a binary file."""
     compiled = []
     for term in terms:
         if term.kind == "pattern":
             regex = re.compile(term.text, re.IGNORECASE)
             compiled.append((term, lambda line, regex=regex: _pattern_span(line, regex)))
+        elif not term.text.isascii() and binary:
+            forms = _exact_spellings(term.text)
+            compiled.append((term, lambda line, forms=forms: _exact_span(line, forms)))
         elif not term.text.isascii():
             regex = re.compile(_undecodable_spelling(term.text.lower()))
             compiled.append((term, lambda line, regex=regex: _span(regex.search(line.lower()))))
@@ -269,13 +296,14 @@ def check_body(text, terms):
 
 def check_diff(unified, terms):
     """Scan the added lines of a unified diff (pure); `where` is ``diff <path>:<line>``."""
-    compiled = _compile(terms)
+    rules = {binary: _compile(terms, binary=binary) for binary in (False, True)}
     found = []
-    for added in addedlines.added_lines(unified):
-        for term, start in _line_matches(added.text, compiled):
-            found.append(
-                Finding(term, f"diff {added.where}", added.line, start + 1, _excerpt(added.text))
-            )
+    for lines in addedlines.added_files(unified):
+        compiled = rules[addedlines.is_binary(lines)]
+        for added in lines:
+            for term, start in _line_matches(added.text, compiled):
+                where, excerpt = f"diff {added.where}", _excerpt(added.text)
+                found.append(Finding(term, where, added.line, start + 1, excerpt))
     return found
 
 

@@ -1,11 +1,12 @@
 """The leak guard: private terms never cross from the ops side to the shared side."""
 
 import os
+import random
 import tempfile
 import unittest
 import unittest.mock
 
-from korapy import leakguard, settings
+from korapy import gitrun, leakguard, settings
 from tests.test_gitrun import NOT_NEWLINES, SEPARATORS
 
 TERM = leakguard.Term("term", "Acme Client", "korapy.toml")
@@ -411,6 +412,50 @@ class PrivateSettingsTest(unittest.TestCase):
     def test_private_without_a_root_is_empty(self):
         self.assertEqual(settings.private(None), settings.Private(terms=[], patterns=[]))
         self.assertEqual(settings.private(""), settings.Private(terms=[], patterns=[]))
+
+
+class NonAsciiTermInBinaryTest(unittest.TestCase):
+    """Bytes that are not UTF-8 are normal in a binary file: they stand for no letter."""
+
+    CJK = "\u9867\u5ba2"
+
+    @staticmethod
+    def diff(data):
+        lines = b"".join(b"+" + line + b"\n" for line in data.split(b"\n"))
+        return gitrun.decode(b"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,9 @@\n" + lines)
+
+    def check(self, data, *names):
+        rules = [leakguard.Term("term", name, "korapy.toml") for name in names]
+        diff = self.diff(data)
+        self.assertTrue(leakguard.may_hide([], "", diff, rules))
+        return [found.term.text for found in leakguard.check_diff(diff, rules)]
+
+    def test_random_bytes_hold_no_term(self):
+        noise = random.Random(2479).randbytes(200_000)
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x01\x00" + noise
+        for data in (b"\x00" + noise, png):
+            self.assertEqual(self.check(data, self.CJK, "\u017c\u00f3\u0142w", "\u00e9\u00e8"), [])
+
+    def test_the_exact_spelling_is_found(self):
+        for term, text in ((self.CJK, self.CJK), ("Caf\u00e9 Rouge", "CAF\u00c9 rouge")):
+            with self.subTest(term=term):
+                self.assertEqual(self.check(b"\x00\xff" + text.encode() + b"\xff", term), [term])
+
+    def test_a_utf16_spelling_is_found_when_its_bytes_decode(self):
+        term = "Za\u017c\u0142"
+        for codec in ("utf-16-le", "utf-16-be"):
+            for text in (term, term.upper()):
+                with self.subTest(codec=codec, text=ascii(text)):
+                    data = b"\x00\xff\n" + text.encode(codec) + b"\x00\xff"
+                    self.assertEqual(self.check(data, term), [term])
+
+    def test_a_short_utf16_spelling_that_reads_as_letters_is_no_finding(self):
+        term = "\u6162\u6364"
+        self.assertEqual(term.encode("utf-16-le"), b"badc")
+        self.assertEqual(self.check(b"\x00\xff badc", term), [])
+
+    def test_a_text_file_still_counts_an_undecodable_byte_as_a_letter(self):
+        self.assertEqual(self.check(b"caf\xe9", "caf\u00e9"), ["caf\u00e9"])
 
 
 if __name__ == "__main__":
