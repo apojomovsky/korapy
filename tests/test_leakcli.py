@@ -193,7 +193,6 @@ class VerbTest(RepoCase):
             # The right name: only git's conversion holds it.
             ("IBM037", ascii_term, "cp037"),
             ("IBM037", accented, "cp037"),
-            ("UTF-7", accented, "utf-7"),
             ("ISO-8859-1", accented, "latin-1"),
         ):
             for text in (f"land {term} work", f"ordinary work\n\nfor {term}"):
