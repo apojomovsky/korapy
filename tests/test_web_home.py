@@ -18,10 +18,9 @@ import pathlib
 import re
 import threading
 import unittest
-from importlib import resources
 
 from korapy import dashboard, needsyou, serve, tickets, webui
-from tests.test_web_next import STYLE_ATTR, js_body
+from tests.test_web_next import STYLE_ATTR, js_body, next_bytes, next_text, web_text
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -50,10 +49,6 @@ HOME_SECTIONS = (
 
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 EXTRA_STATUSES = ["you", "ok", "warn"]
-
-
-def home_bytes():
-    return resources.files("korapy").joinpath("web/next/home.js").read_bytes()
 
 
 def fixture_doc():
@@ -116,7 +111,7 @@ class HomeDocumentServing(HomeCase):
         server = self.start_server(self.trivial_doc)
         status, headers, body = self.fetch(server, "GET", "/ui/next/home.js")
         self.assertEqual(status, 200)
-        self.assertEqual(body, home_bytes())
+        self.assertEqual(body, next_bytes("home.js"))
         self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
         self.assertEqual(headers.get("Content-Security-Policy"), CSP)
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
@@ -158,7 +153,7 @@ class HomeDocumentServing(HomeCase):
 
 class HomeSourceDiscipline(unittest.TestCase):
     def text(self):
-        return home_bytes().decode("utf-8")
+        return next_text("home.js")
 
     def test_no_dangerous_sinks_or_external_references(self):
         text = self.text().replace('"http://www.w3.org/2000/svg"', "")
@@ -244,7 +239,7 @@ class HomeSourceDiscipline(unittest.TestCase):
 
     def test_home_ages_share_the_pane_wording(self):
         text = self.text()
-        fmt = resources.files("korapy").joinpath("web/fmt.js").read_bytes().decode("utf-8")
+        fmt = web_text("fmt.js")
         self.assertNotIn("formatAge", fmt)
         self.assertNotIn("formatAge", text)
         # The retired fmt.js duration is gone too: its "just now" and
@@ -303,21 +298,21 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("next pass due now", body)
 
     def test_in_page_anchors_stay_on_home(self):
-        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        shell = next_text("app.js")
         for anchor in ("#needs", "#running", "#ended"):
             self.assertIn('"' + anchor + '"', shell)
         self.assertIn("renderHome", shell)
         self.assertIn("refreshHomeView", shell)
 
     def test_home_route_render_restores_the_focused_link(self):
-        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        shell = next_text("app.js")
         # Both the route render and the poll refresh rebuild the view,
         # so both restore focus to the link that had it.
         self.assertEqual(shell.count("restoreHomeFocus(holder, key);"), 2)
         self.assertIn("homeFocusKey", shell)
 
     def test_word_table_kinds_match_the_server_kinds(self):
-        words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
+        words = next_text("words.js")
         match = re.search(r"NEEDS_YOU_KINDS\s*=\s*\{(.*?)\};", words, re.S)
         self.assertIsNotNone(match, "NEEDS_YOU_KINDS")
         assert match is not None
@@ -371,7 +366,7 @@ class HomeSourceDiscipline(unittest.TestCase):
         )
 
     def test_needs_you_kind_titles_are_pinned(self):
-        words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
+        words = next_text("words.js")
         match = re.search(r"NEEDS_YOU_KINDS\s*=\s*\{(.*?)\};", words, re.S)
         self.assertIsNotNone(match, "NEEDS_YOU_KINDS")
         assert match is not None
@@ -433,7 +428,7 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("stampAgo(", body)
 
     def test_pipeline_stage_names_are_pinned(self):
-        words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
+        words = next_text("words.js")
         match = re.search(r"STAGES\s*=\s*\[(.*?)\];", words, re.S)
         self.assertIsNotNone(match, "STAGES")
         assert match is not None
@@ -462,7 +457,7 @@ class HomeSourceDiscipline(unittest.TestCase):
         # One fact, one place: the Tickets view labels the same
         # stages with the same words as the Home tiles, so the
         # second resolver is pinned to the same list.
-        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        shell = next_text("app.js")
         labels_match = re.search(r"STAGE_LABELS\s*=\s*\{(.*?)\};", shell, re.S)
         self.assertIsNotNone(labels_match, "STAGE_LABELS")
         assert labels_match is not None
@@ -499,8 +494,8 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("Pipeline counts not reported.", body)
 
     def test_status_word_comes_from_the_server(self):
-        agent = resources.files("korapy").joinpath("web/next/agent.js").read_bytes().decode("utf-8")
-        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        agent = next_text("agent.js")
+        shell = next_text("app.js")
         # No view derives the word: no classifier, no quiet bound and
         # no fallback constant anywhere in the client.
         for text, name in ((agent, "agent.js"), (self.text(), "home.js"), (shell, "app.js")):
@@ -509,8 +504,8 @@ class HomeSourceDiscipline(unittest.TestCase):
             self.assertNotIn("QUIET_AFTER_S", text, name)
 
     def test_status_reader_has_a_single_shared_owner(self):
-        agent = resources.files("korapy").joinpath("web/next/agent.js").read_bytes().decode("utf-8")
-        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        agent = next_text("agent.js")
+        shell = next_text("app.js")
         home = self.text()
         # The reader lives once, in the agent pane module; Home and
         # the shell import it instead of keying the server word
@@ -607,7 +602,7 @@ class HomePaneSpanAgreement(unittest.TestCase):
             self.assertEqual(js_format_span(seconds), words, seconds)
 
     def test_format_span_body_keeps_the_pane_words(self):
-        agent = resources.files("korapy").joinpath("web/next/agent.js").read_text(encoding="utf-8")
+        agent = next_text("agent.js")
         body = js_body(agent, "export function formatSpan(")
         # The matrix above pins the mirror: this pins the shipped
         # body it mirrors, so a rewording of the span (or a dropped
@@ -731,7 +726,7 @@ class HomeVariants(unittest.TestCase):
         }
         self.assertEqual(doc["needs_you"]["items"], [])
         self.assertTrue(doc["needs_you"]["verdict"]["sentence"].startswith("Nothing needs you"))
-        text = home_bytes().decode("utf-8")
+        text = next_text("home.js")
         self.assertIn("all-clear", text)
         self.assertIn("Nothing needs you", text)
 
@@ -743,7 +738,7 @@ class HomeVariants(unittest.TestCase):
         for section in ("attention", "quota", "holds"):
             body = doc[section]
             self.assertEqual(set(body), {"error"})
-        text = home_bytes().decode("utf-8")
+        text = next_text("home.js")
         self.assertIn("notice", text)
         self.assertIn("isErrorSection", text)
         self.assertIn("data problem", text.lower())
@@ -784,7 +779,7 @@ class HomeVariants(unittest.TestCase):
         self.assertTrue(stamps)
         for stamp in stamps:
             self.assertGreater(abs(pinned_now - stamp), 60)
-        text = home_bytes().decode("utf-8")
+        text = next_text("home.js")
         self.assertNotIn("Date.now()", text)
         self.assertNotIn("just now", text)
 
@@ -793,7 +788,7 @@ class SnapshotPollCaching(unittest.TestCase):
     """The shell poll reuses its snapshot: ETag, 304, warming."""
 
     def shell(self):
-        return resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        return next_text("app.js")
 
     def test_poll_sends_if_none_match_and_keeps_its_doc_on_304(self):
         shell = self.shell()

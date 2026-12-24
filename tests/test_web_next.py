@@ -30,17 +30,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DESIGN = ROOT / "docs" / "assets" / "ui-redesign"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
-NEXT_FILES = (
-    "index.html",
-    "agent.js",
-    "app.js",
-    "home.js",
-    "words.js",
-    "tokens.css",
-    "components.css",
-    "theme.js",
-)
-
+#: The one test-side copy of the shipped `web/next/` allowlist, with the
+#: type each file is served as. A new shipped file is one row here; every
+#: other web test reads NEXT_FILES or this table.
 NEXT_CONTENT_TYPES = {
     "index.html": "text/html; charset=utf-8",
     "agent.js": "text/javascript; charset=utf-8",
@@ -52,6 +44,9 @@ NEXT_CONTENT_TYPES = {
     "theme.js": "text/javascript; charset=utf-8",
 }
 
+NEXT_FILES = tuple(NEXT_CONTENT_TYPES)
+NEXT_JS_FILES = tuple(name for name in NEXT_FILES if name.endswith(".js"))
+
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self'; connect-src 'self'; font-src 'self'; "
@@ -62,8 +57,17 @@ CSP = (
 RETIRED_WORDS = ["stale", "stalled", "active", "live", "unheld", "confirmed", "claimed"]
 
 
+def web_bytes(name):
+    # The one resolver for a packaged web file; next_* build on it.
+    return resources.files("korapy").joinpath(f"web/{name}").read_bytes()
+
+
+def web_text(name):
+    return web_bytes(name).decode("utf-8")
+
+
 def next_bytes(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
+    return web_bytes(f"next/{name}")
 
 
 def next_text(name):
@@ -83,6 +87,73 @@ def storage_remainder(text):
     # here, so a later inline broad strip cannot bypass the pin.
     code = strip_full_line_comments(text)
     return re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
+
+
+# One resolver for a direct storage call: both storage areas and any
+# method name, with an empty first argument allowed, so a keyless wipe
+# is a recorded call rather than an invisible one.
+STORAGE_CALL = re.compile(r"((?:local|session)Storage)\.(\w+)\s*\(([^),]*)")
+
+
+def storage_calls(text):
+    """Every direct storage call as `(area, method, first argument)`."""
+    return [(area, method, arg.strip()) for area, method, arg in STORAGE_CALL.findall(text)]
+
+
+# One `key: value` entry of a flat JS object literal: a bare or quoted
+# key, then a string in any quote style (escapes included) or a plain
+# name or number.
+OBJECT_ENTRY = re.compile(
+    r"""\s*(?:(["'])(?P<quoted>[\w-]+)\1|(?P<bare>[\w$]+))\s*:\s*"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[\w$.]+)\s*(?:,|\Z)"""
+)
+
+
+def object_keys(body):
+    """The keys of a flat JS object literal body, in order.
+
+    Raises on any entry it cannot read (shorthand, computed, spread,
+    method, nested value), so no entry can slip past a key pin.
+    """
+    code = strip_full_line_comments(body).rstrip()
+    keys = []
+    pos = 0
+    while pos < len(code):
+        entry = OBJECT_ENTRY.match(code, pos)
+        if entry is None:
+            raise AssertionError(f"unreadable object entry: {code[pos:].strip()[:60]!r}")
+        keys.append(entry["quoted"] or entry["bare"])
+        pos = entry.end()
+    return keys
+
+
+def assert_shell_scripts_and_no_inline_code(case, text):
+    """The shell's script, style and handler rules, for every guard.
+
+    Exactly two external scripts: the theme script blocks (a deferred
+    one runs after first paint, flashing stored-dark users with the
+    light theme it exists to prevent), and the app is a module.
+    """
+    scripts = re.findall(r"<script\b[^>]*>", text)
+    case.assertEqual(len(scripts), 2)
+    theme, app = scripts
+    case.assertIn('src="/ui/next/theme.js"', theme)
+    for attr in (r"type\s*=", r"defer\b", r"async\b"):
+        case.assertIsNone(
+            re.search(r"\b" + attr, theme, re.IGNORECASE),
+            "the theme script must block: no " + attr,
+        )
+    case.assertIn('src="/ui/next/app.js"', app)
+    case.assertIn('type="module"', app)
+    for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
+        case.assertEqual(match.group(1).strip(), "")
+    case.assertIsNone(
+        re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
+    )
+    case.assertIsNone(STYLE_ATTR.search(text), "no inline style attribute in the shell")
+    case.assertIsNone(
+        re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
+    )
 
 
 def api_imports(text):
@@ -148,7 +219,7 @@ class NextCase(unittest.TestCase):
 
 class NextAssetTable(unittest.TestCase):
     def test_next_files_match_the_served_table(self):
-        # NEXT_FILES hand-duplicates the production allowlist: a file
+        # NEXT_FILES repeats the production allowlist: a file
         # added to webui but missing here would leave every loop over
         # NEXT_FILES green while shipping unpinned (un-404'd,
         # un-typed, un-clock-checked, un-storage-guarded). Exact
@@ -296,7 +367,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # Every shipped file: a later view ticket must trip this guard,
         # not slip an innerHTML or style= past it.
         for name in NEXT_FILES:
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             if name == "home.js":
                 # The one allowed URL-shaped literal: the SVG element
                 # namespace for the limit meters, an identifier that is
@@ -315,10 +386,10 @@ class NextSourceDiscipline(unittest.TestCase):
     def test_snapshot_now_is_the_only_clock_in_next_js(self):
         # Every shipped script: a Date.now() in a file this loop
         # skips would read the wall clock instead of the snapshot.
-        for name in [n for n in NEXT_FILES if n.endswith(".js")]:
-            text = next_bytes(name).decode("utf-8")
+        for name in NEXT_JS_FILES:
+            text = next_text(name)
             self.assertNotIn("Date.now()", text, name)
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         self.assertIn("fleet_header", app)
         self.assertTrue("now_iso" in app or '"now"' in app, "freshness reads the snapshot now")
 
@@ -326,7 +397,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # Every shipped file, index.html included: CSP style-src 'self'
         # silently drops a style= attribute, so the suite must catch it.
         for name in NEXT_FILES:
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             self.assertNotIn(".style", text, name)
             self.assertIsNone(STYLE_ATTR.search(text), name)
 
@@ -354,7 +425,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # the fallback for older servers only. A new-schema document
         # with a missing or malformed summary reads as unavailable,
         # never as a guessed count that can disagree with the server.
-        home = next_bytes("home.js").decode("utf-8")
+        home = next_text("home.js")
         self.assertIn("agents_summary", home)
         self.assertIn("summaryCounts(doc)", home)
         self.assertIn("by_status", home)
@@ -367,31 +438,31 @@ class NextSourceDiscipline(unittest.TestCase):
     def test_running_now_renders_activity_never_raw_doing(self):
         # No screen prints the raw command line: the Running-now rows,
         # the agent pane and the palette read the screen-safe phrase.
-        home = next_bytes("home.js").decode("utf-8")
+        home = next_text("home.js")
         self.assertIn("row.activity", home)
         self.assertNotIn("row.doing", home)
-        agent = next_bytes("agent.js").decode("utf-8")
+        agent = next_text("agent.js")
         self.assertIn("agent.activity", agent)
         self.assertNotIn("agent.doing", agent)
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         self.assertIn("row.activity", app)
         self.assertNotIn("row.doing", app)
 
     def test_token_key_has_a_single_resolver(self):
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
         self.assertIn("TOKEN_KEY", " ".join(imports))
         self.assertIn("getItem(TOKEN_KEY)", app)
         for name in NEXT_FILES:
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             self.assertNotIn('"korapy.token"', text, name)
 
     def test_token_prompt_verifies_before_saving(self):
-        html = next_bytes("index.html").decode("utf-8")
+        html = next_text("index.html")
         for token_id in ("token-btn", "token", "token-input", "token-save", "token-forget"):
             self.assertIn('id="' + token_id + '"', html)
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
         for name in ("saveToken", "forgetToken", "loadVersion"):
@@ -416,7 +487,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # single- and double-quoted specifiers match alike. Names match
         # exactly: PEEK_POLL_MS is a live export of the same module and
         # must not trip the POLL_MS denial.
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
         self.assertIsNone(API_NAMESPACE_IMPORT.search(app))
@@ -435,7 +506,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # A local constant anywhere is a second resolver, so the
         # declaration and value denials run over every shipped file.
         for name in NEXT_FILES:
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             self.assertIsNone(POLL_MS_DECLARATION.search(text), name)
             self.assertIsNone(POLL_MS_VALUE.search(text), name)
             self.assertIsNone(BACKOFF_MS_DECLARATION.search(text), name)
@@ -500,12 +571,10 @@ class NextSourceDiscipline(unittest.TestCase):
         # Every shipped file: a key or call site in a file this loop
         # skips would read or write storage behind this guard.
         for name in NEXT_FILES:
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
-            for method, arg in re.findall(
-                r"localStorage\.(getItem|setItem|removeItem)\(([^),]+)", text
-            ):
-                direct.setdefault(name, []).append((method, arg.strip()))
+            if calls := storage_calls(text):
+                direct[name] = calls
             self.assertNotIn("sessionStorage", text, name)
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
@@ -518,10 +587,23 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(
             direct,
             {
-                "app.js": [("getItem", "TOKEN_KEY")],
-                "theme.js": [("getItem", "KEY"), ("setItem", "KEY")],
+                "app.js": [("localStorage", "getItem", "TOKEN_KEY")],
+                "theme.js": [
+                    ("localStorage", "getItem", "KEY"),
+                    ("localStorage", "setItem", "KEY"),
+                ],
             },
         )
+
+    def test_storage_calls_records_every_area_method_and_empty_argument(self):
+        for probe, want in (
+            ("window.localStorage.clear();", ("localStorage", "clear", "")),
+            ("localStorage.key(0)", ("localStorage", "key", "0")),
+            ('sessionStorage.setItem("k", v)', ("sessionStorage", "setItem", '"k"')),
+            ("localStorage.removeItem (KEY)", ("localStorage", "removeItem", "KEY")),
+        ):
+            with self.subTest(probe=probe):
+                self.assertEqual(storage_calls(probe), [want])
 
     def test_storage_strip_keeps_same_line_url_use(self):
         # The storage catch-all runs the guard's full strip-then-check
@@ -543,47 +625,39 @@ class NextSourceDiscipline(unittest.TestCase):
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 
     def test_theme_script_runs_before_first_paint(self):
-        text = next_bytes("index.html").decode("utf-8")
-        scripts = re.findall(r"<script\b[^>]*>", text)
-        self.assertEqual(len(scripts), 2)
-        theme, app = scripts
-        self.assertIn('src="/ui/next/theme.js"', theme)
-        self.assertIsNone(
-            re.search(r"\btype\s*=", theme, re.IGNORECASE), "the theme script must block: no type"
-        )
-        # A deferred theme script runs after first paint, flashing
-        # stored-dark users with the light theme it exists to prevent.
-        self.assertIsNone(
-            re.search(r"\bdefer\b", theme, re.IGNORECASE), "the theme script must block: no defer"
-        )
-        self.assertIsNone(
-            re.search(r"\basync\b", theme, re.IGNORECASE), "the theme script must block: no async"
-        )
-        self.assertIn('src="/ui/next/app.js"', app)
-        self.assertIn('type="module"', app)
+        text = next_text("index.html")
+        assert_shell_scripts_and_no_inline_code(self, text)
         head_end = text.find("</head>")
         body_start = text.find("<body")
         self.assertGreater(head_end, 0)
         self.assertGreater(body_start, head_end)
         self.assertLess(text.find('<script src="/ui/next/theme.js"'), head_end)
         self.assertLess(text.find('<script src="/ui/next/theme.js"'), body_start)
-        for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
-            self.assertEqual(match.group(1).strip(), "")
-        self.assertIsNone(
-            re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
-        )
-        self.assertIsNone(STYLE_ATTR.search(text), "no inline style attribute in the shell")
-        self.assertIsNone(
-            re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
-        )
+
+    def test_shell_guard_trips_on_each_nonblocking_or_inline_variant(self):
+        # The guard is shared with test_webui: prove it on the shell's
+        # own text, one regression at a time.
+        text = next_text("index.html")
+        tag = '<script src="/ui/next/theme.js"'
+        self.assertEqual(text.count(tag), 1)
+        for attr in ("defer", "async", "DEFER", 'type="module"', "TYPE = module"):
+            with self.subTest(attr=attr), self.assertRaisesRegex(AssertionError, "must block"):
+                assert_shell_scripts_and_no_inline_code(self, text.replace(tag, f"{tag} {attr}"))
+        for probe in ("<STYLE>", '<div STYLE = "x">', '<div ONCLICK = "x">'):
+            with self.subTest(probe=probe), self.assertRaisesRegex(AssertionError, "no inline"):
+                assert_shell_scripts_and_no_inline_code(self, text + probe)
+        with self.assertRaises(AssertionError):
+            assert_shell_scripts_and_no_inline_code(
+                self, text.replace("></script>", ">run()</script>", 1)
+            )
 
     def test_stylesheets_load_before_the_theme_script(self):
-        text = next_bytes("index.html").decode("utf-8")
+        text = next_text("index.html")
         tokens = text.find('<link rel="stylesheet" href="/ui/next/tokens.css">')
         components = text.find('<link rel="stylesheet" href="/ui/next/components.css">')
         theme = text.find('<script src="/ui/next/theme.js">')
@@ -592,7 +666,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertGreater(theme, components)
 
     def test_shell_names_the_four_views_and_the_theme_toggle(self):
-        text = next_bytes("index.html").decode("utf-8")
+        text = next_text("index.html")
         for view in ("Home", "Tickets", "Limits", "Log"):
             self.assertIn(view, text)
         self.assertIn("data-theme-toggle", text)
@@ -604,7 +678,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("banner", text)
 
     def test_router_covers_the_section_3_routes(self):
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         for route in ("#/", "#/tickets", "#/limits", "#/log", "#/t/", "#/a/"):
             self.assertIn(route, app)
         self.assertIn("aria-current", app)
@@ -615,7 +689,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # navs, placeholderView its own titles map and parseRoute its own
         # branches: a view added to one copy but not the others fails
         # here instead of drifting silently.
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         match = re.search(r"const VIEWS = \[(.*?)\];", app, re.S)
         self.assertIsNotNone(match, "the VIEWS table")
         assert match is not None
@@ -624,7 +698,7 @@ class NextSourceDiscipline(unittest.TestCase):
             match.group(1),
         )
         self.assertEqual(len(entries), 4)
-        shell = next_bytes("index.html").decode("utf-8")
+        shell = next_text("index.html")
         titles = function_body(app, "placeholderView")
         routes = function_body(app, "parseRoute")
         for view_id, title, hash_ in entries:
@@ -647,11 +721,23 @@ class NextSourceDiscipline(unittest.TestCase):
         titles_map = re.search(r"const titles = \{(.*?)\};", titles, re.S)
         self.assertIsNotNone(titles_map, "the placeholderView titles map")
         assert titles_map is not None
-        title_ids = re.findall(r'["\']?(\w+)["\']?\s*:\s*"[^"]*"', titles_map.group(1))
         self.assertEqual(
-            sorted(title_ids),
+            sorted(object_keys(titles_map.group(1))),
             sorted([view_id for view_id, _, _ in entries] + ["ticket"]),
         )
+        # PLACEHOLDERS, both directions: a line for every known route
+        # but "limits" and "log", which intentionally have none and
+        # would read the "home" line through the fallback, so that
+        # entry and the fallback itself must stay.
+        placeholders = re.search(r"const PLACEHOLDERS = \{(.*?)\n\};", app, re.S)
+        self.assertIsNotNone(placeholders, "the PLACEHOLDERS table")
+        assert placeholders is not None
+        without_line = {"limits", "log"}
+        self.assertEqual(
+            sorted(object_keys(placeholders.group(1))),
+            sorted({view_id for view_id, _, _ in entries} - without_line | {"ticket"}),
+        )
+        self.assertIn("PLACEHOLDERS[route.view] || PLACEHOLDERS.home", titles)
         # Reverse, routes side: a branch for a view outside the known
         # set must fail too. "#/log" delegates to parseLogQuery, so
         # "log" lives there, not in this body; "ticket" and "agent"
@@ -678,14 +764,35 @@ class NextSourceDiscipline(unittest.TestCase):
         goes = re.findall(r'go:\s*"([^"]+)"', keys.group(1))
         self.assertEqual(sorted(goes), sorted(hash_ for _, _, hash_ in entries))
 
+    def test_object_keys_reads_every_quote_and_value_style(self):
+        body = """
+          // note: a comment names no key
+          home: "Home: the first",
+          'log': 'Log',
+          "ticket": `Ticket`,
+          foo: TITLE,
+        """
+        self.assertEqual(object_keys(body), ["home", "log", "ticket", "foo"])
+        # An escaped quote does not end the value, so neither the colon
+        # after it nor the next entry is misread.
+        escaped = r'''home: "a \", b: c", log: 'it\'s: x', ticket: "T"'''
+        self.assertEqual(object_keys(escaped), ["home", "log", "ticket"])
+
+    def test_object_keys_refuses_an_entry_it_cannot_read(self):
+        for entry in ("foo", '["foo"]: "x"', "...X", "foo() {}", 'foo: { bar: "x" }'):
+            for body in (f'home: "Home", {entry}, log: "Log"', f'home: "Home",\n{entry},\n'):
+                with self.subTest(body=body):
+                    with self.assertRaisesRegex(AssertionError, "unreadable object entry"):
+                        object_keys(body)
+
     def test_offline_state_greys_the_page(self):
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         self.assertIn("data-offline", app)
-        shell = next_bytes("index.html").decode("utf-8")
+        shell = next_text("index.html")
         self.assertIn('role="alert"', shell)
         # The greying itself lives in CSS: without the rule below,
         # setting data-offline would leave a connected-looking page.
-        css = next_bytes("components.css").decode("utf-8")
+        css = next_text("components.css")
         at = css.find('[data-offline="true"]')
         self.assertGreater(at, -1, "the offline rule still greys the page")
         self.assertIn("grayscale", css[at : at + 300])
@@ -698,7 +805,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # so the banner must not read as if there were no data: with
         # a stale snapshot it names its age, like the unreachable
         # branch does, and keeps the paste-it wording for no data.
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         body = function_body(app, "renderOffline")
         needs = body.find("state.needsToken")
         self.assertGreater(needs, -1, "renderOffline names the 401 branch")
@@ -717,7 +824,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertGreater(stale, inner_else, "stale data names its age after the else")
 
     def test_freshness_clock_is_utc_and_names_the_zone(self):
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         body = function_body(app, "formatTime")
         for getter in (".getUTCHours()", ".getUTCMinutes()", ".getUTCSeconds()"):
             self.assertIn(getter, body)
@@ -727,7 +834,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("UTC", freshness)
 
     def test_agent_route_keeps_the_last_nav_tab_marked(self):
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         self.assertIn("lastNavTab", app)
         body = function_body(app, "renderNav")
         self.assertIn('"agent"', body)
@@ -735,16 +842,16 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("aria-current", body)
 
     def test_freshness_uses_the_fixture_time_not_just_now(self):
-        shell = next_bytes("index.html").decode("utf-8")
-        app = next_bytes("app.js").decode("utf-8")
+        shell = next_text("index.html")
+        app = next_text("app.js")
         self.assertIn("data as of", shell)
         self.assertIn("data as of", app)
         for name in NEXT_FILES:
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             self.assertNotIn("just now", text, name)
 
     def test_words_table_matches_the_section_2_vocabulary(self):
-        text = next_bytes("words.js").decode("utf-8")
+        text = next_text("words.js")
 
         def keys_of(const):
             match = re.search(const + r"\s*=\s*(.*?);", text, re.S)
@@ -768,12 +875,12 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertNotIn("QUIET_AFTER_S", text)
 
     def test_retired_words_are_absent_from_words(self):
-        text = next_bytes("words.js").decode("utf-8")
+        text = next_text("words.js")
         for word in RETIRED_WORDS:
             self.assertNotIn(f'"{word}"', text, word)
 
     def test_theme_resolves_an_unset_preference_to_light(self):
-        theme = next_bytes("theme.js").decode("utf-8")
+        theme = next_text("theme.js")
         self.assertIn("korapy.theme", theme)
         self.assertIn('|| "light"', theme)
         self.assertIn('p === "system"', theme)
@@ -781,7 +888,7 @@ class NextSourceDiscipline(unittest.TestCase):
 
 class NextVisualSystem(unittest.TestCase):
     def test_phone_segmented_buttons_meet_the_tap_target(self):
-        text = next_bytes("components.css").decode("utf-8")
+        text = next_text("components.css")
         at = text.find("@media (max-width: 760px)")
         self.assertGreater(at, -1)
         block = self._media_block(text, at)
@@ -793,7 +900,7 @@ class NextVisualSystem(unittest.TestCase):
         self.assertIsNotNone(re.search(r"height\s*:\s*var\(--tap\)", body))
 
     def test_phone_verdict_pills_and_card_actions_meet_the_tap_target(self):
-        text = next_bytes("components.css").decode("utf-8")
+        text = next_text("components.css")
         at = text.find("@media (max-width: 760px)")
         self.assertGreater(at, -1)
         block = self._media_block(text, at)
@@ -818,7 +925,7 @@ class NextVisualSystem(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         contrast = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(contrast)
-        themes = contrast.blocks(next_bytes("tokens.css").decode("utf-8"))
+        themes = contrast.blocks(next_text("tokens.css"))
         failures = []
         for fg, bg, need, what in contrast.PAIRS:
             for theme in ("light", "dark"):
@@ -828,7 +935,7 @@ class NextVisualSystem(unittest.TestCase):
         self.assertEqual(failures, [])
 
     def test_reduced_motion_disables_animation_and_collapses_durations(self):
-        tokens = next_bytes("tokens.css").decode("utf-8")
+        tokens = next_text("tokens.css")
         names = {"--" + name for name in re.findall(r"--(dur-[\w-]+)\s*:", tokens)}
         self.assertTrue(names, "the token file defines durations")
         at = tokens.find("@media (prefers-reduced-motion: reduce)")
@@ -836,7 +943,7 @@ class NextVisualSystem(unittest.TestCase):
         block = self._media_block(tokens, at)
         for name in names:
             self.assertIsNotNone(re.search(re.escape(name) + r"\s*:\s*0ms\s*;", block), name)
-        components = next_bytes("components.css").decode("utf-8")
+        components = next_text("components.css")
         at = components.find("@media (prefers-reduced-motion: reduce)")
         self.assertGreater(at, -1)
         block = self._media_block(components, at)

@@ -17,8 +17,9 @@ real state dirs.
 import re
 import struct
 import unittest
-from importlib import resources
 from pathlib import Path
+
+from tests.test_web_next import next_text
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "docs" / "assets"
@@ -30,10 +31,6 @@ SHEET_SHOTS = (
 
 PHONE_WIDTH = 390
 PHONE_HEIGHT = 844
-
-
-def next_text(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
 
 
 def phone_block(css):

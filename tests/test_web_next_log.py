@@ -24,16 +24,10 @@ import unittest
 
 from korapy import serve
 from tests.test_serve import FakeBuilder, healthy_doc
-from tests.test_web_next import STYLE_ATTR, next_bytes
+from tests.test_web_next import STYLE_ATTR, next_text, web_text
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
-
-
-def api_text():
-    from importlib import resources
-
-    return resources.files("korapy").joinpath("web/api.js").read_text(encoding="utf-8")
 
 
 class LogCase(unittest.TestCase):
@@ -119,14 +113,14 @@ class ActivityAccess(unittest.TestCase):
     requests stay inside the route's bounds."""
 
     def test_page_and_cap_are_pinned(self):
-        api = api_text()
+        api = web_text("api.js")
         self.assertIn("export const ACTIVITY_PAGE = 100;", api)
         self.assertIn("export const ACTIVITY_CAP = 300;", api)
 
     def test_page_and_cap_fit_inside_the_route_bounds(self):
         from korapy.serve import ACTIVITY_LIMIT_DEFAULT, ACTIVITY_LIMIT_MAX
 
-        api = api_text()
+        api = web_text("api.js")
         page_match = re.search(r"export const ACTIVITY_PAGE = (\d+);", api)
         cap_match = re.search(r"export const ACTIVITY_CAP = (\d+);", api)
         max_match = re.search(r"export const ACTIVITY_LIMIT_MAX = (\d+);", api)
@@ -144,16 +138,16 @@ class ActivityAccess(unittest.TestCase):
         self.assertLessEqual(page, cap)
 
     def test_dom_cap_has_a_single_implementation(self):
-        app = next_bytes("app.js").decode("utf-8")
+        app = next_text("app.js")
         self.assertIn("capActivity(", app)
-        api = api_text()
+        api = web_text("api.js")
         at = api.find("export function capActivity(")
         self.assertGreater(at, -1)
         body = api[at : api.find("\n}\n", at)]
         self.assertIn("ACTIVITY_CAP", body)
 
     def test_loader_hits_the_merged_route_newest_first(self):
-        api = api_text()
+        api = web_text("api.js")
         at = api.find("export function loadActivity(")
         self.assertGreater(at, -1)
         body = api[at : api.find("\n}\n", at)]
@@ -168,7 +162,7 @@ class LogViewSources(unittest.TestCase):
     and the empty states, all as text nodes in shipped components."""
 
     def app(self):
-        return next_bytes("app.js").decode("utf-8")
+        return next_text("app.js")
 
     def test_log_route_parses_project_and_kind(self):
         app = self.app()
@@ -322,7 +316,7 @@ class LogViewSources(unittest.TestCase):
     def test_no_new_storage_keys_for_log_filters(self):
         found = set()
         for name in ("app.js", "words.js", "theme.js", "index.html"):
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
         self.assertEqual(found, {"korapy.theme"})
 

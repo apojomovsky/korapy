@@ -37,10 +37,16 @@ def issue_map(text):
 
 
 def referenced_t_numbers(deps):
-    """Every T number a Depends cell names, with `TX to TY` ranges expanded."""
+    """Every T number a Depends cell names, with `TX to TY` ranges expanded.
+
+    A reversed range raises: it would expand to nothing, and the
+    dependency-order test would pass vacuously for that row.
+    """
 
     def expand(match):
         first, last = int(match.group(1)), int(match.group(2))
+        if first > last:
+            raise ValueError(f"reversed range in a Depends cell: {match.group(0)}")
         return " ".join(f"T{n}" for n in range(first, last + 1))
 
     return [int(n) for n in re.findall(r"T(\d+)", RANGE_RE.sub(expand, deps))]
@@ -65,6 +71,11 @@ class ReviewLows875(unittest.TestCase):
             for ref in referenced_t_numbers(deps):
                 self.assertIn(ref, numbers, f"T{number} depends on unknown T{ref}")
                 self.assertLess(ref, number, f"T{number} depends on later T{ref}")
+
+    def test_a_reversed_range_is_refused(self):
+        self.assertEqual(referenced_t_numbers("T2, T8 to T10"), [2, 8, 9, 10])
+        with self.assertRaisesRegex(ValueError, "T14 to T8"):
+            referenced_t_numbers("T2, T14 to T8")
 
     def test_gap_g1_names_the_derived_coexistence(self):
         body = section(SPEC.read_text(encoding="utf-8"), 6)

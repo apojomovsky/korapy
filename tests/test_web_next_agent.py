@@ -19,15 +19,12 @@ import pathlib
 import re
 import threading
 import unittest
-from importlib import resources
 
 from korapy import serve, webui
-from tests.test_web_next import STYLE_ATTR, js_body, next_bytes, next_text
+from tests.test_web_next import STYLE_ATTR, js_body, next_bytes, next_text, web_text
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
-
-NEXT_AGENT_FILES = ("app.js", "agent.js", "words.js", "theme.js", "index.html")
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -439,5 +436,5 @@ class NextAgentFixtureContract(NextAgentCase):
         self.assertEqual(stages[("repo-a", 41)]["round"], 1)
 
     def test_peek_cadence_is_three_seconds(self):
-        api = resources.files("korapy").joinpath("web/api.js").read_text(encoding="utf-8")
+        api = web_text("api.js")
         self.assertIn("export const PEEK_POLL_MS = 3000;", api)
