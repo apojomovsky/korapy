@@ -6,8 +6,10 @@ a pure function over injected terms, so tests pass fakes and the CLI passes
 the real host name, home directory and ops root.
 """
 
+import functools
 import os
 import re
+import unicodedata
 from typing import NamedTuple
 
 from korapy import addedlines, gitrun, settings
@@ -160,7 +162,23 @@ _MIN_UTF16_LEN = 8
 _NON_ASCII_ESCAPE = re.compile(r"\\(?:x[89a-f]|[uUN]|[23][0-7]{2})", re.IGNORECASE)
 
 
-def _names_non_ascii(term):
+def _canonical(text):
+    """`text` lowered, each letter in the one spelling (NFC) Unicode gives it."""
+    return unicodedata.normalize("NFC", text.lower())
+
+
+#: The forms a letter with a mark comes in: one character, or a base letter and
+#: a combining mark.
+FORMS = ("NFC", "NFD")
+
+#: The respellings of a line that hold a non-ASCII term when its own does not.
+_AS_TERM = (_canonical,)
+
+#: A pattern cannot be respelled, so the line is, in both forms.
+_AS_PATTERN = tuple(functools.partial(unicodedata.normalize, form) for form in FORMS)
+
+
+def names_non_ascii(term):
     """Whether a rule names a character a legacy encoding could hide."""
     if not term.text.isascii():
         return True
@@ -173,7 +191,7 @@ def may_hide(messages, branch, diff, paths, terms):
     So can a NUL: in UTF-16, some characters are bytes that decode to others.
     Only text the scan covers counts, so of the diff only the added lines.
     """
-    if not any(_names_non_ascii(term) for term in terms):
+    if not any(names_non_ascii(term) for term in terms):
         return False
     scanned = [message for _, message in messages]
     scanned.append(branch)
@@ -189,52 +207,77 @@ def _exact_spellings(text):
     UTF-16 spelling counts only when its bytes decode and are too many to be there
     by chance: `may_hide` refuses the rest.
     """
-    cased = (text, text.lower(), text.upper())
+    spelled = (text, *(unicodedata.normalize(form, text) for form in FORMS))
+    cased = [form for s in spelled for form in (s, s.lower(), s.upper())]
     utf16 = [gitrun.decode(form.encode(codec)) for form in cased for codec in _UTF16]
     sure = [f for f in utf16 if gitrun.UNDECODABLE not in f and len(f) >= _MIN_UTF16_LEN]
     return {form.lower() for form in (*cased, *sure)}
 
 
 def _exact_span(line, spellings):
-    return next((span for span in (_substr(line, form) for form in spellings) if span), None)
+    lowered = line.lower()
+    hits = ((lowered.find(form), len(form)) for form in spellings)
+    return next(((start, start + size) for start, size in hits if start >= 0), None)
 
 
 def _compile(terms, *, binary=False):
-    """Each term as a ``(term, matcher)`` pair; the matcher maps a line to a
-    ``(start, end)`` span or None. The one place that compiles patterns.
-    `binary` is for the lines of a binary file."""
+    """Each term as a ``(term, matcher, respellings)`` triple.
+
+    The matcher maps a line to a ``(start, end)`` span or None. The respellings
+    are the functions whose result it tries on a line that misses as it is;
+    an ASCII rule has none, so it hits exactly what is written. The one place
+    that compiles patterns. `binary` is for text where bytes that are not UTF-8
+    are normal: a binary file, a message as stored."""
     compiled = []
     for term in terms:
+        respellings = ()
+        if names_non_ascii(term):
+            respellings = _AS_PATTERN if term.kind == "pattern" else _AS_TERM
         if term.kind == "pattern":
             regex = re.compile(term.text, re.IGNORECASE)
-            compiled.append((term, lambda line, regex=regex: _pattern_span(line, regex)))
+            matcher = functools.partial(_pattern_span, regex=regex)
         elif not term.text.isascii() and binary:
             forms = _exact_spellings(term.text)
-            compiled.append((term, lambda line, forms=forms: _exact_span(line, forms)))
+            matcher = functools.partial(_exact_span, spellings=forms)
         elif not term.text.isascii():
-            regex = re.compile(_undecodable_spelling(term.text.lower()))
-            compiled.append((term, lambda line, regex=regex: _span(regex.search(line.lower()))))
+            regex = re.compile(_undecodable_spelling(_canonical(term.text)))
+            matcher = functools.partial(_lowered_span, regex=regex)
         else:
-            lowered = term.text.lower()
-            compiled.append((term, lambda line, lowered=lowered: _substr(line, lowered)))
+            matcher = functools.partial(_substr, lowered=term.text.lower())
+        compiled.append((term, matcher, respellings))
     return compiled
 
 
+def _first_hit(matcher, readings):
+    return next((hit for hit in map(matcher, readings) if hit is not None), None)
+
+
 def _line_matches(line, compiled):
-    """The first hit of each term on one line, or nothing."""
+    """The first hit of each term on one line, or nothing.
+
+    A hit counts its column in the reading that holds it.
+    """
     out = []
     readings = addedlines.readings(line)
-    for term, matcher in compiled:
-        hit = next((hit for hit in map(matcher, readings) if hit is not None), None)
+    respelled = {}
+    for term, matcher, respellings in compiled:
+        hit = _first_hit(matcher, readings)
+        if hit is None and respellings and not line.isascii():
+            for respell in respellings:
+                if respell not in respelled:
+                    respelled[respell] = tuple(map(respell, readings))
+                hit = hit or _first_hit(matcher, respelled[respell])
         if hit is not None:
-            start, _ = hit
-            out.append((term, start))
+            out.append((term, hit[0]))
     return out
 
 
-def scan(text, terms):
-    """The first hit of each term on each line of `text` (pure)."""
-    compiled = _compile(terms)
+def scan(text, terms, *, binary=False):
+    """The first hit of each term on each line of `text` (pure).
+
+    `binary` as in `_compile`.
+    """
+    compiled = _compile(terms, binary=binary)
     found = []
     for number, line in enumerate(gitrun.lines(text), 1):
         for term, start in _line_matches(line, compiled):
@@ -260,8 +303,9 @@ def _pattern_span(line, regex):
     return None
 
 
-def _span(match):
-    return match.span() if match is not None else None
+def _lowered_span(line, regex):
+    hit = regex.search(line.lower())
+    return hit.span() if hit is not None else None
 
 
 def _substr(line, lowered):
@@ -269,14 +313,28 @@ def _substr(line, lowered):
     return (start, start + len(lowered)) if start >= 0 else None
 
 
-def check_messages(commits, terms):
-    """Scan each ``(sha, message)`` pair; `where` is ``commit <sha8>``."""
-    found = []
-    for sha, message in commits:
-        for match in scan(message, terms):
-            found.append(
-                Finding(match.term, f"commit {sha[:8]}", match.line, match.column, match.excerpt)
-            )
+def _message_findings(commits, terms, *, binary):
+    return [
+        Finding(match.term, f"commit {sha[:8]}", match.line, match.column, match.excerpt)
+        for sha, message in commits
+        for match in scan(message, terms, binary=binary)
+    ]
+
+
+def check_messages(commits, terms, stored=()):
+    """Scan each ``(sha, message)`` pair; `where` is ``commit <sha8>``.
+
+    `stored` holds more pairs: messages as their bytes read, whatever encoding
+    the commit names. There a bad byte is normal and stands for no letter. A
+    term both readings show on the same line is one finding.
+    """
+    found = _message_findings(commits, terms, binary=False)
+    known = {(hit.where, hit.term, hit.line) for hit in found}
+    found.extend(
+        hit
+        for hit in _message_findings(stored, terms, binary=True)
+        if (hit.where, hit.term, hit.line) not in known
+    )
     return found
 
 

@@ -13,6 +13,7 @@ import subprocess
 import shutil
 import sys
 import tempfile
+import unicodedata
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -1381,6 +1382,29 @@ class TakeoffCase(unittest.TestCase):
         leak = takeoff._check_leak(self.work, self.base, None, [term])
         self.assertEqual(leak.status, "fail")
         self.assertNotIn("example-term", leak.detail + leak.fix)
+
+    def test_a_wrong_or_legacy_commit_encoding_hides_no_term(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        path = os.path.join(self.tmp, "message")
+        self.git("config", "i18n.commitEncoding", "IBM037", cwd=self.work)
+        for codec in ("utf-8", "cp037"):
+            with open(path, "wb") as handle:
+                handle.write("land example-term".encode(codec))
+            ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+            base = self.rev("HEAD", cwd=self.work)
+            self.git(*ident, "commit", "-q", "--allow-empty", "-F", path, cwd=self.work)
+            with self.subTest(codec=codec):
+                leak = takeoff._check_leak(self.work, base, None, [term])
+                self.assertEqual(leak.status, "fail")
+
+    def test_a_scrubbed_row_hides_a_term_in_either_unicode_form(self):
+        for kind in ("term", "pattern"):
+            for form in ("NFC", "NFD"):
+                rule = leakguard.Term(kind, unicodedata.normalize(form, "Caf\u00e9"), "x")
+                for other in ("NFC", "NFD"):
+                    text = unicodedata.normalize(other, "at CAF\u00c9 now")
+                    with self.subTest(kind=kind, term=form, text=other):
+                        self.assertEqual(takeoff._scrub(text, [rule]), "at [redacted] now")
 
     def test_a_base_with_no_common_commit_is_a_usage_error(self):
         self.git("checkout", "-q", "--orphan", "fresh", cwd=self.work)

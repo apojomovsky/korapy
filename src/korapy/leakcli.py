@@ -26,30 +26,58 @@ class CollectError(Exception):
     """The range, the branch, the diff or the body file could not be read or scanned."""
 
 
-def collect(base, cwd, *, git=gitrun.run, body_file=None):
-    """`(messages, branch, diff, paths, body)` for the range (all seams injected).
+#: Lists a range with each whole commit, whatever `log.*` says, NUL at each end.
+#: `--format` would not do: it drops a message whose encoding is wrong or not
+#: a superset of ASCII, because git converts the header along with it.
+_COMMITS = ("rev-list", "--header")
 
-    `messages` is a list of ``(sha, message)`` pairs, `branch` the current
+#: How `rev-list --header` indents a message line.
+_INDENT = "    "
+
+
+def _message(commit):
+    """The message in the text of a whole commit.
+
+    A header that is not readable was converted from an encoding that is not a
+    superset of ASCII: nothing tells where the message starts, so all of it counts.
+    """
+    if not commit.startswith("tree "):
+        return commit
+    _, _, message = commit.partition("\n\n")
+    lines = message.split("\n")
+    return "\n".join(line.removeprefix(_INDENT) for line in lines).strip("\n")
+
+
+def _messages(base, cwd, git, encoding):
+    """A ``(sha, message)`` pair for each commit, converted to `encoding`.
+
+    ``none`` converts nothing: the bytes as the commit stores them.
+    """
+    failing = f"cannot list {diffscope.base_name(base)}..HEAD"
+    args = [*_COMMITS, f"--encoding={encoding}", f"{base}..HEAD", "--"]
+    # NUL is the one character a message cannot hold, so it alone separates.
+    *records, rest = gitrun.read(git, args, cwd, failing, CollectError).split("\x00")
+    if rest or not all("\n" in record for record in records):
+        raise CollectError(f"{failing}: unexpected git rev-list output")
+    split = (record.partition("\n") for record in records)
+    return [(sha, _message(commit)) for sha, _, commit in split]
+
+
+def collect(base, cwd, *, git=gitrun.run, body_file=None):
+    """`(messages, stored, branch, diff, paths, body)` for the range (all seams injected).
+
+    `messages` is a list of ``(sha, message)`` pairs as git reads them, `stored`
+    the pairs whose bytes read another way (the commit names an encoding, maybe
+    a wrong one), `branch` the current
     branch name (empty when detached), `diff` the unified diff from the merge
     base, `paths` the paths that diff adds, and `body` the body file text
     (None when no file was given). With no merge base there is no diff to
     read, and git's refusal is a `CollectError`.
     """
     shown = diffscope.base_name(base)
-    log = gitrun.read(
-        git,
-        [*gitrun.LOG, "-z", "--format=tformat:%H%x00%B", f"{base}..HEAD"],
-        cwd,
-        f"cannot list {shown}..HEAD",
-        CollectError,
-    )
-    # NUL is the one character a message cannot hold, so it alone separates.
-    fields = log.split("\x00")
-    if fields.pop() or len(fields) % 2:
-        raise CollectError(f"cannot list {shown}..HEAD: unexpected git log output")
-    messages = [
-        (sha, message.strip("\n")) for sha, message in zip(fields[::2], fields[1::2], strict=True)
-    ]
+    messages = _messages(base, cwd, git, "UTF-8")
+    known = set(messages)
+    stored = [pair for pair in _messages(base, cwd, git, "none") if pair not in known]
     branch = gitrun.read(
         git, ["branch", "--show-current"], cwd, "cannot read the branch name", CollectError
     ).strip()
@@ -68,16 +96,17 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
         except (OSError, UnicodeDecodeError) as err:
             reason = getattr(err, "strerror", None) or str(err)
             raise CollectError(f"cannot read body file {body_file}: {reason}") from None
-    return messages, branch, diff, paths, body
+    return messages, stored, branch, diff, paths, body
 
 
-def scan_range(messages, branch, diff, paths, body, terms):
+def scan_range(messages, stored, branch, diff, paths, body, terms):
     """Every finding in what `collect` read: the one scan of both leak gates.
 
     With no finding, `CollectError` when undecodable bytes or NULs could hide a term:
-    the range is not proven clean. The message names no term and no path.
+    the range is not proven clean. The message names no term and no path. The
+    `stored` readings never refuse: a legacy encoding the commit names is no doubt.
     """
-    findings = leakguard.check_messages(messages, terms)
+    findings = leakguard.check_messages(messages, terms, stored)
     if branch:
         findings.extend(leakguard.check_branch(branch, terms))
     findings.extend(leakguard.check_diff(diff, terms))

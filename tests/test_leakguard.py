@@ -3,6 +3,7 @@
 import os
 import random
 import tempfile
+import unicodedata
 import unittest
 import unittest.mock
 
@@ -37,6 +38,47 @@ class ScanTest(unittest.TestCase):
         for line in ("the cafe client", "the caf\ufffd", "\ufffd"):
             with self.subTest(line=line):
                 self.assertEqual(leakguard.scan(line, terms(term)), [])
+
+    def test_a_non_ascii_rule_matches_either_unicode_form(self):
+        # Two marks: the middle spelling is neither NFC nor NFD.
+        viet = "Ti\u1ebfn", ("ti\u1ebfn", "ti\u00ea\u0301n", "tie\u0302\u0301n")
+        for name, spellings in (
+            ("Caf\u00e9 Client", ("caf\u00e9 client", "CAFE\u0301 Client")),
+            ("\ud55c\uae00", ("\ud55c\uae00", unicodedata.normalize("NFD", "\ud55c\uae00"))),
+            viet,
+        ):
+            for form in ("NFC", "NFD"):
+                text = unicodedata.normalize(form, name)
+                for kind in ("term", "pattern"):
+                    rule = terms(leakguard.Term(kind, text, "korapy.toml"))
+                    for line in spellings:
+                        with self.subTest(kind=kind, rule=ascii(text), line=ascii(line)):
+                            (match,) = leakguard.scan(f"xy {line}", rule)
+                            self.assertEqual((match.line, match.column), (1, 4))
+                            (hit,) = leakguard.check_paths([f"d/{line}/a"], rule)
+                            self.assertEqual(hit.column, 3)
+
+    def test_an_escaped_letter_in_a_pattern_matches_either_form(self):
+        for text in (r"m\u00fcller", r"m\xfcller", r"mu\u0308ller"):
+            for line in ("M\u00fcller", "mu\u0308ller"):
+                with self.subTest(rule=text, line=ascii(line)):
+                    rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
+                    self.assertEqual(len(leakguard.scan(line, rule)), 1)
+
+    def test_an_ascii_rule_hits_only_what_is_written(self):
+        for kind, text in (("term", "cafe"), ("pattern", "cafe"), ("pattern", "caf[a-z]")):
+            rule = terms(leakguard.Term(kind, text, "korapy.toml"))
+            with self.subTest(kind=kind, rule=text):
+                self.assertEqual(len(leakguard.scan("a Cafe\u0301", rule)), 1)
+                self.assertEqual(leakguard.scan("a Caf\u00e9", rule), [])
+        exact = terms(leakguard.Term("pattern", "caf.$", "korapy.toml"))
+        self.assertEqual(leakguard.scan("cafe\u0301", exact), [])
+
+    def test_another_letter_on_the_same_base_is_no_hit(self):
+        rule = terms(leakguard.Term("term", "K\u00e2", "korapy.toml"))
+        for line in ("k\u1ea5", "ka\u0301", "ka"):
+            with self.subTest(line=ascii(line)):
+                self.assertEqual(leakguard.scan(line, rule), [])
 
     def test_a_non_ascii_term_is_matched_literally(self):
         term = leakguard.Term("term", "Caf\u00e9 A.B+ (C)", "korapy.toml")
@@ -128,6 +170,13 @@ class TargetsTest(unittest.TestCase):
         (finding,) = leakguard.check_messages(commits, terms(TERM))
         self.assertEqual(finding.where, "commit abcdef12")
         self.assertEqual(finding.term, TERM)
+
+    def test_a_stored_message_adds_only_what_the_message_does_not_show(self):
+        cafe = leakguard.Term("term", "Caf\u00e9", "korapy.toml")
+        messages = [("abc123", "Acme Client\nx")]
+        stored = [("abc123", "Acme Client\nacme client caf\ufffd")]
+        found = leakguard.check_messages(messages, terms(TERM, cafe), stored)
+        self.assertEqual([(f.term, f.line) for f in found], [(TERM, 1), (TERM, 2)])
 
     def test_branch_body_and_diff_each_report_their_where(self):
         dashed = leakguard.Term("term", "acme-client", "korapy.toml")
@@ -440,6 +489,21 @@ class NonAsciiTermInBinaryTest(unittest.TestCase):
         for term, text in ((self.CJK, self.CJK), ("Caf\u00e9 Rouge", "CAF\u00c9 rouge")):
             with self.subTest(term=term):
                 self.assertEqual(self.check(b"\x00\xff" + text.encode() + b"\xff", term), [term])
+
+    def test_either_unicode_form_is_found(self):
+        viet = "Ti\u1ebfn"
+        spellings = [unicodedata.normalize(form, viet) for form in ("NFC", "NFD")]
+        for term in spellings:
+            for text in (*spellings, "ti\u00ea\u0301n", spellings[1].upper()):
+                with self.subTest(term=ascii(term), text=ascii(text)):
+                    self.assertEqual(self.check(b"\x00\xff" + text.encode(), term), [term])
+
+    def test_a_decomposed_utf16_spelling_is_found(self):
+        text = unicodedata.normalize("NFD", "Caf\u00e9").encode("utf-16-le")
+        for form in ("NFC", "NFD"):
+            term = unicodedata.normalize(form, "Caf\u00e9")
+            with self.subTest(term=form):
+                self.assertEqual(self.check(b"\xff\xfe" + text, term), [term])
 
     def test_a_utf16_spelling_is_found_when_its_bytes_decode(self):
         term = "Za\u017c\u0142"
