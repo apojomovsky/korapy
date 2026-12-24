@@ -776,11 +776,7 @@ def resolve_root(explicit=None):
     project owns a directory for server-side settings loads,
     falling back to registered coverage; the snapshot's
     `ops_root` stamp uses `find_root`, never that fallback, so
-    a stale registration is never sent as `--root`. Likewise
-    `launchcli._root` resolves `--root` for the launch verbs
-    without the explicit-root project-file check, raising
-    `LaunchError` instead of `SettingsError`, so its errors
-    ride the launch exit-code mapping.)
+    a stale registration is never sent as `--root`.)
     """
     if explicit and not os.path.isfile(project_path(explicit)):
         raise SettingsError(f"no {PROJECT_FILE} in --root {explicit}")

@@ -113,19 +113,15 @@ def _heartbeat_systemctl(args, run):
 
     A dead bus or a missing binary raises `units.Unreachable` (exit
     3); any other failure raises `drive.TimerError` (exit 4) naming
-    the step. The heartbeat install owns this seam, exactly like the
+    the step. A seam raise maps through the shared `units.run_step`.
+    The heartbeat install owns this seam, exactly like the
     drive install owns its own: no module but `drive` itself reaches
     a private `drive._` name.
     """
     from korapy import drive, units
 
-    import subprocess
-
     argv = ["systemctl", "--user", *args]
-    try:
-        proc = run(argv, timeout=drive.TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {err}") from err
+    proc = units.run_step(run, argv, drive.TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
         raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
