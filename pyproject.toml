@@ -254,8 +254,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/doctor.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/drive.py" = ["TID251"]
-# The one git seam: tests inject fakes.
-"src/korapy/gc.py" = ["TID251"]
 # Proof-checked rmtree fallback under --apply.
 "src/korapy/gccli.py" = ["TID251"]
 # The raw gh runner seam: tests build the same args.
@@ -278,10 +276,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/launch.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/leakcli.py" = ["TID251"]
-# Production git runner; only main uses it, tests pass a fake.
-"src/korapy/mergesetup.py" = ["TID251"]
-# The one git seam here.
-"src/korapy/mergeup.py" = ["TID251"]
 # Socket address constants only; a pure helper, no traffic.
 "src/korapy/netbind.py" = ["TID251"]
 # Every git call goes through run.
@@ -304,10 +298,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/tuibuild.py" = ["TID251"]
 # The subprocess seam: list_units and start take run.
 "src/korapy/units.py" = ["TID251"]
-# run injects the git call for tests.
-"src/korapy/version.py" = ["TID251"]
-# The one git seam here.
-"src/korapy/worktrees.py" = ["TID251"]
 
 [dependency-groups]
 dev = [

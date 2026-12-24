@@ -1197,6 +1197,27 @@ class TakeoffCase(unittest.TestCase):
         self.assertIn("line06", found.detail)
         self.assertNotIn("line05", found.detail)
 
+    def commit_bytes(self, content):
+        with open(os.path.join(self.work, "legacy.txt"), "wb") as handle:
+            handle.write(content)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("feat(thing): add a legacy file", cwd=self.work)
+
+    def test_an_undecodable_added_line_never_tracebacks_or_hides_an_em_dash(self):
+        self.commit_bytes(b"caf\xe9 ok\n")
+        result = self.gate(skips=["review"])
+        self.assertEqual(result.exit_code, 0, result.checks)
+        self.commit_bytes(b"caf\xe9\xe2\x80\x94 no\n")
+        result = self.gate(skips=["review"])
+        self.assertEqual(result.exit_code, 1)
+        found = [c for c in result.checks if c.name == "em-dash"][0]
+        self.assertEqual(found.status, "fail")
+
+    def test_an_undecodable_checkout_path_is_refused(self):
+        with stub_git(lambda args: b"/w/caf\xe9\n"):
+            with self.assertRaisesRegex(takeoff.TakeoffError, "not valid UTF-8"):
+                self.gate()
+
     def test_a_stalled_local_git_is_a_usage_error_not_a_traceback(self):
         boom = subprocess.TimeoutExpired(["git", "status"], 300)
         with mock.patch.object(takeoff.subprocess, "run", side_effect=boom):
@@ -1658,6 +1679,17 @@ class TakeoffCliCase(unittest.TestCase):
             [c["name"] for c in doc["checks"]],
             ["base", "worktree", "commits", "em-dash", "body", "leak", "review", "checks"],
         )
+
+    def test_cli_git_that_cannot_run_is_one_line_and_exit_4(self):
+        from korapy import cli
+
+        for failure in (FileNotFoundError(2, "No such file"), subprocess.TimeoutExpired("git", 9)):
+            out, err = io.StringIO(), io.StringIO()
+            with stub_git(lambda args, failure=failure: failure):
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = cli.main(["takeoff", "--ops", self.case.ops, self.case.work])
+            self.assertEqual((code, out.getvalue()), (4, ""))
+            self.assertRegex(err.getvalue(), r"\Akorapy takeoff: git rev-parse in [^\n]*\n\Z")
 
     def test_cli_failure_prints_the_fix(self):
         from korapy import takeoffcli

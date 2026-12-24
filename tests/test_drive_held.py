@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import drive, projects, units
+from korapy import drive, projects, units, worktrees
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_tracker import FakeTracker, reading
@@ -123,6 +123,25 @@ class ForeignHoldersTest(unittest.TestCase):
         lists = {self.clones["lib"]: porcelain([(path, "feat/5-add-the-thing")])}
         found = self.holders({"foreign-u": "active"}, {"foreign-u": path}, lists=lists)
         self.assertEqual(found, {("acme/lib", 5): "foreign-u"})
+
+    def test_a_git_that_cannot_run_skips_the_repo(self):
+        def broken(args, cwd):
+            raise worktrees.WorktreeError("git worktree in /w: cannot run git: No such file")
+
+        found = drive.foreign_worktree_holders(
+            self.registered,
+            self.driven,
+            frozenset(),
+            run=TableRun({"foreign-u": "active"}, {"foreign-u": "/w"}),
+            git=broken,
+        )
+        self.assertEqual(found, {})
+
+    def test_an_unreadable_listing_skips_the_repo(self):
+        path = self.worktree("lib", 5, "a") + "\nb"
+        lists = {self.clones["lib"]: porcelain([(path, "feat/5-a")])}
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": path}, lists=lists)
+        self.assertEqual(found, {})
 
     def test_a_symlinked_unit_dir_still_holds_the_worktree(self):
         path = self.worktree("lib", 5, "add-the-thing")

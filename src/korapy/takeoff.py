@@ -142,19 +142,12 @@ class Result(NamedTuple):
 
 def production_ls_remote(branch, cwd):
     """The SHA `git ls-remote` reports for `origin`'s `branch` (the one seam)."""
-    try:
-        proc = subprocess.run(
-            ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=gitenv.clean_env(),
-            timeout=30,
-        )
-    except (subprocess.TimeoutExpired, OSError) as err:
-        raise LsRemoteError(
-            f"cannot read origin/refs/heads/{branch} from the remote: {err}"
-        ) from None
+    proc = gitrun.run_or_raise(
+        ["ls-remote", "origin", f"refs/heads/{branch}"],
+        cwd,
+        LsRemoteError,
+        timeout=gitrun.LOOKUP_TIMEOUT_S,
+    )
     if proc.returncode != 0:
         raise LsRemoteError((proc.stderr or "").strip() or "git ls-remote failed")
     for line in (proc.stdout or "").splitlines():
@@ -186,10 +179,7 @@ def production_run_cmd(cmd, cwd, timeout=None):
 
 def _git(args, cwd):
     """A local git call: a CompletedProcess; a missing git fails closed."""
-    try:
-        return gitrun.run(args, cwd, timeout=worktrees.GIT_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired) as err:
-        raise TakeoffError(f"cannot run git in {cwd}: {err}") from None
+    return gitrun.run_or_raise(args, cwd, TakeoffError, timeout=worktrees.GIT_TIMEOUT_S)
 
 
 def _commit_rules():
@@ -761,6 +751,8 @@ def run_takeoff(
     toplevel_proc = _git(["rev-parse", "--show-toplevel"], os.path.realpath(path))
     if toplevel_proc.returncode != 0:
         raise TakeoffError(f"{path}: not a git checkout")
+    if not gitrun.is_exact(toplevel_proc.stdout):
+        raise TakeoffError("the checkout path is not valid UTF-8")
     toplevel = os.path.realpath(toplevel_proc.stdout.strip() or path)
     try:
         ops_root = leakcli.find_ops_root(toplevel, ops_dir)

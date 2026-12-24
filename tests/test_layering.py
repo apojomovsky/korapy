@@ -56,8 +56,6 @@ SEAMS = frozenset(
         "src/korapy/doctor.py",
         # Hostname only, no traffic.
         "src/korapy/drive.py",
-        # The one git seam: tests inject fakes.
-        "src/korapy/gc.py",
         # Proof-checked rmtree fallback under --apply.
         "src/korapy/gccli.py",
         # The raw gh runner seam: tests build the same args.
@@ -80,10 +78,6 @@ SEAMS = frozenset(
         "src/korapy/launch.py",
         # Hostname only, no traffic.
         "src/korapy/leakcli.py",
-        # Production git runner; only main uses it, tests pass a fake.
-        "src/korapy/mergesetup.py",
-        # The one git seam here.
-        "src/korapy/mergeup.py",
         # Socket address constants only; a pure helper, no traffic.
         "src/korapy/netbind.py",
         # Every git call goes through run.
@@ -106,33 +100,20 @@ SEAMS = frozenset(
         "src/korapy/tuibuild.py",
         # The subprocess seam: list_units and start take run.
         "src/korapy/units.py",
-        # run injects the git call for tests.
-        "src/korapy/version.py",
-        # The one git seam here.
-        "src/korapy/worktrees.py",
     }
 )
 
 #: Modules that spell a ``["git", ...]`` argv. ``gitrun`` is the one
-#: runner; every other entry is a runner or an injected-runner call a
-#: later ticket routes or proves. A new git call goes through ``gitrun``
+#: runner; every other entry hands its argv to an injected runner whose
+#: default is ``push.default_run``, a seam over ``gitrun``. A new git call goes through ``gitrun``
 #: or an existing seam, never through a new entry here.
 GIT_ARGV = frozenset(
     {
         # The one local git runner.
         "gitrun.py",
-        # The report's own runner, kept separate on purpose (ADR 0003).
-        "doctor.py",
         # Every call goes through the caller's injected runner.
         "drive.py",
         "push.py",
-        # Not routed yet: each has its own timeout or failure contract.
-        "gc.py",
-        "mergesetup.py",
-        "mergeup.py",
-        "takeoff.py",
-        "version.py",
-        "worktrees.py",
     }
 )
 

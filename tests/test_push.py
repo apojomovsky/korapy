@@ -1,4 +1,5 @@
 import io
+import os
 import subprocess
 import unittest
 import unittest.mock
@@ -97,6 +98,12 @@ def _push(git, **kwargs):
 
 
 class VerifiedPushTest(unittest.TestCase):
+    def test_an_undecodable_branch_name_is_refused_not_pushed(self):
+        git = FakeGit(branch="fix/caf\ufffd")
+        code, out = _push(git)
+        self.assertEqual((code, git.pushes), (4, 0))
+        self.assertIn("not valid UTF-8", out)
+
     def test_first_push_verifies(self):
         git = FakeGit()
         code, out = _push(git)
@@ -289,7 +296,7 @@ class PushEnvTest(unittest.TestCase):
 
         def fake_run(argv, **kwargs):
             seen.update(kwargs)
-            return push.subprocess.CompletedProcess(argv, 0, "", "")
+            return push.subprocess.CompletedProcess(argv, 0, b"", b"")
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(["git", "status"], env={"GIT_TERMINAL_PROMPT": "0"})
@@ -301,11 +308,11 @@ class PushEnvTest(unittest.TestCase):
 
         def fake_run(argv, **kwargs):
             seen.update(kwargs)
-            return push.subprocess.CompletedProcess(argv, 0, "", "")
+            return push.subprocess.CompletedProcess(argv, 0, b"", b"")
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(["git", "status"])
-        self.assertIsNone(seen["env"])
+        self.assertEqual(seen["env"], dict(os.environ))
 
 
 class StampTest(unittest.TestCase):
@@ -366,7 +373,7 @@ class DefaultRunTimeoutTest(unittest.TestCase):
 
         def fake_run(args, **kwargs):
             seen.update(kwargs)
-            return push.subprocess.CompletedProcess(args, 0, "", "")
+            return push.subprocess.CompletedProcess(args, 0, b"", b"")
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(argv)

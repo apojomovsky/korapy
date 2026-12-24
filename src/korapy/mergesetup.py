@@ -16,12 +16,11 @@ worktree of the clone shares.
 """
 
 import os
-import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from korapy.gitenv import clean_env
+from korapy import gitrun
 
 #: The driver name, as named by `.gitattributes` and `git config`.
 DRIVER_NAME = "mergiraf"
@@ -303,17 +302,7 @@ def load(
 
 def production_git(args: Sequence[str], cwd: str) -> object | None:
     """The real git runner for the setup. Only `main` uses it; tests pass a fake."""
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=clean_env(),
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    return gitrun.run_or_none(args, cwd)
 
 
 def setup_repo(
@@ -340,6 +329,8 @@ def setup_repo(
     root = (getattr(proc, "stdout", "") or "").strip()
     if not root:
         raise SetupError(f"cannot find the clone holding {cwd}: not a git repository")
+    if not gitrun.is_exact(root):
+        raise SetupError(f"cannot use the clone holding {cwd}: its path is not valid UTF-8")
     try:
         available = bool(available_fn())
     except Exception as err:
