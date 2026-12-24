@@ -12,6 +12,11 @@ a due date:
 When a milestone opens or retitles, add its scope to `scope_of` below:
 unknown titles render a blank Scope cell and fail `--check` by name.
 
+The doc must carry each marker exactly once, start before end. A
+missing, reversed or duplicated marker exits 4 before any fetch or
+write: with two candidates the script cannot tell which span is the
+table, and picking one could overwrite prose.
+
 With `--check` it exits nonzero and names the drift instead of writing.
 The repository (owner and name) is read from the checkout, so the doc
 never carries it.
@@ -68,13 +73,14 @@ def unknown_titles(milestones):
     A retitled milestone renders a blank Scope cell, so the caller warns
     naming each one instead of shipping the blank silently. A milestone
     with no title at all is a tracker-data problem, not a scope-mapping
-    gap, so blank titles are skipped.
+    gap, so blank titles are skipped. Whitespace-only titles count as
+    blank: no meaningful `scope_of` key could ever silence the warning.
     """
     unknowns = []
     seen = set()
     for entry in milestones:
         title = entry.get("title") or ""
-        if not title or title in seen:
+        if not title.strip() or title in seen:
             continue
         seen.add(title)
         if not scope_of(title):
@@ -104,6 +110,15 @@ def render(milestones, as_of=None):
     return "\n".join(lines) + "\n"
 
 
+def markers_ok(text):
+    """Whether each marker appears exactly once, start before end."""
+    return (
+        text.count(TABLE_START) == 1
+        and text.count(TABLE_END) == 1
+        and text.index(TABLE_START) < text.index(TABLE_END)
+    )
+
+
 def table_in(text):
     start = text.index(TABLE_START) + len(TABLE_START)
     end = text.index(TABLE_END)
@@ -130,13 +145,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     text = DOC.read_text(encoding="utf-8")
-    if (
-        TABLE_START not in text
-        or TABLE_END not in text
-        or text.index(TABLE_START) > text.index(TABLE_END)
-    ):
+    if not markers_ok(text):
         print(
-            "docs/30-releases.md missing releases-table markers; not writing",
+            "docs/30-releases.md needs each releases-table marker exactly once, "
+            "start before end; not writing",
             file=sys.stderr,
         )
         raise SystemExit(4)

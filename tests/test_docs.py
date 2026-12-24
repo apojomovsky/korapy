@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from korapy import cli, settings, shipgate, snapshot, takeoff, verbs
+from korapy import cli, reponame, settings, shipgate, snapshot, takeoff, verbs
 from tests.test_tui_contract import read_tui_startup_defaults, terminal_section
 from tests.test_verbs import leaf_verbs
 
@@ -787,6 +787,57 @@ class DriveRowDefaults(unittest.TestCase):
         refresh_default = settings.REGISTRY["quota.refresh_after_s"].default
         self.assertIn(f"(default `{fix_default}`)", row)
         self.assertIn(f"(default {refresh_default} seconds)", row)
+
+
+class BackupRetention(unittest.TestCase):
+    """`reponame.BACKUP_KEEP` owns the retention count; no doc repeats it.
+
+    A count beside newest, latest, last or most recent, in either order,
+    is a retention claim when the word backup stands close by.
+    """
+
+    COUNT = (
+        r"[*_`]*\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen"
+        r"|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b[*_`]*"
+    )
+    AGE = r"[*_`]*\b(?:newest|latest|last|most\s+recent)\b[*_`]*"
+    PAIR_RE = re.compile(rf"{AGE}\s+{COUNT}|{COUNT}\s+{AGE}", re.IGNORECASE)
+    NEAR = 100
+    KEPT = "only the newest backups are kept"
+
+    def claims(self, text):
+        """Every count-and-age pair with a backup mention within `NEAR` characters."""
+        return [
+            pair.group()
+            for pair in self.PAIR_RE.finditer(text)
+            if "backup" in text[max(0, pair.start() - self.NEAR) : pair.end() + self.NEAR].lower()
+        ]
+
+    def test_no_doc_hardcodes_the_retention_count(self):
+        for path in [*sorted(DOCS_DIR.rglob("*.md")), README, TUI_README]:
+            with self.subTest(doc=str(path.relative_to(README.parent))):
+                self.assertEqual(self.claims(path.read_text(encoding="utf-8")), [])
+
+    def test_a_hardcoded_count_is_seen_in_every_wording(self):
+        text = COMMANDS.read_text(encoding="utf-8")
+        self.assertEqual(text.count(self.KEPT), 1)
+        for wording in (
+            "the newest five are kept",
+            "the newest\n  five are kept",
+            f"the newest {reponame.BACKUP_KEEP} are kept",
+            "the five newest backups are kept",
+            "only the last five backups are kept",
+            "keeps the newest five backups",
+            "the newest **five** are kept",
+            "the newest twelve are kept",
+        ):
+            with self.subTest(wording=wording):
+                self.assertEqual(len(self.claims(text.replace(self.KEPT, wording))), 1)
+
+    def test_the_rename_row_still_names_the_backup(self):
+        text = COMMANDS.read_text(encoding="utf-8")
+        row = next(line for line in text.splitlines() if line.startswith("| `korapy repo rename "))
+        self.assertIn(f"leaving a backup beside the store ({self.KEPT})", row)
 
 
 class DriveBudgetRow(unittest.TestCase):
