@@ -273,7 +273,7 @@ def git_argv_lines(source):
         node.lineno
         for node in ast.walk(ast.parse(source))
         if isinstance(node, (ast.List, ast.Tuple))
-        and len(node.elts) > 1
+        and node.elts
         and isinstance(node.elts[0], ast.Constant)
         and node.elts[0].value == "git"
     )
@@ -398,7 +398,9 @@ class GitRunnerTest(unittest.TestCase):
     def test_the_collector_sees_each_argv_shape(self):
         self.assertEqual(git_argv_lines('run(["git", *args], cwd=cwd)\n'), [1])
         self.assertEqual(git_argv_lines('x = 1\nrun(("git", "status"))\n'), [2])
-        self.assertEqual(git_argv_lines('run(["gh", "git"])\nname = "git"\n'), [])
+        self.assertEqual(git_argv_lines('run(["git"] + args)\n'), [1])
+        self.assertEqual(git_argv_lines('run(("git",) + args)\n'), [1])
+        self.assertEqual(git_argv_lines('run([])\nrun(["gh", "git"])\nname = "git"\n'), [])
 
 
 class CollectorTest(unittest.TestCase):

@@ -52,7 +52,8 @@ def git(args, cwd):
     `git` parameter instead. The exceptions are verbs that feed the
     lookup the git seam they already hold for other work: the doctor
     report (`doctor.production_git`, ADR 0003), `gccli` and `init`
-    (`gc.git`), and the launch path (`worktrees.git`).
+    (`gc.git`), takeoff (`takeoff._git`, through `repo_operators`), and
+    the launch path and `profile --ticket` (`worktrees.git`).
     """
     return gitrun.run_or_none(args, cwd)
 

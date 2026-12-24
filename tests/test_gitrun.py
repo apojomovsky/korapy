@@ -27,6 +27,7 @@ FAILURES = (
     FileNotFoundError("git"),
     PermissionError("git"),
     subprocess.TimeoutExpired(["git"], 1),
+    subprocess.SubprocessError("git"),
 )
 
 
@@ -65,6 +66,13 @@ class GitRunTest(unittest.TestCase):
                 with self.subTest(seam=name, failure=type(failure).__name__):
                     with mock.patch.object(subprocess, "run", side_effect=failure):
                         self.assertIsNone(seam(["log"], "/work"))
+
+    def test_an_unrelated_error_propagates_from_every_seam(self):
+        for name, seam in (RAISING | LOOKUPS).items():
+            with self.subTest(seam=name):
+                with mock.patch.object(subprocess, "run", side_effect=ValueError("bad")):
+                    with self.assertRaises(ValueError):
+                        seam(["log"], "/work")
 
 
 if __name__ == "__main__":
