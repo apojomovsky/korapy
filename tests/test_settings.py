@@ -935,7 +935,7 @@ class PathFactWalk(unittest.TestCase):
     def test_only_a_join_outside_the_helpers_is_an_offender(self):
         join = "where = os.path.join(root, settings.PROJECT_FILE)\n"
         host_join = "where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)\n"
-        helper = "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+        helper = "def project_path(root):\n    return os.path.join(root, settings.PROJECT_FILE)\n"
         bare = (
             'project_name = settings.PROJECT_FILE\nprint(f"no {settings.PROJECT_FILE} in --root")\n'
         )
