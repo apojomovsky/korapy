@@ -120,31 +120,33 @@ host is the maintainer's; `make check` runs the two interpreter
 legs in parallel, so CI wall time tracks the slower leg plus
 lint and type check.
 
-Measured spot runs for this design (one module per process,
-`python -m unittest <module>`, this host, warm cache) give the
-ranking; absolute seconds are host-specific and include one
-interpreter start each:
+Spot runs (one module per process, `python -m unittest <module>`,
+warm cache, an otherwise quiet host) give the ranking; absolute
+seconds are host-specific and include one interpreter start each.
+Counts and timings in this section were taken together on
+2026-12-24 (UTC), on Python 3.14, and replace the slower figures
+first measured for this design:
 
-| Module | Tests | Measured |
+| Module | Tests | Measured 2026-12-24 |
 | --- | --- | --- |
-| `test_launch.py` | 198 | 149.9s |
-| `test_hub.py` | 166 | 93.7s |
-| `test_drive.py` (one of 24 drive modules) | 110 | 34.5s |
-| `test_takeoff.py` | 116 | 25.1s |
-| `test_serve.py` | 205 | 23.3s |
-| `test_init.py` | 120 | 11.7s |
-| `test_merge.py` | 138 | 5.0s |
-| `test_board_writes.py` (one of 22 board modules) | 45 | 4.6s |
-| `test_forge.py`, `test_tracker.py` | 173, 132 | under 1s each |
+| `test_hub.py` | 168 | 35.9s |
+| `test_launch.py` | 235 | 28.0s |
+| `test_takeoff.py` | 118 | 18.0s |
+| `test_init.py` | 144 | 7.0s |
+| `test_serve.py` | 245 | 5.2s |
+| `test_merge.py` | 139 | 3.6s |
+| `test_drive.py` (one of 33 drive modules) | 143 | 0.7s |
+| `test_board_writes.py` (one of 24 board modules) | 57 | 0.3s |
+| `test_forge.py`, `test_tracker.py` | 178, 146 | under 1s each |
 
-So the cost is not spread evenly: launch and hub alone account
-for roughly 240s of the spot total, ahead of any single drive,
-board or serve module. The pattern behind the ranking is
+So the cost is not spread evenly: hub and launch alone account
+for roughly 64s of the 99s spot total, ahead of every other
+module measured here. The pattern behind the ranking is
 per-test real work the fake cannot remove: local git worktrees
 and unit argv construction in launch, loopback hub servers and
 claim rounds in hub, SQLite stores in drive and board, and
-loopback HTTP in serve. The roughly 184 remaining modules (quota,
-admission, hygiene, gc, settings, prose, guards; about 8,500
+loopback HTTP in serve. The roughly 225 remaining modules (quota,
+admission, hygiene, gc, settings, prose, guards; about 11,400
 tests) are mostly pure functions and are slow only in aggregate.
 Extrapolating the spot runs is not a substitute for a full-suite
 profile; ticket S0 in section 6 adds a per-module timing report
