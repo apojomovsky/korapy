@@ -10,11 +10,9 @@ import argparse
 import json
 import os
 import socket
-import subprocess
 import sys
 
-from korapy import diffscope, gitenv, leakguard, projects, settings
-from korapy.gitenv import clean_env
+from korapy import diffscope, gitenv, gitrun, leakguard, projects, settings
 
 OK, LEAK, USAGE = 0, 1, 4
 
@@ -26,15 +24,7 @@ class CollectError(Exception):
     """The range, the branch, the diff or the body file could not be read."""
 
 
-def _git(args, cwd):
-    """A local git call. Only local verbs run here; the network guard in the
-    suite would fail the run on anything reaching the network."""
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, cwd=cwd, timeout=60, env=clean_env()
-    )
-
-
-def collect(base, cwd, *, git=_git, body_file=None):
+def collect(base, cwd, *, git=gitrun.run, body_file=None):
     """`(messages, branch, diff, body)` for the range (all seams injected).
 
     `messages` is a list of ``(sha, message)`` pairs, `branch` the current

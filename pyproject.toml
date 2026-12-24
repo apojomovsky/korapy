@@ -243,8 +243,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "scripts/release.py" = ["TID251"]
 # Failure notes name the TimeoutExpired type; the module spawns nothing.
 "src/korapy/accounts.py" = ["TID251"]
-# Grandfathered local git helper; no injection point yet.
-"src/korapy/budget.py" = ["TID251"]
 # Probe seams: the loopback health reader (tests pass fetch) and the
 # systemd unit query (tests pass run).
 "src/korapy/dashboardapi.py" = ["TID251"]
@@ -266,6 +264,8 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/github/gh_shim.py" = ["TID251"]
 # The http.client keep-alive seam, one subprocess per read saved.
 "src/korapy/github/transport.py" = ["TID251"]
+# The one local git runner behind the read-only git seams.
+"src/korapy/gitrun.py" = ["TID251"]
 # Grandfathered CLI runner use.
 "src/korapy/heavycli.py" = ["TID251"]
 # One subprocess seam per operation, tests inject.
@@ -276,18 +276,14 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/lane.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/launch.py" = ["TID251"]
-# Local git helper plus hostname; grandfathered.
+# Hostname only, no traffic.
 "src/korapy/leakcli.py" = ["TID251"]
-# Local git seam for the origin lookup.
-"src/korapy/mergecli.py" = ["TID251"]
 # Production git runner; only main uses it, tests pass a fake.
 "src/korapy/mergesetup.py" = ["TID251"]
 # The one git seam here.
 "src/korapy/mergeup.py" = ["TID251"]
 # Socket address constants only; a pure helper, no traffic.
 "src/korapy/netbind.py" = ["TID251"]
-# Grandfathered git helper with scrubbed env.
-"src/korapy/prose.py" = ["TID251"]
 # Every git call goes through run.
 "src/korapy/push.py" = ["TID251"]
 # run defaults to subprocess; tests inject.
@@ -298,14 +294,10 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/registry.py" = ["TID251"]
 # Grandfathered resource probes.
 "src/korapy/resourcedoctor.py" = ["TID251"]
-# Local git seam for the origin lookup.
-"src/korapy/reviewcli.py" = ["TID251"]
 # The dashboard server seam over stdlib http.server.
 "src/korapy/serve.py" = ["TID251"]
 # Hostname and disk usage only, no traffic.
 "src/korapy/snapshot.py" = ["TID251"]
-# Local git seam for the origin lookup.
-"src/korapy/syncli.py" = ["TID251"]
 # Injected run_cmd and ls-remote seams, no defaults.
 "src/korapy/takeoff.py" = ["TID251"]
 # The cargo and docker seam: run takes every command, tests inject.

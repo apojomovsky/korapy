@@ -35,7 +35,6 @@ unreachable, 4 usage (a bad `--skip`, `--method`, `--head`,
 import argparse
 import json
 import os
-import subprocess
 import sys
 
 from korapy import reviewcli
@@ -45,23 +44,6 @@ OK, NO, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
 def _err(text):
     print(f"korapy: {text}", file=sys.stderr)
-
-
-def _git(args, cwd):
-    """A local git seam for the origin lookup. None when git cannot run."""
-    from korapy.gitenv import clean_env
-
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=clean_env(),
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
 
 
 def _production_forge(budget_s=None):
@@ -99,7 +81,7 @@ def cmd_merge(args: argparse.Namespace, forge=None) -> int:
     if args.pr is None:
         _err("korapy merge needs --pr N: the pull request number on the forge")
         return USAGE
-    want = args.forge_repo or ghforge.origin_repo(os.getcwd(), _git)
+    want = args.forge_repo or ghforge.origin_repo(os.getcwd(), syncli.git)
     if want is None:
         _err("korapy merge needs --forge-repo owner/name: no forge repo in the origin remote")
         return USAGE
@@ -108,7 +90,7 @@ def cmd_merge(args: argparse.Namespace, forge=None) -> int:
         return USAGE
     try:
         root = settings.find_root(os.getcwd())
-        ticket_repo = reviewrecord.local_repo(args.repo, syncli.short_to_tracker(root, _git))
+        ticket_repo = reviewrecord.local_repo(args.repo, syncli.short_to_tracker(root, syncli.git))
     except ValueError as err:
         _err(f"korapy merge: {err}")
         return USAGE

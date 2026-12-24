@@ -39,7 +39,6 @@ gates will.
 import argparse
 import json
 import os
-import subprocess
 import sys
 
 OK, NO, UNREACHABLE, USAGE = 0, 1, 3, 4
@@ -54,23 +53,6 @@ SESSION_ENV = "KORAPY_SESSION"
 
 def _err(text):
     print(f"korapy: {text}", file=sys.stderr)
-
-
-def _git(args, cwd):
-    """A local git seam for the origin lookup. None when git cannot run."""
-    from korapy.gitenv import clean_env
-
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=clean_env(),
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
 
 
 def _production_forge():
@@ -122,7 +104,7 @@ def _session_repo(verb, repo):
 
     try:
         resolved = reviewrecord.local_repo(
-            repo, syncli.short_to_tracker(settings.find_root(os.getcwd()), _git)
+            repo, syncli.short_to_tracker(settings.find_root(os.getcwd()), syncli.git)
         )
     except ValueError as err:
         _err(f"review {verb}: {err}")
@@ -190,7 +172,7 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def cmd_show(args: argparse.Namespace, forge=None) -> int:
-    from korapy import forge as iface, mergeup, reviewrecord
+    from korapy import forge as iface, mergeup, reviewrecord, syncli
     from korapy.github import forge as ghforge
 
     if args.pr is None:
@@ -199,7 +181,7 @@ def cmd_show(args: argparse.Namespace, forge=None) -> int:
     repo = _session_repo("show", args.repo)
     if repo is None:
         return USAGE
-    forge_repo = args.forge_repo or ghforge.origin_repo(os.getcwd(), _git)
+    forge_repo = args.forge_repo or ghforge.origin_repo(os.getcwd(), syncli.git)
     if forge_repo is None:
         _err("review show needs --forge-repo owner/name: no forge repo in the origin remote")
         return NO
@@ -309,9 +291,10 @@ def cmd_ui_record(args: argparse.Namespace, forge=None) -> int:
 
 def _origin_forge_repo():
     """The clone's origin remote as `owner/name`, or None."""
+    from korapy import syncli
     from korapy.github import forge as ghforge
 
-    return ghforge.origin_repo(os.getcwd(), _git)
+    return ghforge.origin_repo(os.getcwd(), syncli.git)
 
 
 def ticket_parser() -> argparse.ArgumentParser:

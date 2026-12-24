@@ -2737,6 +2737,10 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "subprocess",
             ): "the gh seam other verbs call; reads inject fakes instead",
             (
+                "korapy.gitrun",
+                "subprocess",
+            ): "the local git runner behind other verbs' seams; reads never reach it",
+            (
                 "korapy.lane",
                 "subprocess",
             ): "the lane runner other verbs call; reads inject fakes instead",
@@ -2745,10 +2749,6 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "socket",
             ): "socket.gethostname names launch records; the tail read never shells out",
             ("korapy.netbind", "socket"): "address-family constants for the loopback bind",
-            (
-                "korapy.prose",
-                "subprocess",
-            ): "shared body-prose readers; the git seam takes fakes in tests",
             (
                 "korapy.pushenv",
                 "subprocess",
@@ -2760,10 +2760,6 @@ class TransitiveSeamClosure(unittest.TestCase):
             ("korapy.registry", "socket"): "socket.gethostname tags live-agent rows; local only",
             ("korapy.serve", "socket"): "MSG_PEEK flag for the client-close probe; opens nothing",
             ("korapy.snapshot", "socket"): "socket.gethostname fills the fleet header; local only",
-            (
-                "korapy.syncli",
-                "subprocess",
-            ): "sync subprocess seam other verbs call; reads never reach it",
             (
                 "korapy.units",
                 "subprocess",

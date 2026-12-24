@@ -25,13 +25,12 @@ one resolver: every reader goes through it.
 """
 
 import argparse
-import subprocess
 import sys
 import textwrap
 from dataclasses import dataclass
 from typing import cast
 
-from korapy import settings
+from korapy import gitrun, settings
 
 # Minutes a reviewer needs before the diff size matters: loading context,
 # building, and running the repository's fast gates at least once. This
@@ -267,12 +266,8 @@ def _max_expected(cfg):
     return (cfg.ceiling_minutes - 1) // cfg.limit_multiple
 
 
-def _git(args, cwd=None):
-    from .gitenv import clean_env
-
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, cwd=cwd, timeout=60, env=clean_env()
-    )
+#: The git seam for the diff size: tests patch it.
+_git = gitrun.run
 
 
 def changed_lines(base, cwd=None):
