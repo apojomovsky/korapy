@@ -1195,6 +1195,8 @@ class SealTest(unittest.TestCase):
                 ("drive.py", "systemctl", "_timer_systemctl"),
                 ("hubcli.py", "systemctl", "_heartbeat_systemctl"),
                 ("doctor.py", "systemctl", "_check_drive_timer"),
+                # The refusal text names the manual stop; nothing runs it.
+                ("launch.py", "systemctl", "admit"),
                 ("resourcedoctor.py", "systemctl", "load_slice_actual"),
                 ("resourcedoctor.py", "systemctl", "_check_slices"),
                 ("resourcedoctor.py", "systemctl", "load_unit_accounting"),
