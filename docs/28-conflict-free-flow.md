@@ -178,10 +178,32 @@ row record it as `pop-conflict`, distinct from `kept`, `aborted` and
 `dirty-deferred`. On the kept path the committed merge stays while
 only the restore stops, so recording `kept` would hide the unrestored
 edits and the conflict. Pops apply only when the pass
-pushed a stash; a clean tree that never stashed pops nothing. A kept
-merge-up stays local until ship: pushing it now would spend a CI run
-per master move on every branch, and section 4 pushes the merged head
-anyway.
+pushed a stash; a clean tree that never stashed pops nothing.
+
+Every pop restores the pass's own entry, never whatever is on top. A
+leftover entry can already be there: a conflicting pop keeps its
+entry, and git keeps one stash list for all worktrees of a clone, so
+another worktree's entry shows up too. The push therefore carries a
+unique name (`git stash push -m "korapy-mergeup <branch> <token>"`,
+the token fresh for each push), and the pass finds that name in `git
+stash list` right after the push and keeps the entry's commit id. No
+entry with that name means the push saved nothing (git exits 0 with
+"No local changes to save" when only untracked files are dirty), so
+the pass pops nothing. "Pop" in this doc is then two steps: `git
+stash apply <commit id>`, and only after a clean apply, a drop of the
+entry holding that id. `git stash pop` and `git stash drop` take a
+position, not a commit id, and positions shift when any worktree
+pushes, so the position is looked up immediately before the drop; if
+the id the drop reports is not the pass's own, the pass puts that
+entry back with `git stash store`. A conflicting apply drops nothing:
+the `pop-conflict` record in the journal and the snapshot row names
+the entry left behind (its name and commit id), and the precise task
+carries both, so the owning agent can recover the edits and drop that
+entry. A pass never applies or drops an entry it did not push.
+
+A kept merge-up stays local until ship: pushing it now would spend a
+CI run per master move on every branch, and section 4 pushes the
+merged head anyway.
 
 A live agent owns its worktree, so the loop never touches it: no
 merge, no checkout, no read beyond the shared object store. The agent
@@ -263,7 +285,9 @@ command and never a reconstruction; the record clears when the edge
 clears). The loop never runs that reset on a live
 tree: it rides the resume path to the owning agent, which first
 proves a clean tree (`git status --porcelain` empty) or stashes, then
-resets, then pops the stash to restore the in-progress edits; if the
+resets, then pops the stash to restore the in-progress edits (its own
+entry by commit id, under the section 2 rule, the push named
+`korapy-unwind <branch> <token>`); if the
 pop conflicts the unwind stops and the conflict is a precise task
 under section 2, and the journal and the snapshot row record it as
 `pop-conflict`, the same record as the merge-up conflicting pop in
@@ -413,7 +437,8 @@ every ticket below: the radar and the integrator are all local git).
    push before the merge with a stash pop after on every stashed path
    (kept, aborted, and no-op all restore the working tree; a
    conflicting pop stops as a precise task under section 2 with the
-   record `pop-conflict`),
+   record `pop-conflict`, naming the entry left behind), each push
+   named and each pop taking the pass's own entry by commit id,
    keep-or-abort with the branch head byte-identical and the working
    tree restored on abort, `dirty-deferred` only when the stash push
    itself fails (no merge started) versus `aborted` when a started
@@ -430,7 +455,13 @@ every ticket below: the radar and the integrator are all local git).
    byte-identical, working tree restored), conflicting pop stops as a
    precise task with the journal plus snapshot row asserting
    `pop-conflict` (including on the kept path, where the committed
-   merge stays while only the restore stops), failed stash push
+   merge stays while only the restore stops) and naming the leftover
+   entry, a pre-existing stash entry (left by an earlier conflicting
+   pop, and one pushed from another worktree): push over it, then pop
+   restores the pass's own edits and the older entry survives
+   untouched, an entry pushed on top between push and pop also
+   survives, a push that saves nothing over a leftover entry pops
+   nothing, failed stash push
    defers with no merge started and records `dirty-deferred`. Cost:
    one
    local merge per idle branch per default-tip move, zero GitHub
@@ -466,7 +497,9 @@ every ticket below: the radar and the integrator are all local git).
    The git runner (merge, reset, stash pop) is an injectable seam
    shaped like `mergeup._git`, a required argument with no default
    (fails closed). Tests in temp repos for each case: clean reset,
-   stash-then-pop restore, conflicting pop stops as a precise task
+   stash-then-pop restore, a pre-existing stash entry (push over the
+   leftover, reset, then pop restores the unwind's own edits and the
+   older entry survives untouched), conflicting pop stops as a precise task
    with the journal plus snapshot row asserting `pop-conflict` and
    with the retry guard (never `reset --hard` over a dirty tree;
    re-derivation stashes first), stack merge refused unless HEAD still
