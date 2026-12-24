@@ -25,18 +25,13 @@ import json
 import re
 import threading
 import unittest
-from importlib import resources
 from pathlib import Path
 
-from korapy import serve
-from tests.test_web_next import STYLE_ATTR
+from korapy import serve, tickets, trackers
+from tests.test_web_next import STYLE_ATTR, next_text, web_text
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
-
-
-def next_text(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
 
 
 def fixture_doc():
@@ -129,7 +124,7 @@ class TicketsContract(TicketsLoopback):
         self.assertTrue(section)
         for row in section:
             self.assertIsInstance(row["name"], str, row)
-            self.assertIn(row["mode"], ("labels", "board", None), row)
+            self.assertIn(row["mode"], (*trackers.VARIANTS, None), row)
 
     def test_holds_carry_the_held_overlay(self):
         server = self.start_server()
@@ -175,7 +170,7 @@ class TicketsContract(TicketsLoopback):
     def test_fixture_covers_both_project_modes(self):
         doc = fixture_doc()
         modes = {row["mode"] for row in doc["projects"]}
-        self.assertEqual(modes, {"labels", "board"})
+        self.assertEqual(modes, set(trackers.VARIANTS))
 
 
 class TwoClickTargets(TicketsLoopback):
@@ -302,11 +297,7 @@ class TicketsModuleShape(unittest.TestCase):
             if target.startswith("./"):
                 source = next_text(target[2:])
             elif target.startswith("../"):
-                source = (
-                    resources.files("korapy")
-                    .joinpath("web/" + target[3:])
-                    .read_text(encoding="utf-8")
-                )
+                source = web_text(target[3:])
             else:
                 self.fail(f"unexpected import target {target}")
             exported = set(
@@ -323,8 +314,6 @@ class TicketsWords(unittest.TestCase):
     """The view's word table agrees with the server's enums."""
 
     def test_stuck_thresholds_match_the_tickets_builder(self):
-        from korapy import tickets
-
         text = next_text("words.js")
         import re
 
@@ -336,8 +325,6 @@ class TicketsWords(unittest.TestCase):
         self.assertEqual({stage: int(found[stage]) for stage in want}, want)
 
     def test_project_modes_match_the_tracker_variants(self):
-        from korapy import trackers
-
         text = next_text("words.js")
         import re
 
@@ -355,7 +342,11 @@ class TicketsSource(unittest.TestCase):
         app = next_text("app.js")
         for name in ("renderTickets", "renderTicketDetail", "ticketCards", "whyAnswer"):
             self.assertIn(name, app, name)
-        for stage in ("queued", "blocked", "working", "in review", "fixing", "shipping"):
+        # The loop skips these, so the set is pinned literally.
+        self.assertEqual(tickets.TERMINAL_STAGES, {"merged"})
+        for stage in tickets.STAGES:
+            if stage in tickets.TERMINAL_STAGES:
+                continue  # drawn as "Merged today", below
             self.assertIn('"' + stage + '"', app, stage)
         self.assertIn("Merged today", app)
         self.assertIn("STUCK_AFTER_S", app)
