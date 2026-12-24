@@ -144,8 +144,10 @@ for roughly 64s of the 99s spot total, ahead of every other
 module measured here. The pattern behind the ranking is
 per-test real work the fake cannot remove: local git worktrees
 and unit argv construction in launch, loopback hub servers and
-claim rounds in hub, SQLite stores in drive and board, and
-loopback HTTP in serve. The roughly 225 remaining modules (quota,
+claim rounds in hub, and loopback HTTP in serve. The SQLite
+stores in drive and board are cheap by comparison: the two
+modules measured here stay under 1s each. The roughly 225
+remaining modules (quota,
 admission, hygiene, gc, settings, prose, guards; about 11,400
 tests) are mostly pure functions and are slow only in aggregate.
 Extrapolating the spot runs is not a substitute for a full-suite
