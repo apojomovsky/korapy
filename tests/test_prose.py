@@ -113,6 +113,17 @@ class ParseDiffTest(unittest.TestCase):
         diff = "@@ -0,0 +3,1 @@\n+// one\n@@ -0,0 +40,1 @@\n+// two\n"
         self.assertEqual(prose.parse_diff(diff, "c"), [(3, ["// one"]), (40, ["// two"])])
 
+    def test_an_added_line_that_starts_with_plus_plus_counts(self):
+        diff = "@@ -0,0 +1,3 @@\n+// one\n+++i;\n+// two\n"
+        self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["// one"]), (3, ["// two"])])
+        diff = "@@ -0,0 +1,3 @@\n+/*\n+++ why\n+*/\n"
+        self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["/*", "++ why", "*/"])])
+
+    def test_context_between_added_lines_splits_and_counts(self):
+        # diff.interHunkContext joins two hunks with the lines between them.
+        diff = "@@ -1,1 +1,3 @@\n+// one\n int x;\n+// two\n"
+        self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["// one"]), (3, ["// two"])])
+
     def test_file_header_lines_are_ignored(self):
         diff = "+++ b/src/a.c\n@@ -0,0 +1,1 @@\n+// the reason\n"
         self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["// the reason"])])
@@ -594,6 +605,13 @@ class ProseGitTest(unittest.TestCase):
                 self.assertEqual((code, err), (1, ""))
                 self.assertIn("em-dash", out)
                 self.assertIn("a.py:1", out)
+
+    def test_a_comment_line_that_starts_with_plus_plus_is_linted(self):
+        diff = "@@ -0,0 +1,3 @@\n+/*\n+++ a \u2014 b\n+*/\n".encode()
+        code, out, err = self.run_cli("--verify", listing=b"A\0a.c\0", diff=diff)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("a.c:1-3", out)
+        self.assertIn("em-dash", out)
 
     def test_file_lines_are_counted_like_git_counts_them(self):
         with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:

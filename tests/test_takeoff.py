@@ -1279,6 +1279,16 @@ class TakeoffCase(unittest.TestCase):
                 dash = takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
                 self.assertEqual(dash.status, "fail")
 
+    def test_a_term_or_em_dash_on_a_line_that_starts_with_plus_plus_fails(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        diff = "+++ b/a c\t\n@@ -0,0 +6,2 @@\n+++ x\n+++ \u2014 example-term\n".encode()
+        answers = {"log": b"", "branch": b"work\n", "diff": diff}
+        with stub_git(lambda args: answers[args[0]]):
+            leak = takeoff._check_leak(self.work, "main", None, [term])
+            dash = takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
+        self.assertEqual((leak.status, dash.status), ("fail", "fail"))
+        self.assertIn("em-dash in an added line at a c:7: '++ ", dash.detail)
+
     def test_a_term_undecodable_bytes_may_hide_is_a_usage_error(self):
         term = leakguard.Term("term", "\u9867\u5ba2", "korapy.toml")
         diff = b"diff --git a/a b/a\n+++ b/a\n@@ -0,0 +1,1 @@\n+" + term.text.encode("euc_jp")

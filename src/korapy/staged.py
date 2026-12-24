@@ -20,7 +20,7 @@ git, the network, or the tree.
 import re
 from typing import NamedTuple
 
-from korapy import gitrun
+from korapy import addedlines
 
 #: The project's format check, kept in step with the Makefile `lint`
 #: target (`uv format --check ...`). The hook runs it; named here so the
@@ -96,14 +96,6 @@ NOQA_JUSTIFIED_RE = re.compile(
 #: Python files the format check covers, by suffix. The hook lists staged
 #: names; anything else is not formatted and never blocked on formatting.
 PYTHON_SUFFIX = ".py"
-
-
-class Added(NamedTuple):
-    """One staged added line: the new path, its 1-based line, the text."""
-
-    path: str
-    line: int
-    text: str
 
 
 class Finding(NamedTuple):
@@ -206,37 +198,13 @@ def scan_lines(lines):
 def scan_diff(diff):
     """The findings in a unified diff's added lines.
 
-    Parses `+++ b/<path>` headers and `@@ ... +<start> @@` hunks with no
-    context (`git diff -U0`); every `+` line under a header counts. A `+`
-    line with no header above it could hide an added line the parser
-    cannot place, so that fails the gate closed. Anything else with no
-    added lines (a pure rename, a mode change, a deletion) is clean:
-    there is nothing to scan.
+    Every added line under a file header counts. One with no header above it
+    cannot be placed, so that fails the gate closed. Anything with no added
+    lines (a pure rename, a mode change, a deletion) is clean: there is
+    nothing to scan.
     """
-    added = []
-    stray = False
-    path = None
-    lineno = 0
-    for line in gitrun.lines(diff or ""):
-        if line.startswith("+++ "):
-            name = line[4:].strip()
-            if name.startswith('"') and name.endswith('"'):
-                name = name[1:-1]
-            if name.startswith("b/"):
-                name = name[2:]
-            path = None if name == "/dev/null" else name
-        elif line.startswith("@@ "):
-            match = re.search(r"\+(\d+)", line)
-            lineno = int(match.group(1)) if match else 0
-        elif line.startswith("+") and not line.startswith("+++"):
-            if path is None:
-                stray = True
-            else:
-                added.append((path, lineno, line[1:]))
-                lineno += 1
-        elif path is not None and line.startswith(" "):
-            lineno += 1
-    if stray:
+    added = list(addedlines.added_lines(diff or ""))
+    if any(line.path is None for line in added):
         return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
     return scan_lines(added)
 

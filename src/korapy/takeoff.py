@@ -41,6 +41,7 @@ import subprocess
 from typing import NamedTuple
 
 from korapy import (
+    addedlines,
     detect,
     gitenv,
     gitrun,
@@ -416,15 +417,11 @@ def _check_commits(rules, conventional, toplevel, base, scrub):
 
 
 def _added_lines_with(base, toplevel, needle):
-    """`[(line)]` excerpts of added lines carrying `needle` in `<base>...HEAD`."""
-    diff = _git(["diff", "--no-color", "--no-ext-diff", f"{base}...HEAD", "--"], toplevel)
+    """Each added line carrying `needle` in `<base>...HEAD`."""
+    diff = _git([*addedlines.DIFF_ARGV, f"{base}...HEAD", "--"], toplevel)
     if diff.returncode != 0:
         raise TakeoffError(f"cannot diff {base}...HEAD: {(diff.stderr or '').strip()}")
-    return [
-        line[1:80].strip()
-        for line in gitrun.lines(diff.stdout)
-        if line.startswith("+") and not line.startswith("+++") and needle in line
-    ]
+    return [added for added in addedlines.added_lines(diff.stdout) if needle in added.text]
 
 
 def _check_em_dash(enabled, toplevel, base, body_text, scrub):
@@ -432,8 +429,8 @@ def _check_em_dash(enabled, toplevel, base, body_text, scrub):
     if not enabled:
         return Check("em-dash", SKIPPED, "checks.no_em_dash is false", "", SKIPPED_BY_CONFIG)
     found = [
-        f"em-dash in an added line: {excerpt!r}"
-        for excerpt in _added_lines_with(base, toplevel, EM_DASH)
+        f"em-dash in an added line at {added.where}: {added.text[:79].strip()!r}"
+        for added in _added_lines_with(base, toplevel, EM_DASH)
     ]
     if body_text is not None and EM_DASH in body_text:
         found.append("em-dash in the PR body")

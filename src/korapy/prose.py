@@ -12,7 +12,7 @@ import re
 import os
 from typing import NamedTuple
 
-from . import diffscope, gitrun
+from . import addedlines, diffscope, gitrun
 
 HEADER = "header"
 DOC = "doc"
@@ -56,8 +56,6 @@ _EXT_SYNTAX = {
     ".mk": "hash",
 }
 _NAME_SYNTAX = {"Makefile": "hash", "CMakeLists.txt": "hash"}
-
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def syntax_for(path):
@@ -129,9 +127,9 @@ def parse_diff(diff_text, syntax, file_lines=None):
     """
     scanner = _Scanner(syntax)
     runs = []
-    line_no = 0
     start = 0
     current = []
+    following = None
 
     def flush():
         nonlocal start, current
@@ -139,32 +137,20 @@ def parse_diff(diff_text, syntax, file_lines=None):
             runs.append((start, current))
         start, current = 0, []
 
-    for line in gitrun.lines(diff_text):
-        if line.startswith("@@"):
+    for path, line_no, content in addedlines.added_lines(diff_text):
+        if (path, line_no) != following:
+            # Lines were left out between this one and the last.
             flush()
-            match = _HUNK.match(line)
-            if match:
-                line_no = int(match.group(1))
-                scanner.in_block = bool(
-                    file_lines and syntax != "hash" and _block_open_before(file_lines, line_no)
-                )
-            continue
-        if line.startswith("+++") or line.startswith("---"):
-            continue
-        if line.startswith("+"):
-            content = line[1:]
-            if scanner.is_comment(content.strip()):
-                if not current:
-                    start = line_no
-                current.append(content)
-            else:
-                flush()
-            line_no += 1
-            continue
-        # Context and removed lines: removed lines do not exist in the
-        # new file, so neither advances the new-file counter here
-        # (-U0 emits no context lines).
-        flush()
+            scanner.in_block = bool(
+                file_lines and syntax != "hash" and _block_open_before(file_lines, line_no)
+            )
+        following = (path, line_no + 1)
+        if scanner.is_comment(content.strip()):
+            if not current:
+                start = line_no
+            current.append(content)
+        else:
+            flush()
     flush()
     return runs
 
@@ -278,7 +264,7 @@ def extract(base, cwd=None):
             # that left a compatibility symlink never pairs as a rename,
             # and a range diff then charges the whole new file). The base
             # blob is the copy source, so only truly new lines surface.
-            blobs = ["diff", "-U0", f"{base}:{change.old_path}", f"HEAD:{path}"]
+            blobs = [*addedlines.DIFF_ARGV, "-U0", f"{base}:{change.old_path}", f"HEAD:{path}"]
             proc = gitrun.attempt(_git, blobs, cwd, failing, diffscope.DiffError)
             # A failure means the base blob is gone (deleted and re-added
             # mid-range): fall back to a paired range diff.
@@ -288,7 +274,7 @@ def extract(base, cwd=None):
             diff = None
             pathspec = [path]
         if diff is None:
-            in_range = ["diff", "-M", "-U0", f"{base}...HEAD", "--", *pathspec]
+            in_range = [*addedlines.DIFF_ARGV, "-M", "-U0", f"{base}...HEAD", "--", *pathspec]
             diff = gitrun.read(_git, in_range, cwd, failing, diffscope.DiffError)
         for start, lines in parse_diff(diff, syntax, file_lines):
             kind = classify(lines[0], start, span, syntax)

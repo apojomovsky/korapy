@@ -12,7 +12,7 @@ import os
 import socket
 import sys
 
-from korapy import diffscope, gitenv, gitrun, leakguard, projects, settings
+from korapy import addedlines, diffscope, gitenv, gitrun, leakguard, projects, settings
 
 OK, LEAK, USAGE = 0, 1, 4
 
@@ -50,7 +50,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     ).strip()
     diff = gitrun.read(
         git,
-        ["diff", "--no-color", "--no-ext-diff", f"{base}..HEAD", "--"],
+        [*addedlines.DIFF_ARGV, f"{base}..HEAD", "--"],
         cwd,
         f"cannot diff {base}..HEAD",
         CollectError,

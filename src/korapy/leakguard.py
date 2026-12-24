@@ -10,7 +10,7 @@ import os
 import re
 from typing import NamedTuple
 
-from korapy import gitrun, settings
+from korapy import addedlines, gitrun, settings
 
 #: A term's source for a configured entry.
 CONFIG_SOURCE = "korapy.toml"
@@ -167,7 +167,7 @@ def may_hide(messages, branch, diff, terms):
         return False
     scanned = [message for _, message in messages]
     scanned.append(branch)
-    scanned.extend(content for _, _, content in _added_lines(diff))
+    scanned.extend(added.text for added in addedlines.added_lines(diff))
     return any(gitrun.UNDECODABLE in text for text in scanned)
 
 
@@ -263,53 +263,14 @@ def check_body(text, terms):
     ]
 
 
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-
-
-def _diff_path(marker):
-    path = marker.strip().split("\t")[0]
-    if path.startswith("b/"):
-        return path[2:]
-    return path
-
-
-def _added_lines(unified):
-    """Each added line of a unified diff as ``(path, line number, content)``.
-
-    Only ``+`` lines inside a hunk count: context, removed lines and the
-    ``---``/``+++`` headers never do. Headers are recognized by position
-    (outside a hunk), never by prefix, so added content starting with ``++``
-    still counts. Paths and lines are in new-file coordinates.
-    """
-    path = None
-    lineno = 0
-    in_hunk = False
-    for raw in gitrun.lines(unified):
-        if raw.startswith("diff --git "):
-            in_hunk = False
-            path = None
-        elif raw.startswith("@@ "):
-            hit = _HUNK.match(raw)
-            lineno = int(hit.group(1)) if hit else 0
-            in_hunk = True
-        elif not in_hunk:
-            if raw.startswith("+++ "):
-                path = _diff_path(raw[4:])
-        elif raw.startswith("+"):
-            yield (path if path is not None else "unknown"), lineno, raw[1:]
-            lineno += 1
-        elif raw.startswith(" "):
-            lineno += 1
-
-
 def check_diff(unified, terms):
     """Scan the added lines of a unified diff (pure); `where` is ``diff <path>:<line>``."""
     compiled = _compile(terms)
     found = []
-    for path, lineno, content in _added_lines(unified):
-        for term, start in _line_matches(content, compiled):
+    for added in addedlines.added_lines(unified):
+        for term, start in _line_matches(added.text, compiled):
             found.append(
-                Finding(term, f"diff {path}:{lineno}", lineno, start + 1, _excerpt(content))
+                Finding(term, f"diff {added.where}", added.line, start + 1, _excerpt(added.text))
             )
     return found
 
