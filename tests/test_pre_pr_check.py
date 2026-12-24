@@ -207,9 +207,21 @@ class Tree(TicketWorktree):
         for rule in lines:
             self.assertRegex(err, rf"pre-pr-check: commit \w+: g\.md:1: {rule}")
         self.assertNotIn("branch diff", err)
-        self.assertIn("a later commit does not remove the line from the branch history", err)
+        self.assertIn(
+            "a later commit does not remove the line or path from the branch history", err
+        )
         self.assertIn("already pushed, tell the maintainer", err)
-        self.assertNotIn("remove the line in a new commit", err)
+        self.assertNotIn("remove it in a new commit", err)
+
+    def test_a_path_a_later_commit_removes_is_refused(self):
+        name = "jane@" + "private.example"
+        self.commit(self.tree, "docs: add a file", name=name)
+        self.run_git(self.tree, "mv", name, "g.md")
+        self.run_git(self.tree, "commit", "-q", "-m", "docs: rename it")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertRegex(err, rf"pre-pr-check: commit \w+: path {name}: personal-data: email")
+        self.assertNotIn("branch diff", err)
 
     def test_a_line_a_merge_brings_back_is_refused(self):
         self.commit(
@@ -227,7 +239,7 @@ class Tree(TicketWorktree):
         self.assertEqual(code, 1)
         self.assertIn("branch diff: g.md:1: personal-data", err)
         self.assertNotIn("pre-pr-check: commit ", err)
-        self.assertIn("remove the line in a new commit", err)
+        self.assertIn("remove it in a new commit", err)
         self.assertNotIn("a later commit does not remove", err)
         self.commit(self.tree, "docs: remove it", name="g.md", text="clean\n")
         self.assertEqual(self.takeoff(), (0, ""))
@@ -243,6 +255,8 @@ class Tree(TicketWorktree):
         real = check.gitrun.run
 
         def fake(args, cwd=None, **kwargs):
+            if "--name-status" in args:
+                return subprocess.CompletedProcess(args, 0, "", "")
             if "diff" in args:
                 diff = "+++ b/g\n@@ -0,0 +3 @@\n+++ \u2014\n"
                 return subprocess.CompletedProcess(args, 0, diff, "")
@@ -257,7 +271,7 @@ class Tree(TicketWorktree):
     def test_a_failed_git_read_is_exit_4_not_clean(self):
         real = check.gitrun.run
         self.commit(self.tree, "feat(x): add the thing", name="g")
-        for read in ("log", "rev-list", "diff"):
+        for read in ("log", "rev-list", "diff", "--name-status"):
 
             def broken(args, cwd=None, *, failing=read, **kwargs):
                 if failing in args:

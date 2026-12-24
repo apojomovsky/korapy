@@ -1,6 +1,7 @@
 """The commit-msg, pre-commit and pre-push hooks, run as git runs them."""
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 from importlib import resources
 from pathlib import Path
 
-from korapy import addedlines, rangescan
+from korapy import gitrun, rangescan
 
 HOOKS = Path(__file__).resolve().parent.parent / ".githooks"
 
@@ -162,11 +163,57 @@ class PreCommit(PreCommitRepo):
         self.assertEqual(r.returncode, 1)
         self.assertIn("pre-commit: a.md:1: em-dash", r.stderr)
 
-    def test_the_hook_diffs_with_the_shared_options(self):
-        hook = (HOOKS / "pre-commit").read_text()
-        self.assertIn(f"git {' '.join(addedlines.DIFF_ARGV)} --cached -U0 ", hook)
-        for option in ("--no-textconv", "--no-relative", "--text"):
-            self.assertIn(option, addedlines.DIFF_ARGV)
+    def test_the_hook_and_the_range_gate_report_the_same(self):
+        name = "jane@" + "private.example"
+        self.stage("moved.md", "same\n" * 9)
+        self.stage("kept.md", "one\n")
+        self.assertEqual(self.commit_staged().returncode, 0)
+        git(self.repo, "mv", "moved.md", f"to-{name}", env=self.env)
+        self.stage(f"empty-{name}", "")
+        self.stage("odd\n" + name, "clean\n")
+        self.stage("kept.md", "one\ntwo \u2014\n" + "<" * 7 + f" ours\nwrite to {name}\n")
+        self.stage("a.py", "import os  # no" + "qa\n")
+        hook = subprocess.run(
+            [str(HOOKS / "pre-commit")],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=dict(self.env, GIT_INDEX_FILE=".git/index", PATH=self.scan_only_path()),
+        )
+        self.assertEqual(hook.returncode, 1)
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "chore: x", env=self.env)
+        gate = rangescan.scan(["HEAD"], ["HEAD~1"], str(self.repo), git=gitrun.run)
+        reported = [line.partition(": ")[2] for line in hook.stderr.splitlines()[:-1]]
+        self.assertEqual(reported, [line.partition(": ")[2] for line in gate])
+        self.assertEqual(sum(line.startswith("path ") for line in reported), 3)
+        self.assertEqual(len(reported), 7)
+
+    def scan_only_path(self):
+        """A PATH whose `uv` passes the format and ruff checks, so the scan is reached."""
+        tools = Path(self.tmp.name) / "tools"
+        tools.mkdir()
+        real = shutil.which("uv", path=self.env["PATH"])
+        (tools / "uv").write_text(
+            "#!/usr/bin/env bash\n"
+            'case "$*" in format*|*"ruff check"*) exit 0 ;; esac\n'
+            f'exec "{real}" "$@"\n'
+        )
+        (tools / "uv").chmod(0o755)
+        return f"{tools}{os.pathsep}{self.env['PATH']}"
+
+    def test_personal_data_in_a_staged_path_is_refused(self):
+        name = "jane@" + "private.example"
+        self.stage("a.md", "base\n")
+        self.assertEqual(self.commit_staged().returncode, 0)
+        git(self.repo, "mv", "a.md", name, env=self.env)
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"pre-commit: path {name}: personal-data: email address", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        git(self.repo, "commit", "-q", "--no-verify", "-m", "chore: x", env=self.env)
+        # Changed in place, the path is not news.
+        self.stage(name, "more\n")
+        self.assertEqual(self.commit_staged().returncode, 0)
 
     def stage_bytes(self, name, data):
         (self.repo / name).write_bytes(data)
@@ -735,6 +782,14 @@ class UnhookedCommits(PreCommitRepo):
                     self.assertNotEqual(result.returncode, 0, "the push went through")
                     self.assertRegex(result.stderr, rf"pre-push: commit \w+: [ab]\.md:1: {rule}")
                     self.assertEqual(self.run_git("ls-remote", "origin", target[6:]), "")
+
+    def test_a_path_that_skipped_the_hook_is_refused_at_the_push(self):
+        name = "jane@" + "private.example"
+        self.run_git("checkout", "-q", "-B", "topic", "origin/master")
+        self.write(name, "", "--no-verify")
+        result = git(self.repo, "push", "-q", "origin", "topic", env=self.env)
+        self.assertNotEqual(result.returncode, 0, "the push went through")
+        self.assertRegex(result.stderr, rf"pre-push: commit \w+: path {name}: personal-data")
 
     def test_a_clean_merge_is_pushed(self):
         self.run_git("checkout", "-q", "-B", "topic", "origin/master")

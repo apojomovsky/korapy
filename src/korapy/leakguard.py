@@ -128,7 +128,7 @@ def _with_builtins(configured, ops_root, *, host, home, ops_name):
     return found
 
 
-def _printable(text):
+def printable(text):
     """`text` with a space for each character that does not print (a line
     separator, a control character): a report line stays whole and harmless."""
     return "".join(char if char.isprintable() else " " for char in text)
@@ -136,7 +136,7 @@ def _printable(text):
 
 def _excerpt(line):
     """The matching line, printable, stripped and cut to EXCERPT_LEN characters."""
-    return _printable(line).strip()[:EXCERPT_LEN]
+    return printable(line).strip()[:EXCERPT_LEN]
 
 
 def _undecodable_spelling(lowered):
@@ -317,7 +317,7 @@ def check_paths(paths, terms):
     """
     compiled = _compile(terms)
     return [
-        Finding(term, f"path {_printable(path)}", 1, start + 1, _excerpt(path))
+        Finding(term, f"path {printable(path)}", 1, start + 1, _excerpt(path))
         for path in paths
         for term, start in _line_matches(path, compiled)
     ]

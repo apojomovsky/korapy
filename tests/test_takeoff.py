@@ -1346,6 +1346,12 @@ class TakeoffCase(unittest.TestCase):
         self.assertEqual(leak.status, "fail")
         self.assertNotIn("example-term", leak.detail + leak.fix)
 
+    def test_a_base_with_no_common_commit_is_a_usage_error(self):
+        self.git("checkout", "-q", "--orphan", "fresh", cwd=self.work)
+        self.commit("docs(thing): start over", cwd=self.work)
+        with self.assertRaisesRegex(takeoff.TakeoffError, "no merge base"):
+            takeoff._check_leak(self.work, self.base, None, [])
+
     def test_a_real_binary_file_fails_the_leak_check_only(self):
         term = leakguard.Term("term", "example-term", "korapy.toml")
         self.commit_bytes(b"\x89PNG\x00\xff\n" + "\u2014 example-term\n".encode())

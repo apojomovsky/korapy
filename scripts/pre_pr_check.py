@@ -10,8 +10,9 @@ Blocking checks (exit 1, with a fix line each):
   - the tree is clean, and not behind `origin/master`
   - every commit since `origin/master` passes the commit-msg rules
   - no commit since `origin/master` adds a line the pre-commit scan refuses
-    (em-dash, conflict marker, personal data, bare ignore), and neither does
-    the branch as a whole, so a merge brings back no line that master removed
+    (em-dash, conflict marker, personal data, bare ignore) or a path that holds
+    personal data, and neither does the branch as a whole, so a merge brings
+    back nothing that master removed
   - the PR body has real newlines, links the branch's ticket with
     `Closes #N` or `Refs #N`, and has a non-empty `## Review` section
   - with --test, the suite passes, or a fresh matrix stamp proves

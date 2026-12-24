@@ -359,6 +359,42 @@ index 111..222 100644
         self.assertEqual(staged.scan_diff(diff), [])
 
 
+class ScanPaths(unittest.TestCase):
+    def test_personal_data_in_a_path_is_found(self):
+        cases = {
+            "docs/jane@" + "private.example": "email address",
+            "hosts/10.20.30." + "40/notes.md": "IP address",
+            "backup/ho" + "me/jane/notes.md": "home path",
+            "ho" + "me/jane/notes.md": "home path",
+            "Use" + "rs/jane/notes.md": "home path",
+        }
+        for path, reason in cases.items():
+            with self.subTest(path=path):
+                (found,) = staged.scan_paths(["clean.md", path])
+                self.assertEqual((found.path, found.line), (path, None))
+                self.assertEqual(found.rule, staged.RULE_PERSONAL)
+                self.assertIn(reason, found.excerpt)
+
+    def test_the_allowed_values_and_the_line_rules_do_not_hit(self):
+        names = (
+            "suite@korapy.invalid",
+            "127.0.0.1/a",
+            "one \u2014 two",
+            "=" * 7,
+            "units/a@.service",
+        )
+        self.assertEqual(staged.scan_paths(names), [])
+
+    def test_an_odd_path_stays_on_one_report_line(self):
+        found = staged.scan_paths(["one\ntwo\t/jane@" + "private.example"])
+        (line,) = staged.format_report(found)
+        self.assertTrue(
+            line.startswith("pre-commit: path one two /jane@" + "private.example: personal-data: "),
+            line,
+        )
+        self.assertTrue(line.isprintable())
+
+
 class FormatReport(unittest.TestCase):
     def test_clean_scan_reports_nothing(self):
         self.assertEqual(staged.format_report([]), [])

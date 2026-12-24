@@ -74,13 +74,15 @@ def _rows(listing, failing, error):
     return rows
 
 
-def added_paths(base, git, cwd, error):
-    """Each path that HEAD has and `base` has not, in git's order.
+def added_paths(revisions, git, cwd, failing, error):
+    """Each path the diff of `revisions` adds, in git's order.
 
-    That is the path of an added or copied file and the new path of a renamed
-    one. A path that `base` already has, deleted or changed since, is not
-    news. NUL ends a name, so an odd one is whole; the options undo the
-    user's config that would hide a path. A git that fails raises `error`.
+    `revisions` are the arguments that name the diff (`["main...HEAD"]`, two
+    commits, `["--cached"]`). An added path is that of a new or copied file and
+    the new path of a renamed one. A path the old side already has, deleted or
+    changed since, is not news. NUL ends a name, so an odd one is whole; the
+    options undo the user's config that would hide a path. A git that fails
+    raises `error`, starting with `failing`.
     """
     args = [
         "diff",
@@ -91,10 +93,9 @@ def added_paths(base, git, cwd, error):
         "-z",
         "--name-status",
         "--diff-filter=A",
-        f"{base}..HEAD",
+        *revisions,
         "--",
     ]
-    failing = f"cannot list the paths in {base}..HEAD"
     listing = gitrun.read(git, args, cwd, failing, error)
     return [path for _, paths in _rows(listing, failing, error) for path in paths]
 
