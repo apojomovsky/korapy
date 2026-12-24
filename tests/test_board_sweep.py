@@ -19,6 +19,7 @@ from korapy import tracker as iface
 from korapy import projects as projects_mod
 from korapy.github.board import BoardSchema, FieldDef
 from korapy.trackers import SetupEntry
+from tests.test_drive_claims import drive_pass
 from tests.test_tracker import reading
 
 
@@ -146,6 +147,22 @@ class FakeBoardTracker:
             if limit is not None and len(added) >= limit:
                 break
         return iface.BoardAdopt(tuple(added), (), tuple(self.refused), self.stopped)
+
+
+class FakePassTracker(FakeBoardTracker):
+    """The board tracker a whole claiming pass syncs through."""
+
+    def item(self, repo, number):
+        for found in self._items:
+            if (found.repo, found.number) == (repo, number):
+                return found
+        raise iface.TrackerError(f"unknown item {repo}#{number}")
+
+    def changes(self, repo, cursor):
+        return [], None
+
+    def write(self, repo, number, field, value):
+        """The mirror drain's outbox push: accepted, nothing kept."""
 
 
 class OpenLock:
@@ -730,8 +747,7 @@ class LiveAgreementCase(SweepCase):
 
     The "loop" side is `drive.production_plan_inputs`, the builder
     behind `drive --plan` and `korapy why`. The claiming pass, which
-    writes Status, builds its live set without the live units and is
-    not covered here (#2439).
+    writes Status, is compared in `ClaimingPassAgreementTest`.
 
     The project names its repo short (``app``) while the board store
     claims the tracker spelling (``example/demo``); the registry and
@@ -977,6 +993,226 @@ class LiveAgreementCase(SweepCase):
         self.assertEqual(code, 1)
         self.assertIn("live state unreadable", err.getvalue())
         self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+
+class ClaimingPassAgreementTest(unittest.TestCase):
+    """The claiming pass and the sweep derive one Status live set. Fakes only.
+
+    Each case runs a whole claiming pass the way `cmd_drive` wires it
+    (registry inputs given, `live_units` and `gone_s` left to the
+    host) and the sweep's own resolver over the same scratch registry,
+    unit listing and store. Every case names its literal live set and
+    the Status written, so the two agreeing on a wrong answer fails.
+    Two repos of one project both claim ticket 7.
+    """
+
+    API = "example/api"
+    APP_UNIT = "blue-agent-app-7"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pass-live-")
+        self.addCleanup(self.tmp.cleanup)
+        self.regdir = os.path.join(self.tmp.name, "agents")
+        os.makedirs(self.regdir)
+        self.registered = [
+            projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.tmp.name)
+        ]
+        self.repo_map = {"blue": {"app": REPO, "api": self.API}}
+        self.cfg = registry.default_config()
+        self.unit_answers = []
+        self.reads = 0
+        self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
+        self.addCleanup(self.store.close)
+        for repo in (REPO, self.API):
+            self.store.upsert_item(
+                board.Item(
+                    repo=repo,
+                    number=7,
+                    title="Title",
+                    body="Body",
+                    state="open",
+                    author="alice",
+                    url="https://example.com/x",
+                    tracker_updated_at=T0,
+                ),
+                operators=["alice"],
+                now=T0,
+            )
+            self.store.claim(repo, 7, "agent-1", "host-1", now=T0)
+        for patcher in (
+            mock.patch("korapy.projects.load_all", return_value=self.registered),
+            mock.patch.object(repomaps.registry, "config", return_value=dict(self.cfg)),
+            mock.patch.object(repomaps, "production_repo_maps", return_value=self.repo_map),
+            mock.patch.object(repomaps.units, "list_units", side_effect=self.list_units),
+            mock.patch.object(drive, "foreign_worktree_holders", return_value={}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def list_units(self, *_args, **_kwargs):
+        """The next scripted listing; the last one repeats."""
+        self.reads += 1
+        answer = self.unit_answers[min(self.reads, len(self.unit_answers)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return [(name, "active", "running") for name in answer]
+
+    def register(self, *, at=T0, done=False):
+        registry.register(
+            self.APP_UNIT,
+            "muse",
+            ticket=registry.make_ticket("app", 7, "blue"),
+            role="worker",
+            now=at,
+            path=self.regdir,
+        )
+        if done:
+            registry.done(self.APP_UNIT, now=T0 - 1.0, path=self.regdir)
+
+    def run_pass(self, *, pulls=frozenset(), **over):
+        """`(live, {repo: status written}, exit code, stderr)` of one claiming pass."""
+        states, stale_s, tickets = repomaps.production_stuck_inputs(
+            self.registered, now=T0, path=self.regdir, mapping=self.repo_map
+        )
+        trackers = {
+            repo: FakePassTracker(
+                [card(7, repo=repo)],
+                pulls={
+                    (repo, 7): [reading(repo=repo, number=9, kind="pr")] if repo in pulls else []
+                },
+            )
+            for repo in (REPO, self.API)
+        }
+        fields = {
+            "agent_states": states,
+            "agent_tickets": tickets,
+            "stale_s": stale_s,
+            "present_agents": None,
+            "live_units": None,
+            "gone_s": None,
+            "repo_map": self.repo_map,
+        }
+        fields.update(over)
+        self.reads = 0
+        err = io.StringIO()
+        with mock.patch.object(drive, "sync_all", wraps=drive.sync_all) as synced:
+            code = drive_pass(
+                self.store,
+                os.path.join(self.tmp.name, "drive.lock"),
+                io.StringIO(),
+                err,
+                now=T0,
+                projects_fn=lambda: list(self.registered),
+                tracker_factory=lambda repo: trackers[repo],
+                driven={"blue": frozenset({REPO, self.API})},
+                **fields,
+            )
+        written = {
+            repo: OPTIONS[option]
+            for tracker in trackers.values()
+            for repo, _number, option in tracker.writes
+        }
+        return synced.call_args.kwargs["live"], written, code, err.getvalue()
+
+    def sweep_live(self):
+        self.reads = 0
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            live = boardcli._production_live(self.store, now=T0, path=self.regdir)
+        return live, err.getvalue()
+
+    def check(self, expected, app_status, **over):
+        live, written, code, err = self.run_pass(**over)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(live, expected)
+        self.assertEqual(self.sweep_live()[0], expected)
+        # The api ticket shares the number and never has an agent.
+        self.assertEqual(written, {REPO: app_status, self.API: "Available"})
+        return err
+
+    def test_a_live_unit_with_no_registry_entry_reads_claimed(self):
+        self.unit_answers = [[self.APP_UNIT]]
+        self.check({(REPO, 7)}, "Claimed")
+
+    def test_a_live_unit_with_no_registry_entry_beats_an_open_pull(self):
+        self.unit_answers = [[self.APP_UNIT]]
+        self.check({(REPO, 7)}, "Claimed", pulls={REPO})
+
+    def test_a_live_unit_with_a_gone_registry_entry_reads_claimed(self):
+        self.register(at=T0 - self.cfg["gone_s"] - 1.0)
+        self.unit_answers = [[self.APP_UNIT]]
+        self.check({(REPO, 7)}, "Claimed")
+
+    def test_a_live_unit_with_a_finished_registry_entry_reads_claimed(self):
+        self.register(at=T0 - 10.0, done=True)
+        self.unit_answers = [[self.APP_UNIT]]
+        self.check({(REPO, 7)}, "Claimed")
+
+    def test_a_live_registry_entry_with_a_unit_reads_claimed(self):
+        self.register()
+        self.unit_answers = [[self.APP_UNIT]]
+        self.check({(REPO, 7)}, "Claimed")
+
+    def test_a_live_registry_entry_without_a_unit_reads_claimed(self):
+        self.register()
+        self.unit_answers = [[]]
+        self.check({(REPO, 7)}, "Claimed")
+
+    def test_no_unit_and_no_registry_entry_keeps_todays_status(self):
+        self.unit_answers = [[]]
+        self.check(set(), "Available")
+
+    def test_no_unit_and_no_registry_entry_with_a_pull_reads_in_review(self):
+        self.unit_answers = [[]]
+        self.check(set(), "In review", pulls={REPO})
+
+    def test_a_unit_outage_reads_the_registry_and_skips_orphan_recovery(self):
+        self.unit_answers = [units.Unreachable("no bus")]
+        with mock.patch.object(drive, "release_orphans") as recovered:
+            err = self.check(set(), "Available")
+        recovered.assert_not_called()
+        self.assertIn("orphan recovery skipped (no bus)", err)
+        note = "cannot read live units, liveness reads from the registry (no bus)"
+        self.assertIn(f"korapy drive: {note}", err)
+        self.assertIn(note, self.sweep_live()[1])
+
+    def test_a_unit_outage_keeps_a_registry_live_claim(self):
+        self.register()
+        self.unit_answers = [units.Unreachable("no bus")]
+        self.check({(REPO, 7)}, "Claimed")
+
+    def test_orphan_recovery_reads_its_own_later_listing(self):
+        self.unit_answers = [[self.APP_UNIT], []]
+        with mock.patch.object(drive, "release_orphans", return_value=0) as recovered:
+            live, _written, code, err = self.run_pass()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(live, {(REPO, 7)})
+        self.assertEqual(self.reads, 2)
+        self.assertEqual(recovered.call_args.kwargs["live_units"], set())
+
+    def test_bad_settings_keep_the_registry_inputs_and_exit_4(self):
+        self.register()
+        with mock.patch.object(
+            drive, "production_orphan_inputs", side_effect=settings.SettingsError("bad registry")
+        ):
+            live, _written, code, err = self.run_pass()
+        self.assertEqual(code, 4)
+        self.assertEqual(live, {(REPO, 7)})
+        self.assertEqual(err.count("bad registry"), 1)
+
+    def test_a_pass_with_no_registry_inputs_keeps_liveness_unknown(self):
+        self.unit_answers = [[]]
+        live, _written, code, err = self.run_pass(agent_states=None, agent_tickets=None)
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(live)
+
+    def test_injected_units_are_used_as_given(self):
+        live, _written, code, err = self.run_pass(
+            present_agents=frozenset(), live_units=frozenset({(self.API, 7)}), gone_s=3600.0
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(live, {(self.API, 7)})
+        self.assertEqual(self.reads, 0)
 
 
 class PlanClaimScopeTest(SweepCase):

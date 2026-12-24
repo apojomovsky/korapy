@@ -90,10 +90,8 @@ def _production_live(store, *, now=None, path=None):
     """``{(repo, number)}`` with a live agent, or None when unreadable.
 
     The Status step's live input for the sweep: the store's claims
-    filtered through ``repomaps.production_status_live_keys``. The
-    claiming pass feeds ``sync_all`` a set built from the registry
-    alone, so a claim with a live unit and no registry entry still
-    reads differently there (#2439). A ticket counts while
+    filtered through ``repomaps.production_status_live_keys``, the
+    resolver the claiming pass reads too. A ticket counts while
     a live unit works it, or its newest registry entry is live or
     stale (the same aliveness the orphan rule reads), so a card whose
     agent is dying still derives Claimed here, as it does in the
