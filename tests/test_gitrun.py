@@ -30,6 +30,9 @@ RAISING = {
 #: text-mode reads. Each is content to git, so each is content to a gate.
 NOT_NEWLINES = "\x0b\x0c\r\x1c\x1d\x1e\x1f\x85\u2028\u2029"
 
+#: The ones `str.splitlines` ends a line at.
+SEPARATORS = NOT_NEWLINES.replace("\x1f", "")
+
 LOOKUPS = {"gitrun.run_or_none": gitrun.run_or_none, "syncli": syncli.git}
 
 FAILURES = (

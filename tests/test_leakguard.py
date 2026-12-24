@@ -6,7 +6,7 @@ import unittest
 import unittest.mock
 
 from korapy import leakguard, settings
-from tests.test_gitrun import NOT_NEWLINES
+from tests.test_gitrun import NOT_NEWLINES, SEPARATORS
 
 TERM = leakguard.Term("term", "Acme Client", "korapy.toml")
 PATTERN = leakguard.Term("pattern", "acme-[0-9]+", "korapy.toml")
@@ -65,7 +65,7 @@ class ScanTest(unittest.TestCase):
                 self.assertEqual((match.line, match.column), (2, 3))
 
     def test_the_excerpt_stays_on_one_line(self):
-        for char in NOT_NEWLINES.replace("\x1f", ""):
+        for char in SEPARATORS:
             with self.subTest(char=ascii(char)):
                 (match,) = leakguard.scan(f"x{char}Acme Client", terms(TERM))
                 self.assertEqual(match.excerpt, "x Acme Client")
@@ -224,6 +224,48 @@ class TargetsTest(unittest.TestCase):
                 self.assertEqual((hit.where, hit.excerpt), ("diff a.txt:2", "for Acme Client"))
                 (hit,) = leakguard.check_body("fine\r\nfor Acme Client\r\n", terms(term))
                 self.assertEqual((hit.line, hit.excerpt), (2, "for Acme Client"))
+
+    def test_an_anchor_matches_beside_a_separator(self):
+        for char in SEPARATORS:
+            for text, line, column in (
+                ("^acme client", f"xy{char}Acme Client z", 4),
+                ("acme client$", f"xy Acme Client{char}z", 4),
+                ("^acme client$", f"xy{char}z{char}Acme Client{char}z", 6),
+            ):
+                rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
+                diff = f"+++ b/a.txt\n@@ -0,0 +1,2 @@\n+a{char}b\n+{line}\n"
+                found = (
+                    leakguard.check_diff(diff, rule),
+                    leakguard.check_body(f"a{char}b\n{line}\n", rule),
+                    leakguard.check_messages([("abc123", f"a{char}b\n{line}")], rule),
+                )
+                for hits in found:
+                    with self.subTest(char=ascii(char), rule=text, hits=hits):
+                        self.assertEqual([(f.line, f.column) for f in hits], [(2, column)])
+
+    def test_a_file_with_only_cr_endings_is_one_line_with_its_anchors(self):
+        for text, column in (("acme client$", 5), ("^fine$", 17)):
+            rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
+            diff = "+++ b/a.txt\n@@ -0,0 +1 @@\n+for Acme Client\rfine\rend\r\n"
+            with self.subTest(rule=text):
+                (hit,) = leakguard.check_diff(diff, rule)
+                self.assertEqual((hit.where, hit.column), ("diff a.txt:1", column))
+
+    def test_a_match_beside_a_separator_is_reported_once(self):
+        plain = leakguard.Term("pattern", "acme client", "korapy.toml")
+        for char in SEPARATORS:
+            for term in (TERM, plain):
+                line = f"x Acme Client{char}Acme Client"
+                with self.subTest(char=ascii(char), kind=term.kind):
+                    (match,) = leakguard.scan(line, terms(term))
+                    self.assertEqual((match.line, match.column), (1, 3))
+
+    def test_a_pattern_may_still_span_a_separator(self):
+        spanning = leakguard.Term("pattern", r"acme\sclient", "korapy.toml")
+        for char in SEPARATORS:
+            with self.subTest(char=ascii(char)):
+                (match,) = leakguard.scan(f"x Acme{char}Client", terms(spanning))
+                self.assertEqual(match.column, 3)
 
     def test_undecodable_bytes_are_seen_wherever_the_scan_looks(self):
         term = leakguard.Term("term", "Caf\u00e9", "korapy.toml")

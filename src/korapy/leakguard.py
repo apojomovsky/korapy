@@ -178,7 +178,7 @@ def _compile(terms):
     for term in terms:
         if term.kind == "pattern":
             regex = re.compile(term.text, re.IGNORECASE)
-            compiled.append((term, lambda line, regex=regex: _span(regex.search(line))))
+            compiled.append((term, lambda line, regex=regex: _pattern_span(line, regex)))
         elif not term.text.isascii():
             regex = re.compile(_undecodable_spelling(term.text.lower()))
             compiled.append((term, lambda line, regex=regex: _span(regex.search(line.lower()))))
@@ -207,6 +207,24 @@ def scan(text, terms):
         for term, start in _line_matches(line, compiled):
             found.append(Match(term, number, start + 1, _excerpt(line)))
     return found
+
+
+def _pattern_span(line, regex):
+    """The first hit of `regex` on the line, else on a piece of it.
+
+    An anchor also matches beside a form feed, a CR or another separator that
+    git keeps inside the line: a reader sees a line edge there.
+    """
+    hit = regex.search(line)
+    if hit is not None:
+        return hit.span()
+    offset = 0
+    for piece, whole in zip(line.splitlines(), line.splitlines(keepends=True), strict=True):
+        hit = regex.search(piece)
+        if hit is not None:
+            return offset + hit.start(), offset + hit.end()
+        offset += len(whole)
+    return None
 
 
 def _span(match):

@@ -15,7 +15,7 @@ Blocking checks (exit 1, with a fix line each):
   - with --test, the suite passes, or a fresh matrix stamp proves
   the same tree so the suite is not run again
 
-Exit 4 on a usage error (no body file).
+Exit 4 on a usage error (no body file) or a git read that fails.
 
 Exit 75 when the test lane is busy: retry to reuse the running suite's proof.
 """
@@ -81,13 +81,14 @@ def check_tree(cwd):
 
 def check_commits(cwd, rules):
     found = []
-    log = git(["log", "--format=%H%x00%B%x01", f"{BASE}..HEAD"], cwd).stdout
+    commits = ["log", "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
+    log = gitrun.read(gitrun.run, commits, cwd, f"cannot list {BASE}..HEAD")
     for entry in filter(str.strip, log.split("\x01")):
         sha, _, message = entry.strip().partition("\x00")
         merge = len(git(["rev-list", "--parents", "-n1", sha], cwd).stdout.split()) > 2
         for problem in rules.problems(message, merge):
             found.append(f"commit {sha[:7]}: {problem}")
-    diff = gitrun.run(["diff", f"{BASE}...HEAD"], cwd).stdout
+    diff = gitrun.read(gitrun.run, ["diff", f"{BASE}...HEAD"], cwd, f"cannot diff {BASE}...HEAD")
     for line in gitrun.lines(diff):
         if line.startswith("+") and not line.startswith("+++") and EM_DASH in line:
             found.append(f"em-dash in an added line: {line[1:80].strip()!r}")
@@ -297,7 +298,13 @@ def main(argv=None):
         )
         return 4
     found, branch = check_tree(args.cwd)
-    found += check_commits(args.cwd, commit_rules())
+    try:
+        found += check_commits(args.cwd, commit_rules())
+    except gitrun.GitError as err:
+        if not found:
+            print(f"pre-pr-check: {err}", file=sys.stderr)
+            return 4
+        found.append(str(err))
     found += check_body(body, branch)
     if args.test and not found:
         reused, detail = suite_proof(args.cwd, args.pythons)

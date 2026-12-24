@@ -167,6 +167,27 @@ class Tree(TicketWorktree):
         _, err = self.takeoff()
         self.assertEqual(err.count("em-dash in an added line"), len(NOT_NEWLINES), err)
 
+    def test_a_failed_git_read_is_exit_4_not_clean(self):
+        real = check.gitrun.run
+        for read in ("log", "diff"):
+
+            def broken(args, cwd=None, *, failing=read, **kwargs):
+                if args[0] == failing:
+                    return subprocess.CompletedProcess(args, 128, "", "fatal: broken\nhint: x\n")
+                return real(args, cwd, **kwargs)
+
+            with self.subTest(read=read), mock.patch.object(check.gitrun, "run", broken):
+                code, err = self.takeoff()
+                self.assertEqual(code, 4, err)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertIn("fatal: broken hint: x", err)
+
+    def test_an_unresolved_base_still_names_its_fix(self):
+        with mock.patch.object(check, "BASE", "origin/none"):
+            code, err = self.takeoff()
+        self.assertEqual(code, 1, err)
+        self.assertIn("origin/none does not resolve: git fetch origin", err)
+
     def test_a_missing_body_is_a_usage_error(self):
         self.body.unlink()
         self.assertEqual(self.takeoff()[0], 4)
