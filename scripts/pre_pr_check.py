@@ -34,12 +34,12 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import checkstamp, gitrun, lane, rangescan, shipgate
+from korapy import checkstamp, diffscope, gitrun, lane, rangescan, shipgate
 
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
 BASE = rangescan.BASE
-BASE_NAME = BASE.removeprefix("refs/remotes/")
+BASE_NAME = diffscope.base_name(BASE)
 BRANCH_RE = re.compile(r"^[a-z]+/(\d+)-[\w.-]+$")
 LINK_RE = re.compile(r"\b(?:closes|fixes|resolves|refs)\s+#(\d+)\b", re.IGNORECASE)
 CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
@@ -48,7 +48,7 @@ EM_DASH = "—"
 
 
 def git(args, cwd):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return gitrun.run(args, cwd)
 
 
 def commit_rules():
@@ -67,7 +67,7 @@ def check_tree(cwd):
     if f"{os.sep}.worktrees{os.sep}" not in top + os.sep:
         found.append(
             f"{top} is not a worktree under .worktrees/: "
-            "git worktree add .worktrees/<n>-<slug> -b <type>/<n>-<slug> origin/master"
+            f"git worktree add .worktrees/<n>-<slug> -b <type>/<n>-<slug> {BASE_NAME}"
         )
     branch = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd).stdout.strip()
     if not BRANCH_RE.match(branch):
@@ -85,7 +85,7 @@ def check_tree(cwd):
 
 def check_commits(cwd, rules):
     found = []
-    listing = ["log", "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
+    listing = [*gitrun.LOG, "--format=%H%x00%B%x01", f"{BASE}..HEAD"]
     log = gitrun.read(gitrun.run, listing, cwd, f"cannot list {BASE}..HEAD")
     for entry in filter(str.strip, log.split("\x01")):
         sha, _, message = entry.strip().partition("\x00")

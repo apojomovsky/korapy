@@ -741,6 +741,42 @@ class TakeoffCase(unittest.TestCase):
             ),
         )
 
+    def test_a_replace_ref_hides_no_em_dash_and_no_term(self):
+        self.write_ops(
+            "[[repo]]\n"
+            f'name = "{REPO}"\n'
+            f'clone.path = "{self.main}"\n'
+            f'clone.default_branch = "{MAIN}"\n'
+            "[private]\n"
+            'terms = ["example-term"]\n'
+        )
+        self.write("notes.txt", "example-term \u2014 two\n", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("feat(thing): add notes", cwd=self.work)
+        self.git("replace", "HEAD", self.head, cwd=self.work)
+        result = self.gate()
+        self.assertEqual(self.status(result, "em-dash"), "fail")
+        self.assertEqual(self.status(result, "leak"), "fail")
+
+    def test_the_output_encoding_hides_no_message(self):
+        self.write_ops(
+            "[[repo]]\n"
+            f'name = "{REPO}"\n'
+            f'clone.path = "{self.main}"\n'
+            f'clone.default_branch = "{MAIN}"\n'
+            "[private]\n"
+            'terms = ["example-term"]\n'
+        )
+        self.write("notes.txt", "notes\n", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("feat(thing): add example-term", cwd=self.work)
+        for encoding in ("UTF-16", "IBM037"):
+            self.git("config", "i18n.logOutputEncoding", encoding, cwd=self.work)
+            with self.subTest(encoding=encoding):
+                result = self.gate()
+                self.assertEqual(self.status(result, "leak"), "fail")
+                self.assertEqual(self.status(result, "commits"), "ok")
+
     def test_leak_term_errors_are_usage_errors(self):
         with mock.patch.object(
             leakcli,

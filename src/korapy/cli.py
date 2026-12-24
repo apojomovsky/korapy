@@ -249,8 +249,8 @@ def cmd_prose(args: argparse.Namespace) -> int:
     from korapy import diffscope, prose
 
     cwd = os.getcwd()
-    base = diffscope.default_base(args.base)
     try:
+        base = diffscope.default_base(args.base, cwd=cwd, error=diffscope.DiffError)
         if args.verify:
             found = prose.verify(base, cwd=cwd)
             print(prose.render_violations(found))

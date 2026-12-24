@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import diffscope, prose
+from korapy import addedlines, budget, diffscope, gitrun, prose
 
 LONG_BLOCK = "\n".join(f"// reason line {n}" for n in range(12))
 C_SOURCE = LONG_BLOCK + "\nint value(void)\n{\n    return 1;\n}\n"
@@ -244,6 +244,69 @@ class RealRepoTest(unittest.TestCase):
         blocks = prose.extract("master", cwd=self.repo)
         self.assertEqual([b.path for b in blocks], ["added.c"])
 
+    def test_the_users_diff_config_hides_no_file(self):
+        self.write("added.py", "x = 1\n# a \u2014 b\n")
+        self.git("add", "-A")
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
+        self.commit("add")
+        added = [diffscope.Change(path, None, False) for path in ("added.py", "module")]
+        for key, value in (
+            ("diff.relative", "false"),
+            ("diff.relative", "true"),
+            ("diff.ignoreSubmodules", "all"),
+            ("diff.renames", "false"),
+            ("diff.external", "true"),
+        ):
+            self.git("config", key, value)
+            for cwd in (self.repo, os.path.join(self.repo, "docs")):
+                with self.subTest(key=key, value=value, cwd=os.path.basename(cwd)):
+                    self.assertEqual(diffscope.changes("master", gitrun.run, cwd=cwd), added)
+                    (found,) = prose.verify("master", cwd=cwd)
+                    self.assertEqual((found.path, found.start), ("added.py", 2))
+            self.git("config", "--unset", key)
+
+    def test_a_submodule_prints_the_same_diff_whatever_the_config(self):
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
+        self.commit("add")
+        args = [*addedlines.DIFF_ARGV, "master...HEAD", "--"]
+        for value in ("short", "log", "diff"):
+            self.git("config", "diff.submodule", value)
+            with self.subTest(value=value):
+                diff = gitrun.run(args, self.repo).stdout
+                (added,) = addedlines.added_lines(diff)
+                self.assertEqual(added.text, f"Subproject commit {'1' * 40}")
+
+    def test_the_users_diff_config_changes_no_review_budget(self):
+        self.move(edit=C_SOURCE + "int y;\n")
+        self.write("added.py", "x = 1\n")
+        self.git("add", "-A")
+        self.commit("add")
+        for key, value in (("diff.relative", "true"), ("diff.renames", "false")):
+            self.git("config", key, value)
+            with self.subTest(key=key):
+                docs = os.path.join(self.repo, "docs")
+                self.assertEqual(budget.changed_lines("master", cwd=docs), 2)
+            self.git("config", "--unset", key)
+
+    def test_an_edited_move_is_linted_from_a_subdirectory(self):
+        self.move(edit=C_SOURCE + "// a \u2014 b\n")
+        (found,) = prose.verify("master", cwd=os.path.join(self.repo, "docs"))
+        self.assertEqual(found.path, "new/a.c")
+
+    def test_a_replace_ref_or_a_tag_hides_no_comment(self):
+        self.write("clean.py", "x = 1\n")
+        self.git("add", "-A")
+        self.commit("clean")
+        self.git("tag", "clean")
+        self.git("reset", "-q", "--hard", "master")
+        self.write("added.py", "# a \u2014 b\n")
+        self.git("add", "-A")
+        self.commit("add")
+        self.git("replace", "HEAD", "clean")
+        self.git("tag", "master", "HEAD")
+        base = diffscope.default_base("master", {}, cwd=self.repo)
+        self.assertEqual([v.path for v in prose.verify(base, cwd=self.repo)], ["added.py"])
+
     def test_the_vendored_pattern_is_shared(self):
         self.assertIs(prose._EXCLUDED, diffscope.EXCLUDED)
         for path in (
@@ -325,10 +388,47 @@ class UnderAHookTest(RealRepoTest):
 
 class DefaultBaseTest(unittest.TestCase):
     def test_flag_then_env_then_the_default(self):
-        self.assertEqual(diffscope.default_base("main", {"BASE_REF": "x"}), "main")
-        self.assertEqual(diffscope.default_base(None, {"BASE_REF": "x"}), "x")
-        self.assertEqual(diffscope.default_base(None, {"BASE_REF": ""}), "origin/master")
-        self.assertEqual(diffscope.default_base(None, {}), "origin/master")
+        for given, env, base in (
+            ("main", {"BASE_REF": "x"}, "main"),
+            (None, {"BASE_REF": "x"}, "x"),
+            (None, {"BASE_REF": ""}, "refs/remotes/origin/master"),
+            (None, {}, "refs/remotes/origin/master"),
+        ):
+            with self.subTest(given=given, env=env):
+                self.assertEqual(self.resolve(given, env), base)
+
+    @staticmethod
+    def resolve(given, env=None, refs=()):
+        """`default_base` in a repository that has just `refs`."""
+
+        def git(args, cwd):
+            return mock.Mock(returncode=0 if args[-1] in refs else 1)
+
+        return diffscope.default_base(given, env or {}, git=git)
+
+    def test_a_short_name_becomes_the_branch_the_remote_one_first(self):
+        remote, local = "refs/remotes/origin/main", "refs/heads/origin/main"
+        for given, refs, base in (
+            ("origin/main", (remote, local), remote),
+            ("origin/main", (local,), local),
+            ("origin/main~2^", (remote,), f"{remote}~2^"),
+            ("origin", ("refs/remotes/origin/HEAD",), "refs/remotes/origin/HEAD"),
+            ("main@{1}", ("refs/heads/main",), "main@{1}"),
+            (remote, (remote,), remote),
+            ("^main", ("refs/heads/main",), "^main"),
+        ):
+            with self.subTest(given=given, refs=refs):
+                self.assertEqual(self.resolve(given, refs=refs), base)
+
+    def test_a_message_shows_the_short_name(self):
+        for base, name in (
+            (diffscope.BASE, "origin/master"),
+            ("refs/heads/main~1", "main~1"),
+            ("refs/tags/v1", "refs/tags/v1"),
+            ("abc1234", "abc1234"),
+        ):
+            self.assertEqual(diffscope.base_name(base), name)
+        self.assertIn("default origin/master or", diffscope.BASE_HELP)
 
     def test_no_other_module_reads_base_ref(self):
         src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")

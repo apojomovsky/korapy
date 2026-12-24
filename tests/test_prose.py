@@ -499,6 +499,10 @@ from korapy import addedlines, cli
 from tests.test_gitrun import CANNOT_RUN, NOT_NEWLINES, stub_git
 from tests.test_hooks import clean_env
 
+#: The answers to what the verb asks besides diffs: no branch has the base's
+#: name, and the working directory is the top of the checkout.
+LOOKUPS = {"show-ref": (1, b"", b""), "rev-parse": b""}
+
 
 class RenderTest(unittest.TestCase):
     def test_block_listing_shows_location_id_and_text(self):
@@ -552,6 +556,8 @@ class ProseGitTest(unittest.TestCase):
 
     def run_cli(self, *flags, listing=LISTING, diff=DIFF, lines=("x = 1",)):
         def answer(args):
+            if args[0] != "diff":
+                return LOOKUPS[args[0]]
             return listing if "--name-status" in args else diff
 
         out, err = io.StringIO(), io.StringIO()
@@ -580,6 +586,8 @@ class ProseGitTest(unittest.TestCase):
 
     def test_a_failed_blob_diff_falls_back_to_the_range_diff(self):
         def answer(args):
+            if args[0] != "diff":
+                return LOOKUPS[args[0]]
             if "--name-status" in args:
                 return b"R090\0b.py\0a.py\0"
             if "main:b.py" in args:
@@ -604,10 +612,10 @@ class ProseGitTest(unittest.TestCase):
         with stub_git(answer), mock.patch.object(prose, "_read_lines", return_value=("x = 1",)):
             prose.extract("main")
         self.assertEqual(
-            calls[1:],
+            [call for call in calls[1:] if call[0] == "diff"],
             [
                 (*addedlines.DIFF_ARGV, "-U0", "main:b.py", "HEAD:a.py"),
-                (*addedlines.DIFF_ARGV, "-M", "-U0", "main...HEAD", "--", "b.py", "a.py"),
+                (*addedlines.DIFF_ARGV, "-U0", "main...HEAD", "--", "b.py", "a.py"),
             ],
         )
 

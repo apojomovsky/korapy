@@ -31,6 +31,9 @@
 set -uo pipefail
 unset "${!GIT_@}" 2>/dev/null || true
 
+# A local `git replace` ref must not show other commits than the push sends.
+git() { command git --no-replace-objects "$@"; }
+
 # Every pushed ref line, saved to a file: stdin arrives once and the
 # guard loop consumes it, so this copy is what any re-read uses
 # instead of the consumed stdin.

@@ -72,13 +72,13 @@ FAILURES = (
 def stub_git(answer):
     """Patch `subprocess.run` with a git whose output is bytes.
 
-    `answer(args)` returns stdout bytes or a `(code, stdout, stderr)` triple,
+    `answer(args)` gets the subcommand and what follows, and returns stdout bytes or a `(code, stdout, stderr)` triple,
     or an exception to raise. A caller that asks `subprocess.run` for text gets
     what a host gives it: decoded by its rule, every CR turned into a newline.
     """
 
     def fake(cmd, **kwargs):
-        got = answer(cmd[1:])
+        got = answer([arg for arg in cmd[1:] if arg != gitrun.REAL_OBJECTS])
         if isinstance(got, BaseException):
             raise got
         code, out, err = got if isinstance(got, tuple) else (0, got, b"")
@@ -100,7 +100,7 @@ class GitRunTest(unittest.TestCase):
                 proc = seam(["log", "-1"], "/work")
         self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (128, "", "fatal"))
         run.assert_called_once_with(
-            ["git", "log", "-1"],
+            ["git", "--no-replace-objects", "log", "-1"],
             cwd="/work",
             capture_output=True,
             env=SCRUBBED,

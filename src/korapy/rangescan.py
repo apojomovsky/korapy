@@ -16,9 +16,8 @@ import sys
 
 from korapy import addedlines, diffscope, gitenv, gitrun, staged
 
-#: The branch every range starts from: what it holds is already public. The
-#: full name, because a local tag called `origin/master` wins over the short one.
-BASE = "refs/remotes/origin/master"
+#: The branch every range starts from.
+BASE = diffscope.BASE
 
 #: What to do about a finding, for the end of a report.
 HINT = (
@@ -30,20 +29,11 @@ HINT = (
 NET_HINT = "the branch still holds a line or path that its base does not: remove it in a new commit"
 
 
-def _real(git):
-    """`git` reading the real objects: a `git replace` ref would show others."""
-    return lambda args, cwd: git(["--no-replace-objects", *args], cwd)
-
-
-def _read(git, args, cwd, failing):
-    return gitrun.read(_real(git), args, cwd, failing)
-
-
 def _diff(git, revisions, cwd, failing):
     """The findings in the lines and the paths the diff of `revisions` adds."""
     args = [*addedlines.DIFF_ARGV, "-U0", *revisions, "--"]
-    found = staged.scan_diff(_read(git, args, cwd, failing))
-    paths = diffscope.added_paths(revisions, _real(git), cwd, failing, gitrun.GitError)
+    found = staged.scan_diff(gitrun.read(git, args, cwd, failing))
+    paths = diffscope.added_paths(revisions, git, cwd, failing, gitrun.GitError)
     return found + staged.scan_paths(paths)
 
 
@@ -55,7 +45,7 @@ def _added_by(sha, parents, cwd, git):
     """
     if not parents:
         empty = ["hash-object", "-t", "tree", "/dev/null"]
-        parents = [_read(git, empty, cwd, "cannot name the empty tree").strip()]
+        parents = [gitrun.read(git, empty, cwd, "cannot name the empty tree").strip()]
     found = None
     for parent in parents:
         hits = _diff(git, [parent, sha], cwd, f"cannot diff commit {sha[:7]}")
@@ -70,7 +60,7 @@ def scan(tips, bases, cwd, *, git):
     if not tips:
         return []
     revisions = [f"{tip}^{{commit}}" for tip in tips] + [f"^{base}" for base in bases]
-    listed = _read(
+    listed = gitrun.read(
         git,
         ["rev-list", "--reverse", "--topo-order", "--parents", *revisions, "--"],
         cwd,

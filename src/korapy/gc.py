@@ -397,7 +397,11 @@ def _registered_row(repo, base, path, branch, categories, run):
             path, branch, category, False, f"{outside} unpushed commit(s) outside the base"
         )
     return RegisteredRow(
-        path, branch, category, True, f"branch {category}, clean, nothing outside {base}"
+        path,
+        branch,
+        category,
+        True,
+        f"branch {category}, clean, nothing outside {diffscope.base_name(base)}",
     )
 
 
@@ -442,7 +446,7 @@ def _dangling_row(repo, base, path, run):
                 return DanglingRow(path, False, "cannot count commits outside the base")
             if refs_outside:
                 return DanglingRow(path, False, "holds commits outside the base")
-            return DanglingRow(path, True, f"clean, nothing outside {base}")
+            return DanglingRow(path, True, f"clean, nothing outside {diffscope.base_name(base)}")
         return DanglingRow(path, False, "cannot resolve HEAD")
     gitfile = os.path.join(path, ".git")
     if entries == [".git"] and os.path.isfile(gitfile) and not os.path.islink(gitfile):
@@ -580,7 +584,7 @@ def plan(
 
     `pr_index` (the forge seam) and `root` (the `git.worktrees`
     setting value, resolved to a real path through `korapy.worktrees`)
-    are required. `base` defaults to `diffscope.default_base()`: no
+    are required. `base` goes through `diffscope.default_base`: no
     second base resolver lives here. `managed` holds hygiene-managed
     realpaths: rows at or below one are kept with a hygiene reason
     (the `disk` plan hides the same roots), so the two plans never
@@ -592,8 +596,8 @@ def plan(
     lists the cache root (defaults to `os.listdir`). Tests inject
     fakes at every seam.
     """
-    base = base or diffscope.default_base()
     main = clone_root(repo, run)
+    base = diffscope.default_base(base, git=run, cwd=main)
     real_root = worktrees.root(main, root)
     managed_roots = tuple(managed)
     audits = audit_branches(main, base, pr_index=pr_index, run=run)
@@ -682,7 +686,7 @@ def format_plan(plan):
         lines.append(f"note: {plan.forge_note}")
     if not plan.base_ok:
         lines.append(
-            f"note: base ref {plan.base} does not resolve here: landed and superseded never fire"
+            f"note: base ref {diffscope.base_name(plan.base)} does not resolve here: landed and superseded never fire"
         )
     by_cat: dict[str, list[Audit]] = {}
     for audit in plan.audits:
@@ -739,7 +743,7 @@ def plan_dict(plan):
     """The machine-readable plan."""
     return {
         "repo": plan.repo,
-        "base": plan.base,
+        "base": diffscope.base_name(plan.base),
         "base_ok": plan.base_ok,
         "root": plan.root,
         "forge_note": plan.forge_note,
