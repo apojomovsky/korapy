@@ -1771,15 +1771,11 @@ class LaunchTest(OpsCase):
         self.assertIn("run the tests", out.getvalue())
 
         self.assertEqual(
-            launch.stop(
-                self.target("lib"), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn
-            ),
+            launch.stop(self.target("lib"), 5, stop_fn=self.system.stop_fn),
             ["korapy-agent-lib-5-r1"],
         )
         self.assertEqual(
-            launch.stop(
-                self.target("lib"), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn
-            ),
+            launch.stop(self.target("lib"), 5, stop_fn=self.system.stop_fn),
             [],
         )
 
@@ -1828,9 +1824,7 @@ class LaunchTest(OpsCase):
         self.assertIn("run the tests", out.getvalue())
 
         self.assertEqual(
-            launch.stop(
-                self.target("lib"), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn
-            ),
+            launch.stop(self.target("lib"), 5, stop_fn=self.system.stop_fn),
             ["korapy-agent-lib-5-r1"],
         )
 
@@ -1980,9 +1974,7 @@ class LaunchTest(OpsCase):
         self.assertEqual(units.started_units(self.leaf("lib", 5)), ["korapy-agent-lib-5"])
         self.assertEqual(units.started_units(self.leaf("my-repo", 5)), ["korapy-agent-my-repo-5"])
         self.assertEqual(
-            launch.stop(
-                self.target("lib"), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn
-            ),
+            launch.stop(self.target("lib"), 5, stop_fn=self.system.stop_fn),
             ["korapy-agent-lib-5"],
         )
         self.assertEqual(self.system.units["korapy-agent-my-repo-5"], "active")
@@ -2965,16 +2957,14 @@ class HoldResumeTest(OpsCase):
 class StopTest(OpsCase):
     def test_stop_with_nothing_running_stops_nothing(self):
         self.assertEqual(
-            launch.stop(self.target(), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn),
+            launch.stop(self.target(), 5, stop_fn=self.system.stop_fn),
             [],
         )
         self.assertEqual(self.system.stopped, [])
 
-    def test_stop_requires_both_seams(self):
+    def test_stop_requires_the_stop_seam(self):
         with self.assertRaises(TypeError):
-            launch.stop(self.target(), 5, list_fn=self.system.list_fn)  # ty: ignore[missing-argument]
-        with self.assertRaises(TypeError):
-            launch.stop(self.target(), 5, stop_fn=self.system.stop_fn)  # ty: ignore[missing-argument]
+            launch.stop(self.target(), 5)  # ty: ignore[missing-argument]
 
 
 class CliTest(OpsCase):
@@ -3610,28 +3600,17 @@ class StopUnprovenTest(OpsCase):
         self.system.units[worker_unit] = "active"
         return worker_unit, reviewer_unit
 
-    def test_stop_reads_the_live_listing_once(self):
+    def test_stop_reads_the_live_units_once(self):
         tgt = self.target("lib")
         worker_unit, reviewer_unit = self.start_two_roles()
-        calls = []
-
-        def counting(prefix):
-            calls.append(prefix)
-            return self.system.list_fn(prefix)
-
-        stopped = launch.stop(tgt, 5, list_fn=counting, stop_fn=self.system.stop_fn)
+        with mock.patch.object(units, "tree_table", wraps=self.system.tree_table) as table:
+            stopped = launch.stop(tgt, 5, stop_fn=self.system.stop_fn)
         self.assertEqual(sorted(stopped), sorted([worker_unit, reviewer_unit]))
-        self.assertEqual(calls, [tgt.prefix])
+        self.assertEqual(table.call_count, 1)
 
     def test_stop_lets_an_unreachable_through_unwrapped(self):
         tgt = self.target("lib")
         self.start_two_roles()
-        calls = []
-
-        def counting(prefix):
-            calls.append(prefix)
-            return self.system.list_fn(prefix)
-
         seen = []
 
         def flaky_stop(unit):
@@ -3641,10 +3620,9 @@ class StopUnprovenTest(OpsCase):
             self.system.stop_fn(unit)
 
         with self.assertRaises(units.Unreachable) as ctx:
-            launch.stop(tgt, 5, list_fn=counting, stop_fn=flaky_stop)
+            launch.stop(tgt, 5, stop_fn=flaky_stop)
         self.assertIs(type(ctx.exception), units.Unreachable)
         self.assertEqual(ctx.exception.exit_code, 3)
-        self.assertEqual(calls, [tgt.prefix])
 
     def test_unproven_reads_the_live_listing_once(self):
         tgt = self.target("lib")
@@ -3770,16 +3748,12 @@ class RoleSessionIsolationTest(OpsCase):
     def test_stop_finds_the_live_unit_whichever_role_holds_it(self):
         worker_unit, _ = self.start("worker")
         self.assertEqual(
-            launch.stop(
-                self.target("lib"), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn
-            ),
+            launch.stop(self.target("lib"), 5, stop_fn=self.system.stop_fn),
             [worker_unit],
         )
         reviewer_unit, _ = self.start("reviewer")
         self.assertEqual(
-            launch.stop(
-                self.target("lib"), 5, list_fn=self.system.list_fn, stop_fn=self.system.stop_fn
-            ),
+            launch.stop(self.target("lib"), 5, stop_fn=self.system.stop_fn),
             [reviewer_unit],
         )
 

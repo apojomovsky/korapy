@@ -18,7 +18,8 @@ A launch or resume writes nothing into the ticket's session until its
 second admission has passed, under the same spawn lock as the start. A
 launch that loses the race leaves the live agent's session as it was.
 
-Stop ends only the ticket's live units its session log proves it started.
+Stop ends only the ticket's live units its session log proves it started,
+whatever prefix their names carry.
 A live unit the log does not prove ours is left running and named (see
 `unproven`); the CLI exits 2 for it, and 1 when no unit of the ticket
 is live at all.
@@ -687,7 +688,8 @@ def unproven(tgt, number, *, list_fn):
     so every live unit reads unproven, and the listing still runs, so
     an unreachable manager still fails closed. `stop` leaves these
     running; the CLI reports them. Every leaf filters one shared live
-    snapshot: re-listing per leaf could mix views of the manager.
+    snapshot: re-listing per leaf could mix views of the manager. A live
+    unit the logs name but `_is_own` rejects counts too.
     """
     leaves = _leaves(tgt, number)
     if not leaves:
@@ -707,7 +709,7 @@ def unproven(tgt, number, *, list_fn):
         ):
             if name not in logged and name not in seen:
                 seen.append(name)
-    return seen
+    return seen + _live_logged(tgt, number, logged)[1]
 
 
 def _logged_from_leaves(leaves):
@@ -747,6 +749,61 @@ def _unit_trees(tgt, logged, *, registered=None):
 def _unit_alive(trees, unit):
     """True or False as the manager answered for `unit`, None when it did not (pure)."""
     return ((trees or {}).get(unit) or {}).get("alive")
+
+
+def _is_own(unit, repo, number, *, prefix, project, entry, others):
+    """Whether a unit the ticket's session logs name is this target's to stop (pure).
+
+    The logs prove korapy started it, but projects that share a
+    repository name share the ticket's session dir. A unit under the
+    current `prefix` is ours. Under any other prefix its registry
+    `entry` decides: it must hold this ticket, and the project it
+    records must be `project` (ours, "" when the root is unregistered).
+    With no project recorded, a unit under a prefix in `others`, the
+    other registered projects' prefixes, is theirs.
+    """
+    if not units.names_ticket(unit, repo, number):
+        return False
+    if (units.parse_unit(prefix, unit) or ())[:2] == (repo, number):
+        return True
+    held = registry.ticket_of(entry or {})
+    if held is not None:
+        if held != (repo, number):
+            return False
+        if entry["ticket"].get("project"):
+            return entry["ticket"]["project"] == project
+    return not any(units.parse_unit(other, unit) for other in others)
+
+
+def _live_logged(tgt, number, logged):
+    """`(own, foreign)`: the live units of `logged`, split by `_is_own`.
+
+    Liveness is the reading admission refuses with (`_unit_trees`), so
+    `stop` finds every own unit a refusal names. Raises Unreachable
+    (exit 3) when the manager does not answer for one of them.
+    """
+    registered = projects.load_all()
+    trees = _unit_trees(tgt, logged, registered=registered)
+    unread = sorted(unit for unit in logged if _unit_alive(trees, unit) is None)
+    if unread:
+        raise units.Unreachable(f"cannot read whether {', '.join(unread)} is live")
+    ours = projects.for_root(tgt.root, registered)
+    others = [project.unit_prefix for project in registered if project is not ours]
+    own, foreign = [], []
+    for unit in sorted(logged):
+        if not _unit_alive(trees, unit):
+            continue
+        mine = _is_own(
+            unit,
+            tgt.repo,
+            number,
+            prefix=tgt.prefix,
+            project=ours.name if ours is not None else "",
+            entry=registry.entry(unit),
+            others=others,
+        )
+        (own if mine else foreign).append(unit)
+    return own, foreign
 
 
 def _foreign_holder(tgt, number, workdir, *, run):
@@ -1863,12 +1920,13 @@ def resume(
     return unit, workdir, decided.note
 
 
-def stop(tgt, number, *, list_fn, stop_fn):
+def stop(tgt, number, *, stop_fn):
     """Stop every live unit of ticket `number` that a session log proves it started.
 
-    Returns the unit names stopped, possibly none. `list_fn` and `stop_fn`
-    are required; see `units.stop`. Every leaf filters one shared live
-    snapshot. An unreachable manager propagates as `Unreachable`
+    Returns the unit names stopped, possibly none. `stop_fn` is required;
+    see `units.stop`. The logged units are found whatever prefix they
+    carry, and every leaf filters one shared live reading
+    (`_live_logged`). An unreachable manager propagates as `Unreachable`
     (exit 3), never wrapped into a usage error. A stopped unit's
     registry entry is marked done, so the ticket is startable again at
     once; an entry the registry does not know is left alone. Every
@@ -1877,25 +1935,11 @@ def stop(tgt, number, *, list_fn, stop_fn):
     """
     stopped = []
     leaves = _leaves(tgt, number)
-    # One live snapshot shared by every leaf: re-listing per leaf could
-    # mix views of the manager. With no leaves at all the listing never
-    # runs: there is nothing proven to stop.
-    listing = list_fn(tgt.prefix) if leaves else []
-
-    def snapshot(prefix):
-        return listing
-
+    live, _ = _live_logged(tgt, number, _logged_from_leaves(leaves))
     for session in leaves:
         try:
             stopped.extend(
-                units.stop(
-                    tgt.prefix,
-                    tgt.repo,
-                    number,
-                    session_dir=session.path,
-                    list_fn=snapshot,
-                    stop_fn=stop_fn,
-                )
+                units.stop(tgt.repo, number, session_dir=session.path, live=live, stop_fn=stop_fn)
             )
         except units.Unreachable:
             raise

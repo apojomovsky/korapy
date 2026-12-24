@@ -9920,7 +9920,6 @@ def production_stopper(registered, *, mapping=None, git=None):
     real runner.
     """
     runner = syncli.git if git is None else git
-    listings = lambda prefix: units.list_units(prefix, run=units.default_run)
 
     def stop_unit(repo, number):
         name = production_stuck_project(registered, repo, mapping=mapping, git=runner)
@@ -9929,7 +9928,7 @@ def production_stopper(registered, *, mapping=None, git=None):
         entry = next(item for item in registered if item.name == name)
         local = _local_repo(entry.root, repo, git=runner)
         tgt = launch.target(entry.root, local)
-        return launch.stop(tgt, number, list_fn=listings, stop_fn=units.systemctl_stop)
+        return launch.stop(tgt, number, stop_fn=units.systemctl_stop)
 
     return stop_unit
 

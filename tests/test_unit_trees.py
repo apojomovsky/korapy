@@ -19,6 +19,7 @@ from korapy import (
     doctor,
     drive,
     launch,
+    launchcli,
     projects,
     registry,
     repomaps,
@@ -471,6 +472,116 @@ class EarlierPrefix(TreesCase):
         self.assertEqual(self.live_units(), sorted([started, other]))
         self.assertTrue(self.ended(unit))
         self.assertFalse(self.ended(other))
+
+    def stop(self, number=5):
+        """`korapy stop lib NUMBER` over fakes: (exit code, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        seams = self.system.seams()._replace(list_fn=self.listed)
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = launchcli.run_verb(["stop", "lib", str(number), "--root", self.root], seams)
+        return code, out.getvalue(), err.getvalue()
+
+    def log(self, *names, number=5):
+        """Append unit names to the ticket's own session log, each one running."""
+        with open(
+            os.path.join(self.leaf("lib", number), units.UNITS_LOG), "a", encoding="utf-8"
+        ) as handle:
+            handle.write("".join(name + "\n" for name in names))
+        for name in names:
+            self.system.units[name] = "active"
+
+    def assert_left_running(self, unit):
+        code, out, err = self.stop()
+        self.assertEqual(code, 2)
+        self.assertNotIn(unit, out)
+        self.assertIn(f"not stopped: {unit}", err)
+        self.assertNotIn(unit, self.system.stopped)
+        self.assertEqual(self.system.units[unit], "active")
+
+    def test_stop_ends_a_unit_under_an_earlier_prefix(self):
+        # Ticket 2454: whether a setting still names the old prefix or not.
+        for old in (self.OLD, PREFIX):
+            with self.subTest(old=old):
+                unit = self.moved(old)
+                self.assertEqual(self.stop(), (0, f"stopped {unit}\n", ""))
+                self.assertTrue(self.ended(unit))
+                self.assertEqual(self.stop()[0], 1)
+                started = self.start()
+                self.assertEqual(self.live_units(), [started])
+                self.system.finish(started)
+
+    def test_stop_ends_the_units_of_both_prefixes(self):
+        old = self.moved()
+        new = "ops-agent-lib-5-r1"
+        self.log(new)
+        registry.register(new, "omp", ticket=registry.make_ticket("lib", 5, "ops"))
+        code, _out, err = self.stop()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.system.stopped, [old, new])
+        self.assertTrue(self.ended(old) and self.ended(new))
+
+    def test_stop_leaves_a_unit_no_session_log_names(self):
+        unit = self.moved()
+        others = ["old-agent-lib-5-r7", "old-agent-lib-6", "old-agent-my-repo-5"]
+        for other in others:
+            self.system.units[other] = "active"
+        self.assertEqual(self.stop()[0], 0)
+        self.assertEqual(self.system.stopped, [unit])
+        self.assertEqual(self.live_units(), others)
+
+    def test_stop_fails_closed_when_the_manager_does_not_answer(self):
+        unit = self.moved()
+        for answer in (None, {}):
+            with (
+                self.subTest(answer=answer),
+                mock.patch.object(units, "tree_table", return_value=answer),
+            ):
+                self.assertEqual(self.stop()[0], 3)
+                self.assertEqual(self.system.stopped, [])
+                self.assertFalse(self.ended(unit))
+
+    def test_stop_leaves_another_projects_unit_on_the_same_repo_and_number(self):
+        # Two projects that share a repository name share the session dir,
+        # so the log alone does not say whose unit it is.
+        mine = self.moved()
+        self.register("web-agent-", name="web", root=os.path.join(self.tmp, "web"))
+        entry = registry.make_ticket("lib", 5, "web")
+        # Under web's prefix today, and under one web has since dropped.
+        for theirs in ("web-agent-lib-5-r1", "was-web-agent-lib-5-r2"):
+            with self.subTest(theirs=theirs):
+                self.log(theirs)
+                registry.register(theirs, "omp", ticket=entry)
+                self.assert_left_running(theirs)
+                self.assertFalse(self.ended(theirs))
+                self.system.finish(theirs)
+        self.assertEqual(self.system.stopped, [mine])
+
+    def test_stop_reads_the_prefix_when_no_entry_names_the_project(self):
+        self.moved()
+        self.register("web-agent-", name="web", root=os.path.join(self.tmp, "web"))
+        self.log("web-agent-lib-5-r1")
+        self.assert_left_running("web-agent-lib-5-r1")
+
+    def test_stop_ends_its_own_unit_under_a_prefix_another_project_took_over(self):
+        unit = self.moved()
+        self.register(self.OLD, name="web", root=os.path.join(self.tmp, "web"))
+        self.assertEqual(self.stop()[0], 0)
+        self.assertEqual(self.system.stopped, [unit])
+
+    def test_stop_leaves_a_logged_unit_of_another_ticket(self):
+        mine = self.moved()
+        for other in ("old-agent-lib-6", "old-agent-lib-55", "old-agent-my-repo-5"):
+            with self.subTest(other=other):
+                self.log(other)
+                self.assert_left_running(other)
+                self.system.finish(other)
+        # The name could be repo "lib" under a longer prefix; the entry
+        # says it is another repository's.
+        other = "old-agent-my-lib-5"
+        self.log(other)
+        registry.register(other, "omp", ticket=registry.make_ticket("my-lib", 5, "ops"))
+        self.assert_left_running(other)
+        self.assertEqual(self.system.stopped, [mine])
 
 
 class PartialAnswer(unittest.TestCase):

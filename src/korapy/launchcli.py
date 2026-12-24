@@ -431,7 +431,7 @@ def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
 
 def cmd_stop(args, seams: Seams) -> int:
     tgt = _target(args)
-    stopped = launch.stop(tgt, args.number, list_fn=seams.list_fn, stop_fn=seams.stop_fn)
+    stopped = launch.stop(tgt, args.number, stop_fn=seams.stop_fn)
     left = launch.unproven(tgt, args.number, list_fn=seams.list_fn)
     for unit in stopped:
         print(f"stopped {unit}")

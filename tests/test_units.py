@@ -1026,13 +1026,15 @@ class StopTest(Dirs):
     def stop_fn(self, unit):
         self.stopped.append(unit)
 
+    def live(self):
+        return [name for name, active, _ in self.listing if active in units.LIVE_STATES]
+
     def stop(self, repo, number, session=None):
         return units.stop(
-            PREFIX,
             repo,
             number,
             session_dir=session or self.session,
-            list_fn=self.list_fn,
+            live=self.live(),
             stop_fn=self.stop_fn,
         )
 
@@ -1085,11 +1087,10 @@ class StopTest(Dirs):
 
         with self.assertRaises(units.Unreachable) as caught:
             units.stop(
-                PREFIX,
                 "lib",
                 5,
                 session_dir=self.session,
-                list_fn=self.list_fn,
+                live=self.live(),
                 stop_fn=failing,
             )
         self.assertEqual(caught.exception.exit_code, 3)
@@ -1097,18 +1098,14 @@ class StopTest(Dirs):
         self.assertIn("korapy-agent-lib-5-r1", str(caught.exception))
         self.assertEqual(self.stopped, ["korapy-agent-lib-5"])
 
-    def test_bad_arguments_are_refused_before_anything_is_listed(self):
-        def never(_prefix):
-            self.fail("list_fn must not run for bad arguments")
-
+    def test_bad_arguments_are_refused_before_anything_is_stopped(self):
         for repo, number in (("../lib", 5), ("lib.git", 5), ("lib", True), ("lib", "5")):
             with self.subTest(repo=repo, number=number), self.assertRaises(units.UnitsError):
                 units.stop(
-                    PREFIX,
                     repo,
                     number,
                     session_dir=self.session,
-                    list_fn=never,
+                    live=self.live(),
                     stop_fn=self.stop_fn,
                 )
         self.assertEqual(self.stopped, [])
@@ -1116,29 +1113,27 @@ class StopTest(Dirs):
     def test_every_argument_is_required(self):
         full = {
             "session_dir": self.session,
-            "list_fn": self.list_fn,
+            "live": self.live(),
             "stop_fn": self.stop_fn,
         }
         for drop in full:
             kwargs = {k: v for k, v in full.items() if k != drop}
             with self.subTest(missing=drop), self.assertRaises(TypeError):
-                units.stop(PREFIX, "lib", 5, **kwargs)
+                units.stop("lib", 5, **kwargs)
         self.assertEqual(self.stopped, [])
 
-    def test_a_failed_list_stops_nothing(self):
-        def unreachable(prefix):
-            raise units.Unreachable("no bus")
+    def test_a_logged_unit_is_stopped_whatever_prefix_it_carries(self):
+        # "other-agent-lib-5" is live: only this ticket's log makes it ours.
+        self.assertNotIn("other-agent-lib-5", self.stop("lib", 5))
+        self.stopped.clear()
+        session = self.log(["other-agent-lib-5"], name="moved")
+        self.assertEqual(self.stop("lib", 5, session=session), ["other-agent-lib-5"])
 
-        with self.assertRaises(units.Unreachable):
-            units.stop(
-                PREFIX,
-                "lib",
-                5,
-                session_dir=self.session,
-                list_fn=unreachable,
-                stop_fn=self.stop_fn,
-            )
-        self.assertEqual(self.stopped, [])
+    def test_names_ticket_keys_on_the_repo_and_the_number(self):
+        for name in ("any-lib-5", "any-lib-5-r3", "any.x-lib-5"):
+            self.assertTrue(units.names_ticket(name, "lib", 5), name)
+        for name in ("any-lib-55", "any-lib-15", "any-lib-5-r0", "any-my-5", "lib-5", "", None):
+            self.assertFalse(units.names_ticket(name, "lib", 5), name)
 
 
 class SealTest(unittest.TestCase):
@@ -1271,7 +1266,7 @@ class SealTest(unittest.TestCase):
             ("units", "run_step"): ("run",),
             ("units", "list_units"): ("run",),
             ("units", "unit_environments"): ("run",),
-            ("units", "stop"): ("list_fn", "stop_fn"),
+            ("units", "stop"): ("live", "stop_fn"),
             ("heavy", "show_cgroup"): ("run",),
             ("heavy", "stop_scope"): ("run",),
             ("resourcedoctor", "load_slice_actual"): ("run",),
