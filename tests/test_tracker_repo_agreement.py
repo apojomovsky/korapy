@@ -219,6 +219,14 @@ class Unresolvable(unittest.TestCase):
         self.assertIn("owner/name", site.cause or "")
 
 
+#: Mapping reads that take a fallback as their second argument. The
+#: mutating pair counts: `pop` and `setdefault` read the key too.
+DEFAULTING_READS = ("get", "pop", "setdefault")
+
+#: Every method spelling of a mapping read.
+METHOD_READS = (*DEFAULTING_READS, "__getitem__")
+
+
 def _is_tracker_repo_const(node):
     """Whether `node` is the `"tracker.repo"` string constant."""
     return isinstance(node, ast.Constant) and node.value == "tracker.repo"
@@ -232,14 +240,14 @@ def _is_none(node):
 def _node_reads_tracker_repo(node):
     """Whether one node itself reads `tracker.repo` outside the helper.
 
-    Subscripts (`resolved["tracker.repo"]`) and `.get`/`__getitem__`
-    calls carrying the key in key position (positionally as in
-    `resolved.get("tracker.repo")`, or as a `key`-named keyword value
-    as in `resolved.get(key="tracker.repo")`) alike: any of these
+    Subscripts (`resolved["tracker.repo"]`) and `METHOD_READS` calls
+    (`.get`, `.pop`, `.setdefault`, `__getitem__`) carrying the key in
+    key position (positionally as in `resolved.get("tracker.repo")`, or
+    as a `key`-named keyword value as in
+    `resolved.get(key="tracker.repo")`) alike: any of these
     spellings re-introduces a second resolver, including the explicit
-    dunder call (`resolved.__getitem__("tracker.repo")`). Only `.get`
-    and `__getitem__` calls count, so an unrelated call merely
-    mentioning the string (as in `label(mode="tracker.repo")`) still
+    dunder call (`resolved.__getitem__("tracker.repo")`). Only those
+    methods count, so an unrelated call merely mentioning the string (as in `label(mode="tracker.repo")`) still
     passes. Only the first positional argument is the key, so a
     literal sitting in a later slot (as in
     `resolved.get("other", "tracker.repo")`) is a fallback value, not
@@ -253,7 +261,7 @@ def _node_reads_tracker_repo(node):
         return any(_is_tracker_repo_const(part) for part in ast.walk(node.slice))
     if isinstance(node, ast.Call):
         func = node.func
-        if not (isinstance(func, ast.Attribute) and func.attr in ("get", "__getitem__")):
+        if not (isinstance(func, ast.Attribute) and func.attr in METHOD_READS):
             return False
         return (bool(node.args) and _is_tracker_repo_const(node.args[0])) or any(
             keyword.arg == "key" and _is_tracker_repo_const(keyword.value)
@@ -274,8 +282,8 @@ def _operand_reads_tracker_repo(value):
     return any(_node_reads_tracker_repo(child) for child in ast.walk(value))
 
 
-def _is_tracker_repo_get_with_default(node):
-    """Whether `node` is `.get("tracker.repo", fallback)`.
+def _is_tracker_repo_read_with_default(node):
+    """Whether `node` is `.get("tracker.repo", fallback)`, or its `pop`/`setdefault` twin.
 
     The default-argument fallback needs no `or`: the fallback default
     already re-introduces a second resolver, so it is flagged wherever
@@ -291,7 +299,7 @@ def _is_tracker_repo_get_with_default(node):
     if not isinstance(node, ast.Call):
         return False
     func = node.func
-    if not (isinstance(func, ast.Attribute) and func.attr == "get"):
+    if not (isinstance(func, ast.Attribute) and func.attr in DEFAULTING_READS):
         return False
     if node.args:
         if not _is_tracker_repo_const(node.args[0]):
@@ -326,11 +334,11 @@ def _or_offenders(tree, name):
 
 
 def _default_offenders(tree, name):
-    """`["{name}:{lineno}"]` for every `.get("tracker.repo", fallback)`."""
+    """`["{name}:{lineno}"]` for every defaulting read with a fallback."""
     return [
         f"{name}:{node.lineno}"
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and _is_tracker_repo_get_with_default(node)
+        if isinstance(node, ast.Call) and _is_tracker_repo_read_with_default(node)
     ]
 
 
@@ -365,15 +373,8 @@ def _scan_offenders(root):
     fallback in the other branch (as in `if resolved.get("tracker.repo")`
     selecting one assignment in the body and another in the `else`) is
     not flagged. Tracking branch-to-assignment flow is a new design, so
-    only expression-level fallbacks (`or`, `.get` defaults, ternaries)
+    only expression-level fallbacks (`or`, read defaults, ternaries)
     are covered.
-
-    Will-not-cover: mutating reads in any fallback position (as in
-    `resolved.pop("tracker.repo", name) or other`, a standalone
-    `resolved.pop("tracker.repo", name)`, or
-    `x if resolved.pop("tracker.repo") else fallback`) are not flagged.
-    Only `.get` and `__getitem__` reads count, so a mutating fallback
-    passes the gate silently.
 
     One line overlapping two spellings (a `.get` default inside an `or`
     or a ternary) reports once: the gate checks emptiness, and the scan
@@ -602,34 +603,49 @@ class ResolverGuard(unittest.TestCase):
         self.assertEqual(_default_offenders(tree, "snippet"), [])
         self.assertEqual(_or_offenders(tree, "snippet"), [])
 
-    def test_or_with_mutating_read_is_will_not_cover(self):
-        for snippet in (
-            'repo = resolved.pop("tracker.repo", name) or other\n',
-            'repo = resolved.setdefault("tracker.repo", name) or other\n',
-        ):
-            tree = ast.parse(snippet)
-            self.assertEqual(_or_offenders(tree, "snippet"), [])
-            self.assertEqual(_default_offenders(tree, "snippet"), [])
+    def test_or_with_mutating_read_is_flagged(self):
+        for method in ("pop", "setdefault"):
+            for call in (
+                f'resolved.{method}("tracker.repo")',
+                f'resolved.{method}(key="tracker.repo")',
+                f'label(resolved.{method}("tracker.repo"))',
+            ):
+                with self.subTest(call=call):
+                    tree = ast.parse(f"repo = {call} or other\n")
+                    self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
 
-    def test_get_default_with_mutating_read_is_will_not_cover(self):
-        for snippet in (
-            'repo = resolved.pop("tracker.repo", name)\n',
-            'repo = resolved.setdefault("tracker.repo", name)\n',
-        ):
-            tree = ast.parse(snippet)
-            self.assertEqual(_default_offenders(tree, "snippet"), [])
-            self.assertEqual(_or_offenders(tree, "snippet"), [])
-            self.assertEqual(_ternary_offenders(tree, "snippet"), [])
+    def test_mutating_read_with_default_is_flagged(self):
+        for method in ("pop", "setdefault"):
+            for args in ('"tracker.repo", name', 'key="tracker.repo", default=name'):
+                with self.subTest(method=method, args=args):
+                    tree = ast.parse(f"repo = resolved.{method}({args})\n")
+                    self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
 
-    def test_ternary_with_mutating_read_is_will_not_cover(self):
-        for snippet in (
-            'repo = x if resolved.pop("tracker.repo") else fallback\n',
-            'repo = x if resolved.setdefault("tracker.repo") else fallback\n',
-        ):
-            tree = ast.parse(snippet)
-            self.assertEqual(_ternary_offenders(tree, "snippet"), [])
-            self.assertEqual(_or_offenders(tree, "snippet"), [])
-            self.assertEqual(_default_offenders(tree, "snippet"), [])
+    def test_ternary_with_mutating_read_is_flagged(self):
+        for method in ("pop", "setdefault"):
+            call = f'resolved.{method}("tracker.repo")'
+            for line in (
+                f"repo = x if {call} else fallback\n",
+                f"repo = {call} if cond else fallback\n",
+                f"repo = fallback if cond else {call}\n",
+            ):
+                with self.subTest(line=line):
+                    tree = ast.parse(line)
+                    self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
+
+    def test_mutating_read_without_a_tracker_repo_fallback_passes(self):
+        for method in ("pop", "setdefault"):
+            for line in (
+                f'repo = resolved.{method}("tracker.repo")\n',
+                f'repo = resolved.{method}("tracker.repo", None)\n',
+                f'repo = resolved.{method}("other", name) or fallback\n',
+                f'repo = resolved.{method}("other", "tracker.repo") or fallback\n',
+            ):
+                with self.subTest(line=line):
+                    tree = ast.parse(line)
+                    self.assertEqual(_or_offenders(tree, "snippet"), [])
+                    self.assertEqual(_default_offenders(tree, "snippet"), [])
+                    self.assertEqual(_ternary_offenders(tree, "snippet"), [])
 
     def test_plain_reads_without_a_fallback_pass(self):
         tree = ast.parse(

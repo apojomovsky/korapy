@@ -79,110 +79,112 @@ REPOMAPS_NAMES = (
 )
 
 
-def module_imports_drive(name):
-    """Line numbers where module `name` imports `korapy.drive` itself."""
-    tree = ast.parse((SRC / f"{name}.py").read_text(encoding="utf-8"))
-    hits = []
+def _module_imports(tree, module):
+    """`(line, bound names)` of every import of `korapy.<module>` in `tree`.
+
+    The one walk every guard here shares, so they agree on what imports
+    the module: `import korapy.module`, `from korapy import module` and
+    `from korapy.module import name`, plus the relative twins of the
+    last two (`from . import module`, `from .module import name`).
+    A relative import reads as rooted at `korapy` at any depth.
+    """
+    imports = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if node.module == "korapy.drive":
-                hits.append(node.lineno)
-            elif node.module == "korapy":
-                hits.extend(node.lineno for alias in node.names if alias.name == "drive")
-        elif isinstance(node, ast.Import):
-            hits.extend(node.lineno for alias in node.names if alias.name == "korapy.drive")
-    return hits
+        if isinstance(node, ast.Import):
+            aliases = [alias for alias in node.names if alias.name == f"korapy.{module}"]
+        elif isinstance(node, ast.ImportFrom):
+            source = node.module or ""
+            if node.level:
+                source = f"korapy.{source}" if source else "korapy"
+            if source == f"korapy.{module}":
+                imports.append((node.lineno, {module}))
+                continue
+            aliases = [a for a in node.names if source == "korapy" and a.name == module]
+        else:
+            continue
+        if aliases:
+            imports.append((node.lineno, {alias.asname or module for alias in aliases}))
+    return imports
 
 
-def private_syncli_uses(path):
-    """Line numbers where file `path` reaches a private `syncli._` name.
+def drive_imports(path):
+    """Line numbers where file `path` imports `korapy.drive` itself."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [line for line, _ in _module_imports(tree, "drive")]
 
-    Covers the `syncli._attr` attribute form (through any import alias),
-    `from ...syncli import _name` from-imports, and `getattr(syncli, "_name")`
-    with a literal name.
+
+def _private_uses(path, module):
+    """Line numbers where file `path` reaches a private `korapy.<module>` name.
+
+    Covers the attribute form (`module._attr`, through any import alias
+    or the dotted `korapy.module._attr`), `from ...module import _name`
+    from-imports, and `getattr` on the module. A `getattr` passes only
+    with a literal public name: a computed, starred or keyword name
+    could be private and the walk cannot tell, so it is flagged.
     """
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    synclis = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "korapy":
-            synclis.update(
-                alias.asname or alias.name for alias in node.names if alias.name == "syncli"
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module == "korapy.syncli":
-            synclis.add("syncli")
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "korapy.syncli":
-                    synclis.add(alias.asname or "syncli")
+    names = set()
+    for _, bound in _module_imports(tree, module):
+        names |= bound
+
+    def is_module(node):
+        if isinstance(node, ast.Name):
+            return node.id in names
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == module
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "korapy"
+        )
+
     hits = []
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in synclis
-            and node.attr.startswith("_")
-        ):
-            hits.append(node.lineno)
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.module is not None
-            and node.module.split(".")[-1] == "syncli"
-            and any(alias.name.startswith("_") for alias in node.names)
-        ):
-            hits.append(node.lineno)
+        if isinstance(node, ast.Attribute):
+            if is_module(node.value) and node.attr.startswith("_"):
+                hits.append(node.lineno)
+        elif isinstance(node, ast.ImportFrom):
+            if (
+                node.module is not None
+                and node.module.split(".")[-1] == module
+                and any(alias.name.startswith("_") for alias in node.names)
+            ):
+                hits.append(node.lineno)
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == "getattr"
-            and len(node.args) >= 2
-            and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in synclis
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and node.args[1].value.startswith("_")
+            and node.args
+            and is_module(node.args[0])
+            and not (len(node.args) >= 2 and _is_public_literal(node.args[1]))
         ):
             hits.append(node.lineno)
     return hits
+
+
+def _is_public_literal(node):
+    """Whether `node` is a string constant naming a public attribute."""
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and not node.value.startswith("_")
+    )
+
+
+def private_syncli_uses(path):
+    """Line numbers where file `path` reaches a private `syncli._` name."""
+    return _private_uses(path, "syncli")
 
 
 def private_drive_uses(path):
     """Line numbers where file `path` reaches a private `drive._` name."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    drives = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "korapy":
-            drives.update(
-                alias.asname or alias.name for alias in node.names if alias.name == "drive"
-            )
-        elif isinstance(node, ast.ImportFrom) and node.module == "korapy.drive":
-            drives.add("drive")
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "korapy.drive":
-                    drives.add(alias.asname or "drive")
-    hits = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in drives
-            and node.attr.startswith("_")
-        ):
-            hits.append(node.lineno)
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.module == "korapy.drive"
-            and any(alias.name.startswith("_") for alias in node.names)
-        ):
-            hits.append(node.lineno)
-    return hits
+    return _private_uses(path, "drive")
 
 
 class DriveSplitTest(unittest.TestCase):
     def test_read_paths_no_longer_import_drive(self):
         for name in OFF_DRIVE:
             with self.subTest(module=name):
-                self.assertEqual(module_imports_drive(name), [])
+                self.assertEqual(drive_imports(SRC / f"{name}.py"), [])
 
     def test_no_module_imports_a_private_drive_name(self):
         for path in sorted(SRC.rglob("*.py")):
@@ -191,39 +193,84 @@ class DriveSplitTest(unittest.TestCase):
             with self.subTest(module=str(path.relative_to(SRC))):
                 self.assertEqual(private_drive_uses(path), [])
 
-    def test_private_syncli_uses_flags_import_aliases(self):
-        cases = (
-            "from korapy import syncli as s\ns._git()\n",
-            "import korapy.syncli as s\ns._git()\n",
-            "import korapy.syncli\nsyncli._git()\n",
-            "from korapy import syncli as s\ngetattr(s, '_git')\n",
-            "from korapy import syncli\nsyncli._git()\n",
-            "from korapy.syncli import git\nsyncli._git()\n",
-            "import korapy.syncli as a\nimport korapy.syncli as b\na._git()\nb._git()\n",
-        )
-        for source in cases:
-            with self.subTest(source=source.splitlines()[0]):
-                with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
-                    tmp.write(source)
-                try:
-                    self.assertNotEqual(private_syncli_uses(Path(tmp.name)), [])
-                finally:
-                    Path(tmp.name).unlink()
+    def uses(self, finder, source):
+        with tempfile.TemporaryDirectory(prefix="korapy-private-uses-") as tmp:
+            path = Path(tmp) / "mod.py"
+            path.write_text(source, encoding="utf-8")
+            return finder(path)
 
-    def test_private_drive_uses_takes_a_path(self):
-        cases = (
-            "from korapy import drive as d\nd._hidden()\n",
-            "import korapy.drive\ndrive._hidden()\n",
-            "import korapy.drive as a\nimport korapy.drive as b\na._hidden()\nb._hidden()\n",
-        )
-        for source in cases:
-            with self.subTest(source=source.splitlines()[0]):
-                with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
-                    tmp.write(source)
-                try:
-                    self.assertNotEqual(private_drive_uses(Path(tmp.name)), [])
-                finally:
-                    Path(tmp.name).unlink()
+    #: Each private-use shape, spelled for a module `{m}`.
+    PRIVATE_SHAPES = (
+        "from korapy import {m} as s\ns._git()\n",
+        "import korapy.{m} as s\ns._git()\n",
+        "from . import {m}\n{m}._git()\n",
+        "from .{m} import git\n{m}._git()\n",
+        "from .{m} import _git\n",
+        "import korapy.{m}\n{m}._git()\n",
+        "import korapy.{m}\nkorapy.{m}._git()\n",
+        "from korapy import {m}\n{m}._git()\n",
+        "from korapy.{m} import git\n{m}._git()\n",
+        "from korapy.{m} import _git\n",
+        "import korapy.{m} as a\nimport korapy.{m} as b\na.git()\nb._git()\n",
+        "from korapy import {m} as s\ngetattr(s, '_git')\n",
+        "from korapy import {m}\ngetattr({m}, name)\n",
+        "from korapy import {m}\ngetattr({m}, name, None)\n",
+        "from korapy import {m} as s\ngetattr(s, '_' + name)\n",
+        "from korapy import {m}\ngetattr({m}, f'_{{name}}')\n",
+        "from korapy import {m}\ngetattr({m}, *args)\n",
+        "from korapy import {m}\ngetattr({m}, name='_git')\n",
+        "import korapy.{m}\ngetattr(korapy.{m}, name)\n",
+    )
+
+    #: Shapes that must stay clean, so the guard is not a blanket ban.
+    PUBLIC_SHAPES = (
+        "from korapy import {m}\n{m}.git()\n",
+        "from korapy.{m} import git\ngit()\n",
+        "from korapy import {m}\ngetattr({m}, 'git')\n",
+        "from korapy import {m}\ngetattr({m}, 'git', None)\n",
+        "from korapy import {m}\ngetattr(other, name)\n",
+        "from korapy import {m}\nother._git()\n",
+    )
+
+    def test_drive_imports_sees_every_import_form(self):
+        for source in (
+            "import korapy.drive\n",
+            "import korapy.drive as d\n",
+            "from korapy import drive\n",
+            "from korapy import drive as d\n",
+            "from korapy.drive import run\n",
+            "from . import drive\n",
+            "from . import drive as d\n",
+            "from .drive import run\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.uses(drive_imports, source), [1])
+
+    def test_drive_imports_passes_other_modules(self):
+        for source in (
+            "import korapy.drivestate\n",
+            "from korapy import drivestate as drive\n",
+            "from korapy.drivestate import drive_dir\n",
+            "from . import drivestate\n",
+            "from .drivestate import drive_dir\n",
+            "from other import drive\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.uses(drive_imports, source), [])
+
+    def test_private_uses_flags_every_private_shape(self):
+        for module, finder in (("syncli", private_syncli_uses), ("drive", private_drive_uses)):
+            for shape in self.PRIVATE_SHAPES:
+                source = shape.format(m=module)
+                with self.subTest(source=source):
+                    self.assertEqual(self.uses(finder, source), [source.count("\n")])
+
+    def test_private_uses_passes_public_shapes(self):
+        for module, finder in (("syncli", private_syncli_uses), ("drive", private_drive_uses)):
+            for shape in self.PUBLIC_SHAPES:
+                source = shape.format(m=module)
+                with self.subTest(source=source):
+                    self.assertEqual(self.uses(finder, source), [])
 
     def test_reponame_uses_the_public_map_names(self):
         from korapy import repomaps, reponame
