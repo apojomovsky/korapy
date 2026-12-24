@@ -25,7 +25,7 @@ from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import diffscope, forge, gc, gccli, worktrees
+from korapy import diffscope, forge, gc, gccli, gitrun, worktrees
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge, make_pr
 from tests.test_gitrun import stub_git
@@ -33,6 +33,10 @@ from tests.test_gitrun import stub_git
 BASE = "master"
 
 _REAL_PRODUCTION_REMOVE = gccli.production_remove
+
+
+def _REAL_GIT(args, cwd):
+    return gitrun.run(args, cwd)
 
 
 def _forbidden_remove(repo: str, root_real: str, cache_root=None) -> Callable[[str], None]:
@@ -988,6 +992,96 @@ class UnreadableGitTest(unittest.TestCase):
         with stub_git(lambda args: b"/w/caf\xe9\n"):
             with self.assertRaisesRegex(gc.GcError, "not valid UTF-8"):
                 gc.clone_root("/w", gc.git)
+
+    def ignore_worktrees(self):
+        self.repo.write(".gitignore", ".worktrees/\n")
+        self.repo.git("add", "-A")
+        self.repo.commit("ignore worktrees")
+
+    def write_notes(self, name="notes"):
+        path = os.path.join(self.repo.worktrees_root(), name)
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "precious.txt"), "w", encoding="utf-8") as handle:
+            handle.write("only copy\n")
+        return path
+
+    def test_a_plain_directory_is_not_judged_by_the_clone_around_it(self):
+        self.ignore_worktrees()
+        path = self.write_notes()
+        clone = os.path.join(self.repo.worktrees_root(), "clone")
+        self.repo.git("clone", "-q", self.repo.path, clone)
+        plan, _ = self.apply()
+        self.assertEqual(self.removed, [clone])
+        reasons = {row.path: row.reason for row in plan.dangling}
+        self.assertIn("not a checkout of its own", reasons[path])
+
+    def test_a_registered_worktree_that_lost_its_git_file_is_kept(self):
+        self.ignore_worktrees()
+        path = self.add_worktree(b"5-a", "feat/5-a")
+        os.remove(os.path.join(path, ".git"))
+        self.write_notes("5-a")
+        plan, _ = self.apply()
+        self.assertEqual(self.removed, [])
+        self.assertIn("not a checkout of its own", plan.registered[-1].reason)
+
+    def test_a_checkout_root_git_cannot_name_is_kept(self):
+        path = os.path.join(self.repo.worktrees_root(), "clone")
+        self.repo.git("clone", "-q", self.repo.path, path)
+
+        for code, out in ((128, ""), (0, path + "\ufffd\n"), (0, "")):
+
+            def run(args, cwd, code=code, out=out):
+                if args == ["rev-parse", "--show-toplevel"] and cwd == path:
+                    return subprocess.CompletedProcess(args, code, out, "fatal: broken")
+                return gc.git(args, cwd)
+
+            with self.subTest(code=code, out=ascii(out)):
+                self.apply(run)
+                self.assertEqual(self.removed, [])
+
+    def test_a_line_break_in_a_worktree_path_refuses_the_listing(self):
+        self.repo.git("commit", "-q", "--allow-empty", "-m", "ahead")
+        self.add_worktree(b"5-a", "feat/5-a")
+        for name in (b"5-a\nb", b"5-a\rb", b"5-a\n", b"5-a\ndetached"):
+            with self.subTest(name=name):
+                path = self.add_worktree(name, "feat/6-b")
+                with self.assertRaisesRegex(gc.GcError, "cannot list worktrees"):
+                    self.apply()
+                self.assertEqual(self.removed, [])
+                self.repo.git("worktree", "remove", "--force", path)
+                self.repo.git("branch", "-D", "feat/6-b")
+
+    def test_a_failed_or_empty_worktree_listing_exits_3_and_removes_nothing(self):
+        self.add_worktree(b"5-a", "feat/5-a")
+        for code in (0, 128):
+
+            def run(args, cwd, code=code):
+                if args[:2] == ["worktree", "list"]:
+                    return subprocess.CompletedProcess(args, code, "", "fatal: broken")
+                return _REAL_GIT(args, cwd)
+
+            err = io.StringIO()
+            args = argparse.Namespace(repo=self.repo.path, apply=True, json=False)
+            remover = lambda *roots: self.removed.append
+            with (
+                self.subTest(code=code),
+                mock.patch.object(gccli, "production_remove", remover),
+                mock.patch.object(gc.gitrun, "run_or_raise", lambda a, c, e, timeout: run(a, c)),
+                redirect_stderr(err),
+            ):
+                self.assertEqual(gccli.cmd_gc(args), 3)
+                self.assertEqual(self.removed, [])
+                self.assertIn("cannot list worktrees", err.getvalue())
+
+    def test_an_undecodable_git_pointer_keeps_the_row_and_continues(self):
+        for name, content in (("bad", b"gitdir: /gone/caf\xe9\n"), ("good", b"gitdir: /gone/x\n")):
+            path = os.path.join(self.repo.worktrees_root(), name)
+            os.makedirs(path)
+            with open(os.path.join(path, ".git"), "wb") as handle:
+                handle.write(content)
+        plan, _ = self.apply()
+        self.assertEqual(self.removed, [path])
+        self.assertIn("not valid UTF-8", plan.dangling[0].reason)
 
     def test_the_verb_exits_3_on_one_line_when_git_cannot_run(self):
         for failure in (FileNotFoundError(2, "No such file"), subprocess.TimeoutExpired("git", 9)):

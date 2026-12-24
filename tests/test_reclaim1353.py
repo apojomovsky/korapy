@@ -2,8 +2,8 @@
 
 Worktrees of merged tickets are removed first with the `gc` proof,
 then ticket-keyed directories, then images, so one sweep reaches the
-images a just-removed worktree was pinning. Fakes only: no git, no
-docker, no network, no real state dirs.
+images a just-removed worktree was pinning. Fakes only, but for one
+temp repository: no docker, no network, no real state dirs.
 """
 
 import dataclasses
@@ -15,6 +15,7 @@ import unittest
 
 from korapy import doctor, drive, hygiene, launch, paths, prompts
 from korapy import gc
+from tests.test_reviewrecord import git_in
 
 
 def finished_entry(repo, number):
@@ -496,6 +497,31 @@ class WorktreeSweepTest(unittest.TestCase):
         )
         self.assertTrue(outcome.swept)
         self.assertIn(path, removed)
+
+    def test_a_plain_directory_survives_the_sweep_with_the_real_plan(self):
+        ops = self.write_ops()
+        main = os.path.join(ops, "main")
+        git_in(main, "init", "-q", "-b", "master")
+        with open(os.path.join(main, ".gitignore"), "w", encoding="utf-8") as handle:
+            handle.write(".worktrees/\n")
+        git_in(main, "add", "-A")
+        git_in(main, "commit", "-q", "-m", "base")
+        # The default base is a remote-tracking ref.
+        git_in(main, "update-ref", "refs/remotes/origin/master", "HEAD")
+        root = os.path.join(main, ".worktrees")
+        notes, stale = os.path.join(root, "notes"), os.path.join(root, "stale")
+        for path, name, text in (
+            (notes, "precious.txt", "only copy\n"),
+            (stale, ".git", "gitdir: /nonexistent/admin\n"),
+        ):
+            os.makedirs(path)
+            with open(os.path.join(path, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+        outcome, removed = self.sweep(
+            ops, gc_plan=gc.plan, pr_index_fn=lambda clone: ({}, None), git_run=gc.git
+        )
+        self.assertEqual(removed, [os.path.realpath(stale)])
+        self.assertIn(os.path.realpath(notes), [path for path, _reason in outcome.kept])
 
     def test_dirty_worktree_is_kept_with_its_reason(self):
         ops = self.write_ops()

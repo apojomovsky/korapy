@@ -137,6 +137,12 @@ class ForeignHoldersTest(unittest.TestCase):
         )
         self.assertEqual(found, {})
 
+    def test_an_unreadable_listing_skips_the_repo(self):
+        path = self.worktree("lib", 5, "a") + "\nb"
+        lists = {self.clones["lib"]: porcelain([(path, "feat/5-a")])}
+        found = self.holders({"foreign-u": "active"}, {"foreign-u": path}, lists=lists)
+        self.assertEqual(found, {})
+
     def test_a_symlinked_unit_dir_still_holds_the_worktree(self):
         path = self.worktree("lib", 5, "add-the-thing")
         os.makedirs(path, exist_ok=True)

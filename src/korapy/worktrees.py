@@ -139,21 +139,49 @@ def branch_for(number, title, *, template):
     return branch
 
 
-def parse_worktree_list(text):
-    """{abspath: branch} from `git worktree list --porcelain`.
+#: The line keys of one `git worktree list --porcelain` record, in the
+#: order git prints them; keys that share a rank exclude each other.
+_LIST_RANK = {"HEAD": 1, "bare": 1, "branch": 2, "detached": 2, "locked": 3, "prunable": 4}
 
-    A detached or bare worktree maps to "". A path may hold bytes that did
-    not decode: a caller that acts on one checks `gitrun.is_exact`.
+
+def worktree_records(text):
+    """`[(path, ref)]` from `git worktree list --porcelain`, ref "" without one.
+
+    git prints a path as it is, so a line break in one starts a line that is
+    not git's. Any line out of place is refused with `WorktreeError`: the path
+    before it may be cut short and name another worktree. A path may still
+    hold bytes that did not decode: a caller that acts on one checks
+    `gitrun.is_exact`.
     """
-    trees, path = {}, None
+    records: list[tuple[str, str]] = []
+    rank = None
     # Not splitlines(): it also splits on characters a path may hold.
     for line in (text or "").split("\n"):
-        if line.startswith("worktree "):
-            path = os.path.normpath(line[len("worktree ") :])
-            trees[path] = ""
-        elif line.startswith("branch refs/heads/") and path is not None:
-            trees[path] = line[len("branch refs/heads/") :].strip()
-    return trees
+        key, _, value = line.partition(" ")
+        if not line:
+            rank = None
+        elif key == "worktree" and value and rank is None:
+            records.append((value, ""))
+            rank = 0
+        elif rank is not None and _LIST_RANK.get(key, 0) > rank:
+            rank = _LIST_RANK[key]
+            if key == "branch":
+                records[-1] = (records[-1][0], value)
+        else:
+            raise WorktreeError("the worktree listing has a line git does not print")
+    return records
+
+
+def parse_worktree_list(text):
+    """{abspath: branch} from `worktree_records`; refused like it.
+
+    A detached or bare worktree maps to "".
+    """
+    heads = "refs/heads/"
+    return {
+        os.path.normpath(path): ref[len(heads) :] if ref.startswith(heads) else ""
+        for path, ref in worktree_records(text)
+    }
 
 
 def ticket_branches(number, names):

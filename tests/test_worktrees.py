@@ -128,6 +128,31 @@ class ParseWorktreeListTest(unittest.TestCase):
             },
         )
 
+    def test_a_listing_git_would_not_print_is_refused(self):
+        head = "HEAD 1\nbranch refs/heads/feat/7-a\n\n"
+        for text in (
+            "worktree /w/7-a\nb\n" + head,
+            "worktree /w/7-a\n\n" + head,
+            "worktree /w/7-a\ndetached\n" + head,
+            "worktree /w/7-a\nHEAD 2\n" + head,
+            "worktree /w/7-a\nworktree /w/8-b\n" + head,
+            "b\n",
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(WorktreeError, "listing"):
+                worktrees.parse_worktree_list(text)
+
+    def test_every_line_git_prints_is_known(self):
+        text = (
+            "worktree /w/main.git\nbare\n\n"
+            "worktree /w/7-a\nHEAD 1\nbranch refs/heads/feat/7-a\nlocked why\n"
+            "prunable gitdir file points to non-existent location\n\n"
+            "worktree /w/8-b\nHEAD 2\ndetached\nlocked\n\n"
+        )
+        self.assertEqual(
+            worktrees.parse_worktree_list(text),
+            {"/w/main.git": "", "/w/7-a": "feat/7-a", "/w/8-b": ""},
+        )
+
     def test_empty_input_is_no_worktrees(self):
         self.assertEqual(worktrees.parse_worktree_list(""), {})
         self.assertEqual(worktrees.parse_worktree_list(None), {})

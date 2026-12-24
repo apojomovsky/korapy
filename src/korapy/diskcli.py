@@ -189,7 +189,12 @@ def ticket_worktrees(root, worktrees_setting, *, run=None):
             notes.append(f"repo {name}: worktree listing failed ({detail})")
             failed = True
             continue
-        listed = list(worktrees.parse_worktree_list(proc.stdout or ""))
+        try:
+            listed = list(worktrees.parse_worktree_list(proc.stdout or ""))
+        except worktrees.WorktreeError as err:
+            notes.append(f"repo {name}: worktree listing failed ({err})")
+            failed = True
+            continue
         if not all(gitrun.is_exact(path) for path in listed):
             notes.append(f"repo {name}: worktree listing failed (a path is not valid UTF-8)")
             failed = True

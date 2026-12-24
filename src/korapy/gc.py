@@ -258,20 +258,35 @@ def audit_branches(repo, base, *, pr_index, run=git):
 
 
 def registered_worktrees(repo, run=git):
-    """`(path, branch)` per registered non-detached worktree."""
+    """`(path, branch)` per registered non-detached worktree.
+
+    `GcError` for a listing that cannot be trusted whole: a worktree missing
+    from it would read as an unregistered directory. An empty one is refused
+    too, since git always lists the main checkout.
+    """
     proc = run(["worktree", "list", "--porcelain"], cwd=repo)
     if proc.returncode != 0:
         raise GcError(f"cannot list worktrees in {repo}: {_tail(proc)}")
-    out = []
-    path = None
-    for line in proc.stdout.split("\n"):
-        if line.startswith("worktree "):
-            path = line.split(" ", 1)[1]
-        elif line.startswith("branch ") and path is not None:
-            branch = line.split(" ", 1)[1].rsplit("refs/heads/", 1)[-1]
-            out.append((path, branch))
-            path = None
-    return out
+    try:
+        records = worktrees.worktree_records(proc.stdout)
+    except worktrees.WorktreeError as err:
+        raise GcError(f"cannot list worktrees in {repo}: {err}") from None
+    if not records:
+        raise GcError(f"cannot list worktrees in {repo}: git listed none")
+    return [(path, ref.rsplit("refs/heads/", 1)[-1]) for path, ref in records if ref]
+
+
+def _own_checkout(path, run):
+    """Whether `path` is itself the root of a checkout; None when git finds none.
+
+    git run in a plain directory answers for the checkout around it, so
+    without this every later answer may be about the main clone.
+    """
+    proc = run(["rev-parse", "--show-toplevel"], cwd=path)
+    if proc.returncode != 0:
+        return None
+    top = proc.stdout.removesuffix("\n")
+    return bool(top) and gitrun.is_exact(top) and os.path.realpath(top) == os.path.realpath(path)
 
 
 def _status_clean(path, run):
@@ -367,6 +382,8 @@ def _registered_row(repo, base, path, branch, categories, run):
         return RegisteredRow(path, branch, category, False, f"branch is {category or 'unknown'}")
     if not os.path.isdir(path):
         return RegisteredRow(path, branch, category, False, "its directory is gone")
+    if not _own_checkout(path, run):
+        return RegisteredRow(path, branch, category, False, "not a checkout of its own")
     clean = _status_clean(path, run)
     if clean is None:
         return RegisteredRow(path, branch, category, False, "cannot read tree state")
@@ -389,9 +406,10 @@ def _dangling_row(repo, base, path, run):
 
     Removable only with proof: an empty directory, a lone dangling
     `.git` pointer with nothing beside it, or a still-valid checkout
-    that is clean, holds no commit outside the base on any ref, and
-    holds no stash entries. Anything else is kept: untracked content
-    or hidden refs git cannot account for. A path that is not UTF-8 is
+    of its own (`_own_checkout`) that is clean, holds no commit outside
+    the base on any ref, and holds no stash entries. Anything else is
+    kept: untracked content or hidden refs git cannot account for, and
+    files that only the clone around them answers for. A path that is not UTF-8 is
     kept too: git's worktree list cannot say it is unregistered.
     """
     if not (gitrun.is_exact(path) and gitrun.is_exact(os.path.realpath(path))):
@@ -402,7 +420,10 @@ def _dangling_row(repo, base, path, run):
         return DanglingRow(path, False, "cannot read directory")
     if not entries:
         return DanglingRow(path, True, "empty directory")
-    clean = _status_clean(path, run)
+    own = _own_checkout(path, run)
+    if own is False:
+        return DanglingRow(path, False, "not a checkout of its own")
+    clean = _status_clean(path, run) if own else None
     if clean is not None:
         if not clean:
             return DanglingRow(path, False, "tree is dirty")
@@ -430,6 +451,8 @@ def _dangling_row(repo, base, path, run):
                 line = handle.read().strip()
         except OSError:
             return DanglingRow(path, False, "cannot read .git pointer")
+        except UnicodeDecodeError:
+            return DanglingRow(path, False, "its .git pointer is not valid UTF-8")
         if line.startswith("gitdir:"):
             target = line.split(":", 1)[1].strip()
             if not os.path.isabs(target):
