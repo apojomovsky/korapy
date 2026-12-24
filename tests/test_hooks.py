@@ -165,8 +165,40 @@ class PreCommit(PreCommitRepo):
     def test_the_hook_diffs_with_the_shared_options(self):
         hook = (HOOKS / "pre-commit").read_text()
         self.assertIn(f"git {' '.join(addedlines.DIFF_ARGV)} --cached -U0 ", hook)
-        for option in ("--no-textconv", "--no-relative"):
+        for option in ("--no-textconv", "--no-relative", "--text"):
             self.assertIn(option, addedlines.DIFF_ARGV)
+
+    def stage_bytes(self, name, data):
+        (self.repo / name).write_bytes(data)
+        self.assertEqual(git(self.repo, "add", name, env=self.env).returncode, 0)
+
+    def test_a_staged_em_dash_in_a_binary_looking_file_is_refused(self):
+        from tests.test_addedlines import BINARY_LOOKING
+
+        for name, (attributes, config, start) in BINARY_LOOKING.items():
+            with self.subTest(name=name):
+                self.stage(".gitattributes", attributes)
+                if config:
+                    git(self.repo, "config", *config, env=self.env)
+                self.stage_bytes("a.md", start + "one \u2014\n".encode())
+                r = self.commit_staged()
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("pre-commit: a.md:2: em-dash", r.stderr)
+                if config:
+                    git(self.repo, "config", "--unset", config[0], env=self.env)
+
+    def test_a_staged_blob_passes_unless_it_holds_personal_data(self):
+        from tests.test_addedlines import BLOB
+
+        noise = BLOB + "\u2014\n".encode() + b"=" * 7 + b"\n"
+        self.stage_bytes("a.png", noise)
+        r = self.commit_staged()
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.stage_bytes("a.png", noise + b"\xff\x00/" + b"home/someone/x\x00")
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("personal-data: home path", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_a_staged_foreign_email_is_refused(self):
         content = 'CONTACT = "USER_AT_HOST"\n'.replace("USER_AT_HOST", "jane@" + "private.example")

@@ -818,6 +818,20 @@ class TakeoffCase(unittest.TestCase):
         self.assertNotIn(term, found.detail)
         self.assertIn("[redacted]", found.detail)
 
+    def test_an_em_dash_row_never_names_a_term(self):
+        rule = [leakguard.Term("term", "example-term\\x", "korapy.toml")]
+        spelled = "\0".join("example-term\\x")
+        for text in (f"\u2014 {spelled}", "\u2014" + "y" * 70 + " example-term\\x"):
+            self.write("dash.txt", text + "\n", root=self.work)
+            self.git("add", "-A", cwd=self.work)
+            self.commit("docs(thing): note the dash", cwd=self.work)
+            with self.subTest(text=text[:20]):
+                row = takeoff._check_em_dash(
+                    True, self.work, self.base, None, lambda text: takeoff._scrub(text, rule)
+                )
+                self.assertEqual(row.status, "fail")
+                self.assertNotIn("exam", row.detail.replace("\\x00", ""))
+
     def test_scrubbed_command_tail_hides_the_term(self):
         term = "Alpine Schema"
         self.write_ops(
@@ -1308,6 +1322,24 @@ class TakeoffCase(unittest.TestCase):
         dash = takeoff._check_em_dash(True, self.work, self.base, None, lambda text: text)
         self.assertEqual(dash.status, "fail")
         self.assertIn("at notes.md:1: ", dash.detail)
+        self.assertEqual(takeoff._check_leak(self.work, self.base, None, [term]).status, "fail")
+
+    def test_a_binary_looking_file_hides_no_em_dash_and_no_term(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        self.write(".gitattributes", "*.md -diff\n", root=self.work)
+        self.write("notes.md", "one \u2014 example-term\n", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("docs(thing): add notes", cwd=self.work)
+        dash = takeoff._check_em_dash(True, self.work, self.base, None, lambda text: text)
+        self.assertEqual(dash.status, "fail")
+        self.assertIn("at notes.md:1: ", dash.detail)
+        self.assertEqual(takeoff._check_leak(self.work, self.base, None, [term]).status, "fail")
+
+    def test_a_real_binary_file_fails_the_leak_check_only(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        self.commit_bytes(b"\x89PNG\x00\xff\n" + "\u2014 example-term\n".encode())
+        dash = takeoff._check_em_dash(True, self.work, self.base, None, lambda text: text)
+        self.assertEqual(dash.status, "ok")
         self.assertEqual(takeoff._check_leak(self.work, self.base, None, [term]).status, "fail")
 
     def test_the_em_dash_diff_uses_the_shared_options(self):

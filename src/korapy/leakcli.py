@@ -69,7 +69,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
 def scan_range(messages, branch, diff, body, terms):
     """Every finding in what `collect` read: the one scan of both leak gates.
 
-    With no finding, `CollectError` when undecodable bytes could hide a term:
+    With no finding, `CollectError` when undecodable bytes or NULs could hide a term:
     the range is not proven clean. The message names no term and no path.
     """
     findings = leakguard.check_messages(messages, terms)
@@ -80,7 +80,7 @@ def scan_range(messages, branch, diff, body, terms):
         findings.extend(leakguard.check_body(body, terms))
     if not findings and leakguard.may_hide(messages, branch, diff, terms):
         raise CollectError(
-            "cannot scan: undecodable bytes in the range and a private term is non-ASCII"
+            "cannot scan: undecodable bytes or NULs in the range and a private term is non-ASCII"
         )
     return findings
 
@@ -256,8 +256,8 @@ def add_parser(sub) -> None:
         description="Scan <base>..HEAD (commit messages, added diff lines), "
         "the current branch name, and a PR body file when given, against "
         "the ops root's private terms. Exit 1 names each finding; "
-        "exit 4 means the range cannot be read, or undecodable bytes "
-        "could hide a non-ASCII term. Finding "
+        "exit 4 means the range cannot be read, or undecodable bytes or "
+        "NULs could hide a non-ASCII term. Binary files are scanned too. Finding "
         "lines name the matched term, so keep this output on the ops side: "
         "never paste it into the shared side.",
     )

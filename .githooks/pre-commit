@@ -45,11 +45,11 @@ if [ "${#staged_py[@]}" -gt 0 ]; then
     }
 fi
 
-GIT_INDEX_FILE="$commit_index" git diff --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --cached -U0 \
+GIT_INDEX_FILE="$commit_index" git diff --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --text --cached -U0 \
     | uv run --locked --quiet python -c '
 import sys
-from korapy import staged
-found = staged.scan_diff(sys.stdin.read())
+from korapy import gitrun, staged
+found = staged.scan_diff(gitrun.decode(sys.stdin.buffer.read()))
 for line in staged.format_report(found):
     print(line, file=sys.stderr)
 sys.exit(1 if found else 0)

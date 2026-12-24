@@ -611,7 +611,12 @@ class ProseGitTest(unittest.TestCase):
             ],
         )
 
-    def test_a_textconv_driver_hides_no_comment(self):
+    def test_no_attribute_hides_a_comment(self):
+        for attributes in ("*.py diff=conv\n", "*.py -diff\n"):
+            with self.subTest(attributes=attributes):
+                self.check_hidden_comment(attributes)
+
+    def check_hidden_comment(self, attributes):
         with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:
 
             def git(*args):
@@ -625,7 +630,7 @@ class ProseGitTest(unittest.TestCase):
             git("init", "-q", "-b", "main")
             git("config", "diff.conv.textconv", "true")
             with open(os.path.join(tmp, ".gitattributes"), "w") as handle:
-                handle.write("*.py diff=conv\n")
+                handle.write(attributes)
             commit()
             git("checkout", "-q", "-b", "work")
             with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as handle:

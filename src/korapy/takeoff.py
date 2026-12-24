@@ -417,21 +417,22 @@ def _check_commits(rules, conventional, toplevel, base, scrub):
 
 
 def _added_lines_with(base, toplevel, needle):
-    """Each added line carrying `needle` in `<base>...HEAD`."""
+    """Each added line of a text file carrying `needle` in `<base>...HEAD`."""
     diff = _git([*addedlines.DIFF_ARGV, f"{base}...HEAD", "--"], toplevel)
     if diff.returncode != 0:
         raise TakeoffError(f"cannot diff {base}...HEAD: {(diff.stderr or '').strip()}")
-    return [added for added in addedlines.added_lines(diff.stdout) if needle in added.text]
+    return [added for added in addedlines.text_lines(diff.stdout) if needle in added.text]
 
 
 def _check_em_dash(enabled, toplevel, base, body_text, scrub):
-    """No added line and no PR body carries an em-dash."""
+    """No added line of a text file and no PR body carries an em-dash."""
     if not enabled:
         return Check("em-dash", SKIPPED, "checks.no_em_dash is false", "", SKIPPED_BY_CONFIG)
-    found = [
-        f"em-dash in an added line at {added.where}: {added.text[:79].strip()!r}"
-        for added in _added_lines_with(base, toplevel, EM_DASH)
-    ]
+    found = []
+    for added in _added_lines_with(base, toplevel, EM_DASH):
+        # Scrubbed before the cut and the quoting: either could break up a term.
+        excerpt = scrub(added.text.replace(addedlines.NUL, ""))[:79].strip()
+        found.append(f"em-dash in an added line at {added.where}: {excerpt!r}")
     if body_text is not None and EM_DASH in body_text:
         found.append("em-dash in the PR body")
     if found:

@@ -49,9 +49,40 @@ CONFLICT_RES = (
     re.compile(r"^\|{7} "),
 )
 
+
+class EmailSearch:
+    """The email addresses in a text, in time linear in its length.
+
+    A plain search tries every start inside a long run of word characters, and
+    binary files are full of such runs. Only the start of a run can matter, or
+    the place where the last address ended.
+    """
+
+    def __init__(self, local, least, domain):
+        address = f"[{local}]{{{least},}}@{domain}"
+        self._here = re.compile(address)
+        self._next = re.compile(f"(?<![{local}]){address}")
+
+    def find(self, text):
+        """Each address, left to right: what `finditer` of the pattern gives."""
+        end = 0
+        while match := self._here.match(text, end) or self._next.search(text, end):
+            yield match.group(0)
+            end = match.end()
+
+
 #: An email address, user at some domain. The allowlist below names the
 #: domains the public tree may carry.
-EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+EMAIL = EmailSearch(r"\w.+-", 1, r"[\w-]+(?:\.[\w-]+)+")
+
+#: An email address in a binary file. Chance bytes often read as a short one,
+#: and a refused image has no fix, so there it takes ASCII, a local part of
+#: three characters, a domain of two, and a whole top-level domain in one case.
+BINARY_EMAIL = EmailSearch(
+    "A-Za-z0-9_.+-",
+    3,
+    r"(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]{2,}\.(?:[a-z]{2,}|[A-Z]{2,})(?![A-Za-z0-9])",
+)
 
 #: Domains an added line may mention: the documentation domains and the
 #: project's own invalid domain for example addresses.
@@ -65,6 +96,10 @@ ALLOWED_IDENTITIES = frozenset({"git@github.com"})
 #: An IPv4 address with every octet in range. The allowlist below names
 #: the ranges documentation may carry.
 IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+
+#: An IPv4 address in a binary file: a whole dotted number, not four parts of a
+#: longer one (an object identifier, a font table), which has no fix there.
+BINARY_IPV4_RE = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d)")
 
 #: Documentation ranges: loopback, the unspecified address, and the three
 #: TEST-NET blocks reserved for examples.
@@ -131,17 +166,25 @@ def _ipv4_allowed(octets):
     return any(quad[: len(prefix)] == tuple(prefix) for prefix in ALLOWED_IPV4[1:])
 
 
-def personal_hits(text):
+def personal_hits(text, email=EMAIL, ipv4=IPV4_RE):
     """The personal-data patterns in `text`: emails, IPs, home paths.
 
     Returns one short reason per hit. Allowlisted documentation values
     (example domains, loopback and TEST-NET addresses) never hit.
     """
+    for reading in addedlines.readings(text):
+        hits = _personal_hits(reading, email, ipv4)
+        if hits:
+            return hits
+    return []
+
+
+def _personal_hits(text, email, ipv4):
     hits = []
-    for match in EMAIL_RE.finditer(text):
-        if not _email_allowed(match.group(0)):
-            hits.append(f"email address {match.group(0)!r}")
-    for match in IPV4_RE.finditer(text):
+    for address in email.find(text):
+        if not _email_allowed(address):
+            hits.append(f"email address {address!r}")
+    for match in ipv4.finditer(text):
         if not _ipv4_allowed(match.groups()):
             hits.append(f"IP address {match.group(0)!r}")
     for match in HOME_RE.finditer(text):
@@ -183,6 +226,18 @@ def is_noqa_scope(path):
     return is_python(path or "")
 
 
+def scan_binary(lines):
+    """The personal data in the added lines of a binary file: one Finding per hit.
+
+    The other rules are about prose and code; random bytes break them by chance.
+    """
+    found = []
+    for path, lineno, text in lines:
+        for hit in personal_hits(text, BINARY_EMAIL, BINARY_IPV4_RE):
+            found.append(Finding(path, lineno, RULE_PERSONAL, hit))
+    return found
+
+
 def scan_lines(lines):
     """`scan_line` over `(path, line, text)` rows: one Finding per hit."""
     found = []
@@ -199,14 +254,16 @@ def scan_diff(diff):
     """The findings in a unified diff's added lines.
 
     Every added line under a file header counts. One with no header above it
-    cannot be placed, so that fails the gate closed. Anything with no added
-    lines (a pure rename, a mode change, a deletion) is clean: there is
-    nothing to scan.
+    cannot be placed, so that fails the gate closed. A binary file is scanned
+    for personal data only. Anything with no added lines (a pure rename, a
+    mode change, a deletion) is clean: there is nothing to scan.
     """
-    added = list(addedlines.added_lines(diff or ""))
-    if any(line.path is None for line in added):
-        return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
-    return scan_lines(added)
+    found = []
+    for lines in addedlines.added_files(diff or ""):
+        if any(line.path is None for line in lines):
+            return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
+        found.extend(scan_binary(lines) if addedlines.is_binary(lines) else scan_lines(lines))
+    return found
 
 
 def format_report(findings):

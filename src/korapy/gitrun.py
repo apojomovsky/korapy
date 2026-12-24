@@ -46,11 +46,16 @@ def shown(name):
     return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
+def decode(raw):
+    """Git's output as text. The one decoding rule: UTF-8 on every host, and
+    `UNDECODABLE` for bytes that are not, so it never raises."""
+    return raw.decode("utf-8", "replace")
+
+
 def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
     """`git <args>` in `cwd` as a CompletedProcess, whatever its exit code.
 
-    The one decoding rule: UTF-8 on every host, and `UNDECODABLE` for bytes
-    that are not. Decoding never raises, and every line and all the ASCII text
+    The output is decoded by `decode`: every line and all the ASCII text
     survive for a scan, a CR included (text mode would turn it into a newline):
     split the output with `lines`. Several bad bytes may become one
     `UNDECODABLE`, and a path holding it may not name the real file. The result
@@ -69,7 +74,7 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
         env=clean_env() if env is None else env,
         timeout=timeout,
     )
-    out, err = (raw.decode("utf-8", "replace") for raw in (proc.stdout, proc.stderr))
+    out, err = (decode(raw) for raw in (proc.stdout, proc.stderr))
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
