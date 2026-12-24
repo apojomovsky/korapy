@@ -298,9 +298,9 @@ class R1QuotaWindow(unittest.TestCase):
         self.assertIn("R1", findings_for(mixed))
 
     def test_the_documented_window_is_the_one_the_check_uses(self):
-        window = re.search(r"at most (\d+) characters", r1_section())
-        self.assertIsNotNone(window)
-        gap = int(window.group(1))
+        windows = re.findall(r"at most (\d+) characters", r1_section())
+        self.assertEqual(len(windows), 1)
+        gap = int(windows[0])
         for size, fires in ((gap, True), (gap + 1, False)):
             filler = " " + "x" * (size - 2) + " "
             for body in (f"quota{filler}87%", f"87%{filler}quota"):

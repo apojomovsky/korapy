@@ -65,9 +65,9 @@ class BranchNumberCheckTest(unittest.TestCase):
                     ):
                         callers.add(node.name)
         text = " ".join(BATCH_DOC.read_text(encoding="utf-8").split())
-        rule = re.search(r"The branch-number check stays creation-only: [^.]*\.", text)
-        self.assertIsNotNone(rule)
-        named = set(re.findall(r"`(\w+)`", rule.group())) - {"_check_branch"}
+        rules = re.findall(r"The branch-number check stays creation-only: [^.]*\.", text)
+        self.assertEqual(len(rules), 1)
+        named = set(re.findall(r"`(\w+)`", rules[0]))
         self.assertEqual(named, callers)
 
 
