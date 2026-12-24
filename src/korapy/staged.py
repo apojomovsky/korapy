@@ -97,6 +97,10 @@ ALLOWED_IDENTITIES = frozenset({"git@github.com"})
 #: the ranges documentation may carry.
 IPV4_RE = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 
+#: An IPv4 address in a binary file: a whole dotted number, not four parts of a
+#: longer one (an object identifier, a font table), which has no fix there.
+BINARY_IPV4_RE = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d)")
+
 #: Documentation ranges: loopback, the unspecified address, and the three
 #: TEST-NET blocks reserved for examples.
 ALLOWED_IPV4 = (
@@ -162,25 +166,25 @@ def _ipv4_allowed(octets):
     return any(quad[: len(prefix)] == tuple(prefix) for prefix in ALLOWED_IPV4[1:])
 
 
-def personal_hits(text, email=EMAIL):
+def personal_hits(text, email=EMAIL, ipv4=IPV4_RE):
     """The personal-data patterns in `text`: emails, IPs, home paths.
 
     Returns one short reason per hit. Allowlisted documentation values
     (example domains, loopback and TEST-NET addresses) never hit.
     """
     for reading in addedlines.readings(text):
-        hits = _personal_hits(reading, email)
+        hits = _personal_hits(reading, email, ipv4)
         if hits:
             return hits
     return []
 
 
-def _personal_hits(text, email):
+def _personal_hits(text, email, ipv4):
     hits = []
     for address in email.find(text):
         if not _email_allowed(address):
             hits.append(f"email address {address!r}")
-    for match in IPV4_RE.finditer(text):
+    for match in ipv4.finditer(text):
         if not _ipv4_allowed(match.groups()):
             hits.append(f"IP address {match.group(0)!r}")
     for match in HOME_RE.finditer(text):
@@ -229,7 +233,7 @@ def scan_binary(lines):
     """
     found = []
     for path, lineno, text in lines:
-        for hit in personal_hits(text, BINARY_EMAIL):
+        for hit in personal_hits(text, BINARY_EMAIL, BINARY_IPV4_RE):
             found.append(Finding(path, lineno, RULE_PERSONAL, hit))
     return found
 

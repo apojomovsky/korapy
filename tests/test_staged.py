@@ -249,6 +249,36 @@ index 111..222 100644
                     (found,) = staged.scan_diff(self.blob(text))
                     self.assertEqual(found.excerpt, f"email address {address!r}")
 
+    def test_a_longer_dotted_number_in_a_binary_file_is_no_address(self):
+        quad = "10.20." + "30.40"
+        for text in (
+            f"0.{quad}",
+            f"{quad}.5",
+            "1.3.6." + "1.4.1." + "311",
+            f".{quad}",
+            f"v{quad}",
+            f"{quad}a",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(staged.scan_diff(self.blob(f"\ufffd{text}\0")), [])
+        for text in (
+            quad,
+            f"\ufffd{quad}\0",
+            f"see {quad}.",
+            f"({quad}:80)",
+            f"{quad}.x",
+            f"0.{quad} {quad}",
+        ):
+            with self.subTest(text=text):
+                (found,) = staged.scan_diff(self.blob(text))
+                self.assertEqual(found.excerpt, f"IP address {quad!r}")
+
+    def test_a_text_file_keeps_the_loose_address_rule(self):
+        quad = "10.20." + "30.40"
+        for text in (quad, f"0.{quad}", f"{quad}.5", f".{quad}", f"{quad}.x"):
+            with self.subTest(text=text):
+                self.assertEqual(len(staged.scan_line(text)), 1)
+
     def test_a_long_run_is_scanned_in_linear_time(self):
         # A quadratic search takes seconds on each of these; a linear one, milliseconds.
         run = "U" * 40_000
@@ -260,6 +290,7 @@ index 111..222 100644
             "a run between dots": f"@{'ab.' * 14_000}",
             "strings a NUL ends": f"{joined}@",
             "digits": "1" * 40_000 + " @",
+            "dotted digits": "1." * 20_000 + " @",
             "spaces": "#" + " " * 40_000 + "noqa:" + " " * 40_000 + "@",
             "slashes": "/home" * 8_000 + " @",
         }.items():

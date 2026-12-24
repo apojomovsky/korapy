@@ -454,6 +454,14 @@ class NonAsciiTermInBinaryTest(unittest.TestCase):
         self.assertEqual(term.encode("utf-16-le"), b"badc")
         self.assertEqual(self.check(b"\x00\xff badc", term), [])
 
+    def test_a_utf16_spelling_with_undecodable_bytes_is_no_finding(self):
+        term = "\u017c\u00f3\u0142w"
+        raw = term.encode("utf-16-le")
+        self.assertIn(b"\xf3", raw)
+        for data in (raw, raw.replace(b"\xf3", b"\xff")):
+            with self.subTest(data=data):
+                self.assertEqual(self.check(b"\x00\xff " + data, term), [])
+
     def test_a_text_file_still_counts_an_undecodable_byte_as_a_letter(self):
         self.assertEqual(self.check(b"caf\xe9", "caf\u00e9"), ["caf\u00e9"])
 
