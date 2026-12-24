@@ -75,7 +75,7 @@ REPOMAPS_NAMES = (
     "status_live_keys",
     "production_orphan_inputs",
     "production_stuck_inputs",
-    "production_status_inputs",
+    "degraded_live_units",
 )
 
 

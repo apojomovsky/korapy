@@ -148,7 +148,7 @@ entry_for_claim = repomaps.entry_for_claim
 status_live_keys = repomaps.status_live_keys
 production_orphan_inputs = repomaps.production_orphan_inputs
 production_stuck_inputs = repomaps.production_stuck_inputs
-production_status_inputs = repomaps.production_status_inputs
+degraded_live_units = repomaps.degraded_live_units
 _HolderClaim = repomaps._HolderClaim
 _holder_claim = repomaps._holder_claim
 _entry_project = repomaps._entry_project
@@ -3478,7 +3478,7 @@ def gate(
             f"{ref}: reviewer finished without a review record, review missing, skipped",
         )
 
-    if not holder and request.kind in ("review", "fix", "resume"):
+    if not holder and request.kind in admission.WAITING_KINDS:
         newest = (finished or {}).get((row.repo, row.number))
         if request.kind == "review":
             if newest is None:
@@ -3503,7 +3503,7 @@ def gate(
                 f"{ref}: fix already landed, skipped",
             )
 
-    if not holder and request.kind in ("start", "review", "fix", "resume"):
+    if not holder and request.kind in ("start", *admission.WAITING_KINDS):
         newest = (finished or {}).get((row.repo, row.number))
         if newest is None or _finished_role(newest) == reviewrecord.REVIEWER_ROLE:
             record = _merge_ready_record(reviews, (row.repo, row.number), fix_threshold)
@@ -5324,7 +5324,7 @@ def settle_answers(due, *, tracker_factory, resume_one, events=None, now=0.0, ou
 
 
 #: The proceeding kinds the summary counts after starts, in order.
-SUMMARY_KINDS = ("resume", "fix", "review")
+SUMMARY_KINDS = admission.WAITING_KINDS
 
 #: The past tense each proceeding kind takes in a non-plan summary.
 PAST = {"resume": "resumed", "fix": "fixed", "review": "reviewed"}
@@ -6967,8 +6967,8 @@ def production_pull_index(registered, resolved, *, git=None, store=None):
         except settings.SettingsError as err:
             return None, str(err)
         try:
-            root_entries = resolved[project.root]
-        except KeyError:
+            root_entries = resolved_entries(resolved, project.root)
+        except settings.SettingsError:
             return None, f"project {project.name} has no resolved entries"
         mapping, problem = trackers.production_trackers(
             project.root,
@@ -7038,17 +7038,14 @@ def production_plan_inputs(*, now, git=None):
     except settings.SettingsError as problem:
         return None, None, str(problem)
     try:
-        _, live_units, _ = production_orphan_inputs(registered, now=now, mapping=repo_map)
+        live_units, outage = degraded_live_units(
+            registered, now=now, mapping=repo_map, read_orphans=production_orphan_inputs
+        )
     except settings.SettingsError as problem:
         return None, None, str(problem)
-    except units.Unreachable as problem:
-        live_units = frozenset()
-        live_note = f"cannot read live units, plan treats finished rows as released ({problem})"
-        live_degraded = True
-    else:
-        live_note = None
-        live_degraded = False
-    if live_degraded:
+    live_note = None
+    if outage is not None:
+        live_note = f"cannot read live units, plan treats finished rows as released ({outage})"
         held_worktrees = {}
         held_note = None
     else:
@@ -12282,22 +12279,6 @@ def _orphan_release_count(events) -> int:
     return drivestate.orphan_release_count(events)
 
 
-def _skipped_by_reason(events) -> dict:
-    """Per-reason skip counts over the journal events. Pure.
-
-    Both `pass_end` summaries count this way, so a clean pass and a
-    crashed pass agree: rows the claim path decided but never launched
-    (a pass with no launcher) count as skips on both, exactly as they
-    were journaled.
-    """
-    skipped: dict[str, int] = {}
-    for entry in events:
-        if entry.get("event") == "skip":
-            key = entry.get("code") or "skip"
-            skipped[key] = skipped.get(key, 0) + 1
-    return skipped
-
-
 def _pass_end_entry(events, *, at, code, started, skipped, released, start_wall) -> dict:
     """One `pass_end` journal entry from the buffered events. Pure."""
     return {
@@ -14608,7 +14589,7 @@ def _launching_pass(
                         if entry.get("event") == "restart"
                         or (entry.get("event") == "start" and entry.get("kind") != "resume")
                     ),
-                    skipped=_skipped_by_reason(journal),
+                    skipped=drivestate.skipped_by_reason(journal),
                     released=_orphan_release_count(journal),
                     start_wall=start_wall,
                 )
@@ -15737,7 +15718,7 @@ def _launching_pass_body(
         err=err,
         note=note,
     )
-    skipped = _skipped_by_reason(journal if journal is not None else [])
+    skipped = drivestate.skipped_by_reason(journal if journal is not None else [])
     if starve_log is not None or starve_state is not None:
         try:
             _record_starvation(

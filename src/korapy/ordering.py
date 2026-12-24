@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from korapy import tracker
+from korapy import admission, tracker
 
 if TYPE_CHECKING:
     from korapy.eligibility import StartRequest, TicketRow
@@ -24,7 +24,10 @@ if TYPE_CHECKING:
 #: already-claimed tickets before new starts, so in-flight work is not
 #: starved by new tickets. Research waits its turn with the starts: it
 #: claims and launches exactly like one.
-KIND_GROUP = {"resume": 0, "fix": 0, "review": 0, "start": 1, "research": 1}
+KIND_GROUP = {
+    **dict.fromkeys(admission.WAITING_KINDS, 0),
+    **dict.fromkeys(admission.FRESH_KINDS, 1),
+}
 
 
 @dataclass(frozen=True)

@@ -38,13 +38,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from korapy import accounts, board, tracker
+from korapy import accounts, admission, board, tracker
 
-#: The request kinds a policy may return (section 2 of `04-dispatch-loop.md`).
+#: The request kinds a policy may return (section 2 of `04-dispatch-loop.md`):
+#: every dispatch kind admission knows.
 #: `research` starts a research ticket with the research worker prompt;
 #: it claims and launches like `start` but finishes as a Findings
 #: comment, never a pull request.
-KINDS = ("start", "resume", "review", "fix", "research")
+KINDS = admission.KINDS
 
 
 class EligibilityError(ValueError):

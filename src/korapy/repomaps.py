@@ -9,9 +9,10 @@ the rename verb take these from here, never through the module that
 launches and stops agents.
 
 The same holds for the production liveness inputs below: every
-registry-to-store join goes through the maps above, so the loop pass
-and the board sweep feed one `status_live_keys` and never disagree
-on which claims count as live.
+registry-to-store join goes through the maps above, and the loop pass
+and the board sweep both ask `status_live_keys` which claims count as
+live. Their inputs still differ: the claiming pass feeds it no live
+units when it writes Status (#2439).
 """
 
 from collections.abc import Mapping
@@ -28,7 +29,7 @@ def resolved_entries(resolved, root):
     SettingsError naming the root, never a silent empty map or a bare
     KeyError, so the pass refuses with exit 4 instead of joining
     against a guess. Every reader of the shared map goes through
-    here, so the four sites cannot drift apart again.
+    here, so the sites cannot drift apart again.
     """
     try:
         return resolved[root]
@@ -370,45 +371,46 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     return present, live, cfg["gone_s"]
 
 
-def production_status_inputs(registered, *, now, path=None, mapping=None, git=None):
-    """`(live_units, agent_states, agent_tickets)` for the Status step's live set.
+def degraded_live_units(registered, *, now, path=None, mapping=None, git=None, read_orphans=None):
+    """`(live_units, problem)`: the live units, a dead listing read as none live.
 
-    The one builder of the Status step's liveness inputs: the live
-    units plus the registry ticket index, every repo a store key
-    through the one short-to-tracker map. The loop pass feeds these
-    into `status_live_keys`; the board sweep resolves the same set
-    through `production_status_live_keys`, which degrades per source
-    like the pass, so the two never disagree on which claims count as
-    live. `path` is the registry dir seam tests inject; production
-    reads the host registry. `git` names the origin-lookup seam for
-    entries without an explicit tracker repo; `mapping` is the pass's
-    one per-project short-to-tracker map, built when none is given.
-    Raises the settings error when the registry or project settings
-    are bad, and `units.Unreachable` when a unit listing fails.
+    The one resolver for the dead-unit-listing degradation, shared by
+    the input builder of `drive --plan` and `korapy why`
+    (`drive.production_plan_inputs`) and the board sweep
+    (`production_status_live_keys`): when the service manager is
+    unreachable no unit reads as live, `problem` is the
+    `units.Unreachable` that says why, and the caller keeps its
+    registry inputs and words its own note. `problem` is None on a
+    healthy read. `read_orphans` is the `production_orphan_inputs`
+    seam (None is the real builder); `path`, `mapping` and `git` pass
+    through to it. Raises the settings error when the registry or
+    project settings are bad: that is no outage, and never degrades.
     """
-    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
-    _, live_units, _ = production_orphan_inputs(registered, now=now, path=path, mapping=mapping)
-    agent_states, _, agent_tickets = production_stuck_inputs(
-        registered, now=now, path=path, mapping=mapping
-    )
-    return live_units, agent_states, agent_tickets
+    read = production_orphan_inputs if read_orphans is None else read_orphans
+    try:
+        _, live_units, _ = read(registered, now=now, path=path, git=git, mapping=mapping)
+    except units.Unreachable as problem:
+        return frozenset(), problem
+    return live_units, None
 
 
 def production_status_live_keys(registered, claims, *, now, path=None, mapping=None, git=None):
-    """`(live, note)`: the Status live set, degraded per source like the pass.
+    """`(live, note)`: the sweep's Status live set, degraded per source.
 
-    The one resolver the board sweep shares with the loop pass: the
-    live units plus the registry ticket index feed `status_live_keys`
+    The board sweep's resolver for which claims are live: the live
+    units plus the registry ticket index feed `status_live_keys`
     over `claims`, every repo a store key through the one
     short-to-tracker map, resolved once and threaded into both input
     builders. A dead unit listing degrades to no live units while the
-    registry inputs survive (with a note naming the cause), exactly
-    the pass's degradation, so the sweep derives the same set the
-    next loop pass derives instead of promoting a dead card the pass
-    would demote. `path` is the registry dir seam tests inject;
+    registry inputs survive (with a note naming the cause) through
+    `degraded_live_units`, the degradation `drive --plan` and `korapy
+    why` read too. The claiming pass, which writes Status, does not
+    read through here: it counts registry entries only, so a claim
+    with a live unit and no registry entry reads live here and not
+    there (#2439). `path` is the registry dir seam tests inject;
     production reads the host registry. `git` names the origin-lookup
     seam for entries without an explicit tracker repo; `mapping` is
-    the pass's one per-project short-to-tracker map, built when none
+    the caller's one per-project short-to-tracker map, built when none
     is given. Raises the settings error when the registry or project
     settings are bad: liveness itself is unknown then, and the caller
     holds every claim instead of demoting on partial knowledge.
@@ -417,13 +419,12 @@ def production_status_live_keys(registered, claims, *, now, path=None, mapping=N
     agent_states, _, agent_tickets = production_stuck_inputs(
         registered, now=now, path=path, mapping=mapping
     )
-    try:
-        _, live_units, _ = production_orphan_inputs(registered, now=now, path=path, mapping=mapping)
-    except units.Unreachable as problem:
-        live_units = frozenset()
-        note = f"cannot read live units, liveness reads from the registry ({problem})"
-    else:
-        note = None
+    live_units, problem = degraded_live_units(registered, now=now, path=path, mapping=mapping)
+    note = (
+        None
+        if problem is None
+        else f"cannot read live units, liveness reads from the registry ({problem})"
+    )
     return (
         status_live_keys(
             claims,

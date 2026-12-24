@@ -426,6 +426,32 @@ def orphan_release_count(events) -> int:
     )
 
 
+def skip_code(event) -> str:
+    """The reason code one `skip` journal event counts under. Pure.
+
+    Always a string, since the counts are JSON object keys: a code the
+    journal holds as another type reads as its text, and a missing or
+    empty one reads as `skip`.
+    """
+    return str(event.get("code") or "skip")
+
+
+def skipped_by_reason(events) -> dict[str, int]:
+    """Per-reason skip counts over drive journal events. Pure.
+
+    The one count behind both `pass_end` summaries (clean and crashed)
+    and the `drive_status` view, so the journal and the view never
+    disagree. Rows the claim path decided but never launched (a pass
+    with no launcher) count as skips, exactly as they were journaled.
+    """
+    skipped: dict[str, int] = {}
+    for item in events:
+        if item.get("event") == "skip":
+            code = skip_code(item)
+            skipped[code] = skipped.get(code, 0) + 1
+    return skipped
+
+
 def drive_status(
     *,
     now,
@@ -492,7 +518,6 @@ def drive_status(
     tail = entries[starts[-1] :]
     ends = [item for item in tail if item["event"] == "pass_end"]
     end = ends[-1] if ends else None
-    skipped: dict[str, int] = {}
     waits: list[dict[str, str]] = []
     readings: dict[str, str] = {}
     for item in tail:
@@ -507,8 +532,6 @@ def drive_status(
             ):
                 readings = dict(maybe)
         if item["event"] == "skip":
-            code = item.get("code") or "skip"
-            skipped[str(code)] = skipped.get(str(code), 0) + 1
             # One named wait per skipped ticket, in journal order: the
             # plan band names the ticket and the reason instead of a
             # bare count. Entries keep the journal's own words; the
@@ -516,7 +539,7 @@ def drive_status(
             waits.append(
                 {
                     "ticket": item.get("ticket"),
-                    "code": str(code),
+                    "code": skip_code(item),
                     "reason": item.get("reason"),
                 }
             )
@@ -562,7 +585,7 @@ def drive_status(
         "starts_remaining": None if effective is None else max(0, effective - used),
         "max_starts_per_day": effective,
         "started": sum(1 for item in tail if item["event"] == "start"),
-        "skipped_by_reason": skipped,
+        "skipped_by_reason": skipped_by_reason(tail),
         "waits": waits,
         "branch_readings": readings,
         "released": orphan_release_count(tail),
