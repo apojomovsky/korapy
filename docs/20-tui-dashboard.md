@@ -101,7 +101,7 @@ and an underline, each formatting only what the snapshot sent:
   carries (`pipeline.total`, new in #1402), showing `merged`
   where it fits, plus the drive day-cap count
   (`drive.starts_today` over `drive.max_starts_per_day`, reading
-  `N/M starts today`) where it fits. The TUI never counts what
+  `N of M starts today`) where it fits. The TUI never counts what
   the server did not send: it never tallies ticket stages
   itself, and the counts left the Limits table for this strip.
 - **Data-problem lines.** One line per unreadable source behind
@@ -490,7 +490,7 @@ bar below 80 columns, and the `q`/`Esc` destinations (opener,
 Home); no non-ASCII byte in the ASCII frame; no banned section
 2.5 word on screen; every row within the frame width at 60, 80
 and 120 columns; the five state sentences (loading, no
-session, unknown agent, ended, live), plus the saved-copy
+session, unknown agent, ended, following), plus the saved-copy
 first row and the single down sentence below the header; a
 `NO_COLOR` frame that keeps every glyph and word.
 
@@ -507,8 +507,10 @@ since when:
   titles), then one counts line from the server: the slots part,
   the role parts, then the project parts (`3 of 6 slots`,
   `2 workers, 1 reviewer`, `proj-a 1, proj-b 1`, joined on screen
-  with ` | `). The TUI counts
-  nothing itself: roles read `agents_summary.by_role`, projects
+  with ` | `). In this line the TUI counts nothing itself except
+  the running-long fallback below, for a server without that
+  tally (the table title and the group dividers do count the rows
+  they list): roles read `agents_summary.by_role`, projects
   read `capacity.by_project` (the only server-sent per-project
   tally; `agents_summary` carries roles, statuses and the
   running-long tally, never
