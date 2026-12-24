@@ -2601,7 +2601,14 @@ class DefaultUnitTrees(unittest.TestCase):
             seen.update(kw)
             return view_rows
 
+        gathered = {}
+
+        def fake_gather(**kw):
+            gathered.update(kw)
+            return {"issues": []}
+
         with (
+            mock.patch("korapy.tickets.gather", side_effect=fake_gather),
             mock.patch("korapy.snapshot._settings_root", return_value=None),
             mock.patch("korapy.settings.load", return_value=resolved_settings()),
             mock.patch("korapy.projects.load_all", return_value=[]),
@@ -2623,6 +2630,8 @@ class DefaultUnitTrees(unittest.TestCase):
             kwargs = snapshot.collect_kwargs()
         self.assertEqual(kwargs["unit_trees"], "TABLE")
         self.assertEqual(seen.get("trees"), "TABLE")
+        # The ticket section judges workers by these same rows.
+        self.assertIs(gathered.get("registry_view"), view_rows)
 
 
 class CollectKwargsOpsRoot(unittest.TestCase):

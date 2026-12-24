@@ -731,7 +731,8 @@ def host_trees(own_prefix=None, *, registered=None, entries=None, host=None):
     The one liveness reading every judge of a live agent goes through,
     so the cap, the doctor, the agent list and the dashboard agree.
     Units are the ids under a registered project's prefix or
-    `own_prefix` (None reads `agents.unit_prefix` from the settings).
+    `own_prefix` (None reads `agents.unit_prefix` as the doctor does,
+    from the ops root above the working directory, else the host).
     `registered` and `entries` reuse a listing the caller already
     holds; None loads it here, and an unreadable project registry
     leaves the own prefix alone. Never raises: whatever cannot be read
@@ -742,7 +743,7 @@ def host_trees(own_prefix=None, *, registered=None, entries=None, host=None):
 
     try:
         if own_prefix is None:
-            own_prefix = settings.load()["agents.unit_prefix"]
+            own_prefix = settings.load(root=settings.find_root(os.getcwd()))["agents.unit_prefix"]
         if registered is None:
             try:
                 registered = projects.load_all()

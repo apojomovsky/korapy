@@ -334,19 +334,19 @@ def agent_units(ids, prefixes):
 
 
 def _show_tree(names, run):
-    """`{unit: (load state, active state, main pid)}` for the named units.
+    """`{unit: (active state, main pid)}` for the named units.
 
     One batched `systemctl show` for every name. None when the manager
     cannot be asked (never "every unit dead"): the caller falls back to
     heartbeat-only liveness. The manager answers a block for every name,
-    `not-found` for a unit it does not know, so a name missing here was
+    `inactive` for a unit it does not know, so a name missing here was
     not answered: the caller must not read it as dead.
     """
     argv = [
         "systemctl",
         "--user",
         "show",
-        "--property=Id,LoadState,ActiveState,MainPID",
+        "--property=Id,ActiveState,MainPID",
         "--",
         *names,
     ]
@@ -370,9 +370,9 @@ def _show_tree(names, run):
             main = int(entry.get("MainPID") or 0)
         except ValueError:
             main = 0
-        if not entry.get("LoadState") or not entry.get("ActiveState"):
+        if not entry.get("ActiveState"):
             continue
-        found[name] = (entry["LoadState"], entry["ActiveState"], main)
+        found[name] = (entry["ActiveState"], main)
     return found
 
 
@@ -460,10 +460,11 @@ def tree_table(names, *, now=None, run=default_run, read=None, listdir=None, clo
     none and never name a command); only descendants list, never the
     agent itself. `procs` is None when ages are uncomputable (an
     unreadable boot time or clock tick): aliveness still stands, but
-    busyness reads unknown. A unit the manager does not know, or one no
-    longer loaded, reads `{"alive": False, "procs": []}`: dead is data,
-    not an error. A unit the answer leaves out, or answers without its
-    states, is missing from the table: unread, so its heartbeat decides,
+    busyness reads unknown. A unit in none of `LIVE_STATES` (one
+    the manager does not know answers `inactive`) reads
+    `{"alive": False, "procs": []}`: dead is data, not an error. The
+    active state alone decides, as in the unit listing. A unit the
+    answer leaves out, or answers without that state, is missing from the table: unread, so its heartbeat decides,
     never dead. None reads when the manager cannot be asked at all:
     every caller falls back to heartbeat-only liveness, never worse.
 
@@ -499,8 +500,8 @@ def tree_table(names, *, now=None, run=default_run, read=None, listdir=None, clo
     for name in wanted:
         if name not in shown:
             continue
-        loaded, active, main = shown[name]
-        states[name] = (loaded == "loaded" and active in LIVE_STATES, main)
+        active, main = shown[name]
+        states[name] = (active in LIVE_STATES, main)
     boot = None
     if tick is not None and any(alive and main > 0 for alive, main in states.values()):
         boot = _boot_time(read)

@@ -14,7 +14,20 @@ import time
 import unittest
 from unittest import mock
 
-from korapy import cli, doctor, launch, projects, registry, settings, snapshot, units, why
+from korapy import (
+    cli,
+    doctor,
+    drive,
+    launch,
+    projects,
+    registry,
+    repomaps,
+    settings,
+    snapshot,
+    tickets,
+    units,
+    why,
+)
 from tests.test_launch import OpsCase, roomy
 
 #: The agents' units run under the default prefix while the ops root is
@@ -138,8 +151,6 @@ class CapReadsUnitTrees(TreesCase):
         table.assert_called_once_with([])
 
     def test_project_counts_and_the_drive_gate_read_the_same_trees(self):
-        from korapy import drive
-
         self.two_busy_agents()
         registered = projects.load_all()
         cfg = registry.config()
@@ -204,6 +215,58 @@ class ReadersAgree(TreesCase):
     def test_a_broken_registry_is_an_error_row_not_a_traceback(self):
         with mock.patch.object(registry, "visible", side_effect=registry.RegistryError("gone")):
             self.assertEqual(doctor.load_registry_rows(PREFIX, registry.config()), ((), "gone"))
+
+
+class ProjectFilePrefix(TreesCase):
+    """An unregistered ops root names its prefix in korapy.toml: every reader uses it."""
+
+    UNIT = "solo-agent-lib-1"
+
+    def setUp(self):
+        super().setUp()
+        # The one registration belongs to another root, so nothing but
+        # this root's korapy.toml names the prefix.
+        with open(os.path.join(projects.projects_dir(), "ops.toml"), "w", encoding="utf-8") as h:
+            h.write(f'name = "ops"\nunit_prefix = "ops-agent-"\nroot = "{self.tmp}/other"\n')
+        path = os.path.join(self.root, settings.PROJECT_FILE)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("[agents]\n", '[agents]\nunit_prefix = "solo-agent-"\n'))
+        self.enterContext(contextlib.chdir(self.root))
+        self.agent(self.UNIT, 1, age=900, busy=True)
+
+    def test_the_doctor_reads_it(self):
+        rows, _error = doctor.load_registry_rows("solo-agent-", registry.config())
+        self.assertEqual([state for _entry, state in rows], [registry.LIVE])
+
+    def test_the_agent_list_reads_it(self):
+        self.assertEqual(self.listing(), {self.UNIT: registry.LIVE})
+
+    def test_why_reads_it(self):
+        (row,) = why._production_agents(None, "lib", 1, [], "lib")
+        self.assertEqual(row["state"], registry.LIVE)
+
+    def test_the_project_counts_read_it(self):
+        counts = launch.project_live_counts(projects.load_all(), self.listed, registry.config())
+        self.assertEqual(counts, {"ops": 1})
+
+    def test_the_drive_gate_reads_it(self):
+        maps = {"ops": {"lib": "example/lib"}}
+        with mock.patch.object(units, "list_units", self.listed):
+            live = drive._default_live(projects.load_all(), mapping=maps)
+        self.assertEqual(live, {("ops", "example/lib", 1)})
+
+    def test_the_ticket_section_reads_it(self):
+        store = mock.Mock()
+        store.poll_snapshot.return_value = []
+        store.claims_all.return_value = {}
+        maps = {"ops": {"lib": "example/lib"}}
+        with mock.patch.object(repomaps, "production_repo_maps", return_value=maps):
+            found = tickets.gather(
+                now=time.time(), drive_view={}, store=store, project_by_repo={}, record_lists={}
+            )
+        self.assertEqual(found["live_workers"], {("example/lib", 1)})
 
 
 class HostTrees(TreesCase):
