@@ -89,16 +89,16 @@ def _tracker_for(entry, tracker_factory):
 def _production_live(store, *, now=None, path=None):
     """``{(repo, number)}`` with a live agent, or None when unreadable.
 
-    The Status step's live input, rebuilt here so the sweep and the
-    loop pass agree on what drifted: the store's claims filtered
-    through the one shared resolver the pass feeds ``sync_all``
-    (``repomaps.production_status_live_keys``). A ticket counts while
+    The Status step's live input for the sweep: the store's claims
+    filtered through ``repomaps.production_status_live_keys``. The
+    claiming pass feeds ``sync_all`` a set built from the registry
+    alone, so a claim with a live unit and no registry entry still
+    reads differently there (#2439). A ticket counts while
     a live unit works it, or its newest registry entry is live or
     stale (the same aliveness the orphan rule reads), so a card whose
-    agent is dying still derives Claimed here instead of flapping
-    against the next loop pass. A dead unit listing degrades
-    per-source like the pass (the registry inputs survive, with a
-    note), instead of collapsing the whole set to unknown. ``path``
+    agent is dying still derives Claimed here, as it does in the
+    loop pass. A dead unit listing degrades per source (the registry
+    inputs survive, with a note), instead of collapsing the whole set to unknown. ``path``
     is the registry dir seam tests inject; production reads the host
     registry. Any other host-state failure reads as unknown liveness
     (None): the sweep then keeps today's behavior (every claim

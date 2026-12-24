@@ -254,11 +254,12 @@ class DegradedLiveUnitsTest(unittest.TestCase):
             self.read(settings.SettingsError("bad registry"))
 
     def test_only_the_resolver_degrades_a_dead_listing(self):
-        found = {(name, func) for name, func, _line in scan(outage_handlers)}
+        # A list, not a set: a second copy inside an allowed function fails.
+        found = sorted((name, func) for name, func, _line in scan(outage_handlers))
         # The claiming pass answers an outage differently: it skips
         # orphan recovery and never substitutes an empty live set.
         self.assertEqual(
-            found, {("repomaps.py", "degraded_live_units"), ("drive.py", "_launching_pass_body")}
+            found, [("drive.py", "_launching_pass_body"), ("repomaps.py", "degraded_live_units")]
         )
 
 

@@ -726,7 +726,12 @@ class SweepCapTest(SweepCase):
 
 
 class LiveAgreementCase(SweepCase):
-    """The sweep and the loop pass read liveness through one resolver. Fakes only.
+    """The sweep and the plan inputs agree on which claims are live. Fakes only.
+
+    The "loop" side is `drive.production_plan_inputs`, the builder
+    behind `drive --plan` and `korapy why`. The claiming pass, which
+    writes Status, builds its live set without the live units and is
+    not covered here (#2439).
 
     The project names its repo short (``app``) while the board store
     claims the tracker spelling (``example/demo``); the registry and
@@ -772,11 +777,12 @@ class LiveAgreementCase(SweepCase):
         )
 
     def loop_live(self, store, now):
-        """The pass's own live set over the store's claims.
+        """The live set the plan inputs give over the store's claims.
 
-        Built by the pass's real input builder
-        (`drive.production_plan_inputs`), so a change to how the pass
-        degrades or keys its liveness shows up here. Only the foreign
+        Built by the real `drive.production_plan_inputs` (`drive
+        --plan` and `korapy why`), so a change to how it degrades or
+        keys liveness shows up here. This is not the claiming pass's
+        Status live set (see the class docstring). Only the foreign
         worktree read is faked: it asks the host's service manager.
         """
         with (
