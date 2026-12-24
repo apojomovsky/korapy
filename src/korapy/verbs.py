@@ -1067,7 +1067,9 @@ VERBS: tuple[Verb, ...] = (
     },
     {
         "name": "leakcheck",
-        "summary": ("scan messages, branch, body and added diff lines for private terms"),
+        "summary": (
+            "scan messages, branch, body, added diff lines and added paths for private terms"
+        ),
         "args": [],
         "flags": ["--base", "--body", "--json", "--ops"],
         "access": "read",

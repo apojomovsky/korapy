@@ -1,9 +1,10 @@
 """`korapy leakcheck`: the leak guard as a verb.
 
 Scans the commit messages in ``<base>..HEAD``, the current branch name, the
-added diff lines of that range, and a PR body file when given, against the
-ops root's private terms. Finding lines name the matched term, so this output
-stays on the ops side: never paste it into the shared side.
+added diff lines of that range, the paths it adds (new files, copies, rename
+targets), and a PR body file when given, against the ops root's private terms.
+Finding lines name the matched term, so this output stays on the ops side:
+never paste it into the shared side.
 """
 
 import argparse
@@ -25,11 +26,12 @@ class CollectError(Exception):
 
 
 def collect(base, cwd, *, git=gitrun.run, body_file=None):
-    """`(messages, branch, diff, body)` for the range (all seams injected).
+    """`(messages, branch, diff, paths, body)` for the range (all seams injected).
 
     `messages` is a list of ``(sha, message)`` pairs, `branch` the current
     branch name (empty when detached), `diff` the unified diff of the range,
-    and `body` the body file text (None when no file was given).
+    `paths` the paths it adds, and `body` the body
+    file text (None when no file was given).
     """
     log = gitrun.read(
         git,
@@ -55,6 +57,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
         f"cannot diff {base}..HEAD",
         CollectError,
     )
+    paths = diffscope.added_paths(base, git, cwd, CollectError)
     body = None
     if body_file is not None:
         try:
@@ -63,10 +66,10 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
         except (OSError, UnicodeDecodeError) as err:
             reason = getattr(err, "strerror", None) or str(err)
             raise CollectError(f"cannot read body file {body_file}: {reason}") from None
-    return messages, branch, diff, body
+    return messages, branch, diff, paths, body
 
 
-def scan_range(messages, branch, diff, body, terms):
+def scan_range(messages, branch, diff, paths, body, terms):
     """Every finding in what `collect` read: the one scan of both leak gates.
 
     With no finding, `CollectError` when undecodable bytes or NULs could hide a term:
@@ -76,9 +79,10 @@ def scan_range(messages, branch, diff, body, terms):
     if branch:
         findings.extend(leakguard.check_branch(branch, terms))
     findings.extend(leakguard.check_diff(diff, terms))
+    findings.extend(leakguard.check_paths(paths, terms))
     if body is not None:
         findings.extend(leakguard.check_body(body, terms))
-    if not findings and leakguard.may_hide(messages, branch, diff, terms):
+    if not findings and leakguard.may_hide(messages, branch, diff, paths, terms):
         raise CollectError(
             "cannot scan: undecodable bytes or NULs in the range and a private term is non-ASCII"
         )
@@ -252,8 +256,9 @@ def add_parser(sub) -> None:
 
     p = sub.add_parser(
         "leakcheck",
-        help="scan messages, branch, body and added diff lines for private terms",
-        description="Scan <base>..HEAD (commit messages, added diff lines), "
+        help="scan messages, branch, body, added diff lines and added paths for private terms",
+        description="Scan <base>..HEAD (commit messages, added diff lines, the "
+        "paths of new, copied and renamed files), "
         "the current branch name, and a PR body file when given, against "
         "the ops root's private terms. Exit 1 names each finding; "
         "exit 4 means the range cannot be read, or undecodable bytes or "

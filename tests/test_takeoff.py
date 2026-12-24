@@ -30,6 +30,7 @@ from korapy import (
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge
 from tests.test_gitrun import NOT_NEWLINES, stub_git
+from tests.test_leakcli import read_name
 from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
@@ -1294,8 +1295,8 @@ class TakeoffCase(unittest.TestCase):
         term = leakguard.Term("term", "example-term", "korapy.toml")
         for char in NOT_NEWLINES:
             diff = f"+++ b/a\n@@ -0,0 +1,1 @@\n+x{char}\u2014 example-term\n".encode()
-            answers = {"log": b"", "branch": b"work\n", "diff": diff}
-            with self.subTest(char=ascii(char)), stub_git(lambda args: answers[args[0]]):
+            answers = {"log": b"", "branch": b"work\n", "diff": diff, "paths": b""}
+            with self.subTest(char=ascii(char)), stub_git(lambda args: answers[read_name(args)]):
                 self.assertEqual(
                     takeoff._check_leak(self.work, "main", None, [term]).status, "fail"
                 )
@@ -1305,8 +1306,8 @@ class TakeoffCase(unittest.TestCase):
     def test_a_term_or_em_dash_on_a_line_that_starts_with_plus_plus_fails(self):
         term = leakguard.Term("term", "example-term", "korapy.toml")
         diff = "+++ b/a c\t\n@@ -0,0 +6,2 @@\n+++ x\n+++ \u2014 example-term\n".encode()
-        answers = {"log": b"", "branch": b"work\n", "diff": diff}
-        with stub_git(lambda args: answers[args[0]]):
+        answers = {"log": b"", "branch": b"work\n", "diff": diff, "paths": b""}
+        with stub_git(lambda args: answers[read_name(args)]):
             leak = takeoff._check_leak(self.work, "main", None, [term])
             dash = takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
         self.assertEqual((leak.status, dash.status), ("fail", "fail"))
@@ -1335,6 +1336,16 @@ class TakeoffCase(unittest.TestCase):
         self.assertIn("at notes.md:1: ", dash.detail)
         self.assertEqual(takeoff._check_leak(self.work, self.base, None, [term]).status, "fail")
 
+    def test_a_term_only_in_a_path_fails_and_is_not_named(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        os.makedirs(os.path.join(self.work, "example-term"))
+        self.write("example-term/empty.txt", "", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("docs(thing): add notes", cwd=self.work)
+        leak = takeoff._check_leak(self.work, self.base, None, [term])
+        self.assertEqual(leak.status, "fail")
+        self.assertNotIn("example-term", leak.detail + leak.fix)
+
     def test_a_real_binary_file_fails_the_leak_check_only(self):
         term = leakguard.Term("term", "example-term", "korapy.toml")
         self.commit_bytes(b"\x89PNG\x00\xff\n" + "\u2014 example-term\n".encode())
@@ -1351,8 +1362,8 @@ class TakeoffCase(unittest.TestCase):
     def test_a_term_undecodable_bytes_may_hide_is_a_usage_error(self):
         term = leakguard.Term("term", "\u9867\u5ba2", "korapy.toml")
         diff = b"diff --git a/a b/a\n+++ b/a\n@@ -0,0 +1,1 @@\n+" + term.text.encode("euc_jp")
-        answers = {"log": b"", "branch": b"work\n", "diff": diff}
-        with stub_git(lambda args: answers[args[0]]):
+        answers = {"log": b"", "branch": b"work\n", "diff": diff, "paths": b""}
+        with stub_git(lambda args: answers[read_name(args)]):
             with self.assertRaisesRegex(takeoff.TakeoffError, "^cannot scan: undecodable bytes"):
                 takeoff._check_leak(self.work, "main", None, [term])
             ascii_term = leakguard.Term("term", "Acme", "korapy.toml")

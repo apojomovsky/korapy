@@ -53,6 +53,52 @@ class Change(NamedTuple):
     pure_rename: bool  # also true for a pure copy: no new content either way
 
 
+def _rows(listing, failing, error):
+    """`(status, paths)` per entry of a `--name-status -z` listing.
+
+    A listing that does not pair up raises `error`: a path was cut or lost.
+    """
+    fields = listing.split("\0")
+    whole = not fields.pop()
+    rows = []
+    i = 0
+    while i < len(fields):
+        status = fields[i]
+        end = i + (3 if status[:1] in ("R", "C") else 2)
+        paths = fields[i + 1 : end]
+        whole = whole and bool(status) and end <= len(fields) and all(paths)
+        rows.append((status, paths))
+        i = end
+    if not whole:
+        raise error(f"{failing}: unexpected git diff output")
+    return rows
+
+
+def added_paths(base, git, cwd, error):
+    """Each path that HEAD has and `base` has not, in git's order.
+
+    That is the path of an added or copied file and the new path of a renamed
+    one. A path that `base` already has, deleted or changed since, is not
+    news. NUL ends a name, so an odd one is whole; the options undo the
+    user's config that would hide a path. A git that fails raises `error`.
+    """
+    args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "--no-renames",
+        "-z",
+        "--name-status",
+        "--diff-filter=A",
+        f"{base}..HEAD",
+        "--",
+    ]
+    failing = f"cannot list the paths in {base}..HEAD"
+    listing = gitrun.read(git, args, cwd, failing, error)
+    return [path for _, paths in _rows(listing, failing, error) for path in paths]
+
+
 def changes(base, git, cwd=None, pathspec=()):
     """Added, copied, modified and renamed files in base...HEAD.
 
@@ -70,19 +116,14 @@ def changes(base, git, cwd=None, pathspec=()):
     ]
     if pathspec:
         args += ["--", *pathspec]
-    out = gitrun.read(git, args, cwd, f"cannot list the changes in {base}...HEAD", DiffError)
-    fields = [f for f in out.split("\0") if f]
+    failing = f"cannot list the changes in {base}...HEAD"
     result = []
-    i = 0
-    while i < len(fields):
-        status = fields[i]
-        if status[0] in "RC":
-            old, new = fields[i + 1], fields[i + 2]
-            i += 3
+    for status, paths in _rows(gitrun.read(git, args, cwd, failing, DiffError), failing, DiffError):
+        if len(paths) == 2:
+            old, new = paths
             result.append(Change(new, old, status[1:] == "100"))
         else:
-            result.append(Change(fields[i + 1], None, False))
-            i += 2
+            result.append(Change(paths[0], None, False))
     return result
 
 

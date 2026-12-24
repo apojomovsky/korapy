@@ -37,7 +37,7 @@ Decided on 2026-10-26, meeting R1 to R7:
   The tracker is a setting (`tracker.repo`), so either can be overridden. Material meant only for the operator always goes to the ops side, whatever the visibility: decision questions, coordinator notes, the journal. A decision question about a project ticket is posted in the ops repository and links to the ticket. If a project's visibility changes later, its tickets stay where they are; `doctor` reports the mismatch.
 - **Name of the ops repository:** `<project>_ops` by default, overridable with `--ops-name`.
 - **The leak guard.** The ops `korapy.toml` lists private terms: names, hostnames, client names, or regular expressions. korapy always adds the ops repository's own name and path, the host name and home paths. The list itself never leaves the ops side. It is checked in two places:
-  - **takeoff:** commit messages, the branch name, the PR body and added lines in the diff;
+  - **takeoff:** commit messages, the branch name, the PR body, and the added lines and added paths in the diff;
   - **the tracker adapter:** a comment or ticket that matches is refused before it is posted.
 
   A match is exit 1 and names the term and where it was found. Prompts tell agents what is private, but the guard is the enforcement. In the inline layout with no terms listed, the guard checks only the built-in ones.

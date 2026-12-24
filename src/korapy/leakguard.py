@@ -46,7 +46,7 @@ class Match(NamedTuple):
 
 class Finding(NamedTuple):
     """A match plus where it was found: ``commit <sha8>``, ``branch``,
-    ``body`` or ``diff <path>:<line>``."""
+    ``body``, ``diff <path>:<line>`` or ``path <path>``."""
 
     term: Term
     where: str
@@ -128,14 +128,15 @@ def _with_builtins(configured, ops_root, *, host, home, ops_name):
     return found
 
 
-def _excerpt(line):
-    """The matching line, stripped and cut to EXCERPT_LEN characters.
+def _printable(text):
+    """`text` with a space for each character that does not print (a line
+    separator, a control character): a report line stays whole and harmless."""
+    return "".join(char if char.isprintable() else " " for char in text)
 
-    A character that does not print (a line separator, a control character of
-    a binary file) becomes a space: a report line stays whole and harmless.
-    """
-    shown = "".join(char if char.isprintable() else " " for char in line)
-    return shown.strip()[:EXCERPT_LEN]
+
+def _excerpt(line):
+    """The matching line, printable, stripped and cut to EXCERPT_LEN characters."""
+    return _printable(line).strip()[:EXCERPT_LEN]
 
 
 def _undecodable_spelling(lowered):
@@ -166,7 +167,7 @@ def _names_non_ascii(term):
     return term.kind == "pattern" and bool(_NON_ASCII_ESCAPE.search(term.text))
 
 
-def may_hide(messages, branch, diff, terms):
+def may_hide(messages, branch, diff, paths, terms):
     """Whether undecodable bytes in scanned text could hide one of `terms`.
 
     So can a NUL: in UTF-16, some characters are bytes that decode to others.
@@ -176,6 +177,7 @@ def may_hide(messages, branch, diff, terms):
         return False
     scanned = [message for _, message in messages]
     scanned.append(branch)
+    scanned.extend(paths)
     scanned.extend(added.text for added in addedlines.added_lines(diff))
     return any(gitrun.UNDECODABLE in text or addedlines.NUL in text for text in scanned)
 
@@ -305,6 +307,20 @@ def check_diff(unified, terms):
                 where, excerpt = f"diff {added.where}", _excerpt(added.text)
                 found.append(Finding(term, where, added.line, start + 1, excerpt))
     return found
+
+
+def check_paths(paths, terms):
+    """Scan each path a range adds; `where` is ``path <path>``.
+
+    A path is one text even when it holds a newline, so a term is looked for in
+    the whole of it, separators included. The line is always 1.
+    """
+    compiled = _compile(terms)
+    return [
+        Finding(term, f"path {_printable(path)}", 1, start + 1, _excerpt(path))
+        for path in paths
+        for term, start in _line_matches(path, compiled)
+    ]
 
 
 def guard_text(text, terms):

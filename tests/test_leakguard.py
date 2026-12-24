@@ -273,7 +273,7 @@ class TargetsTest(unittest.TestCase):
         for char in NOT_NEWLINES:
             with self.subTest(char=ascii(char)):
                 diff = f"+++ b/a.txt\n@@ -0,0 +1,1 @@\n+x{char}\ufffd\n"
-                self.assertTrue(leakguard.may_hide([], "", diff, terms(term)))
+                self.assertTrue(leakguard.may_hide([], "", diff, [], terms(term)))
 
     def test_a_second_files_header_is_not_scanned_as_content(self):
         dashed = leakguard.Term("term", "acme-client", "korapy.toml")
@@ -427,7 +427,7 @@ class NonAsciiTermInBinaryTest(unittest.TestCase):
     def check(self, data, *names):
         rules = [leakguard.Term("term", name, "korapy.toml") for name in names]
         diff = self.diff(data)
-        self.assertTrue(leakguard.may_hide([], "", diff, rules))
+        self.assertTrue(leakguard.may_hide([], "", diff, [], rules))
         return [found.term.text for found in leakguard.check_diff(diff, rules)]
 
     def test_random_bytes_hold_no_term(self):
