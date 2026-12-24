@@ -151,7 +151,9 @@ class VerbTest(RepoCase):
 
         leakcli.collect("main", self.repo, git=git)
         (diff,) = [args for args in calls if read_name(args) == "diff"]
-        self.assertEqual(diff, [*addedlines.DIFF_ARGV, "main..HEAD", "--"])
+        self.assertEqual(diff, [*addedlines.DIFF_ARGV, "main...HEAD", "--"])
+        (paths,) = [args for args in calls if read_name(args) == "paths"]
+        self.assertEqual(paths[-2:], ["main...HEAD", "--"])
 
     def test_a_clean_repo_exits_0(self):
         ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
@@ -406,8 +408,8 @@ class BinaryFileTest(RepoCase):
                 self.assertEqual(len(err.splitlines()), 1)
 
 
-class PathTest(RepoCase):
-    """The verb on file paths: a term there needs no added line to leak."""
+class TermRepo(RepoCase):
+    """A repository checked for the one private term `example-term`."""
 
     FOUND = "example-term (korapy.toml)"
 
@@ -439,6 +441,10 @@ class PathTest(RepoCase):
         code, out, err = self.check(base)
         self.assertEqual((code, err), (1, ""))
         self.assertEqual(out.splitlines()[::2], [f"path {path}: {self.FOUND}" for path in paths])
+
+
+class PathTest(TermRepo):
+    """The verb on file paths: a term there needs no added line to leak."""
 
     def test_a_term_in_the_path_of_a_new_file_is_found(self):
         for name, data in (
@@ -548,6 +554,72 @@ class PathTest(RepoCase):
         self.assertEqual(len(err.splitlines()), 1)
 
 
+class BehindTest(TermRepo):
+    """A branch is charged with what it adds, not with what its base took away."""
+
+    def setUp(self):
+        super().setUp()
+        self.land("example-term/a.txt", b"ordinary\n")
+        self.land("b.txt", b"one\nexample-term\n")
+        self.git("checkout", "-q", "-b", "feature")
+        self.land("clean.txt", b"ordinary\n")
+        self.git("checkout", "-q", "master")
+        self.git("rm", "-q", "example-term/a.txt")
+        self.land("b.txt", b"one\n")
+        self.commit_empty("remove example-term")
+        self.git("checkout", "-q", "feature")
+
+    def test_what_the_base_removed_later_is_clean(self):
+        self.assertEqual(self.check("master"), (0, "", ""))
+
+    def test_a_path_or_line_the_branch_adds_is_found_behind_and_merged(self):
+        self.land("docs/example-term.txt", b"ordinary\n")
+        self.land("c.txt", b"example-term\n")
+        for state in ("behind", "merged"):
+            with self.subTest(state=state):
+                code, out, err = self.check("master")
+                self.assertEqual((code, err), (1, ""))
+                self.assertEqual(
+                    out.splitlines()[::2],
+                    [f"diff c.txt:1: {self.FOUND}", f"path docs/example-term.txt: {self.FOUND}"],
+                )
+            self.merge("master")
+
+    def test_a_line_or_path_a_merge_brings_back_is_found(self):
+        self.merge("master")
+        self.git("checkout", "-q", "HEAD^1", "--", "b.txt", "example-term/a.txt")
+        self.land_tree()
+        code, out, _ = self.check("master")
+        self.assertEqual(code, 1)
+        self.assertIn("diff b.txt:2: ", out)
+        self.assertIn("path example-term/a.txt: ", out)
+
+    def test_with_two_merge_bases_an_added_path_and_line_are_found(self):
+        old = self.rev("feature")
+        self.merge("master")
+        self.git("checkout", "-q", "master")
+        self.merge(old, "--no-ff")
+        self.git("checkout", "-q", "feature")
+        self.land("example-term.txt", b"example-term\n")
+        code, out, err = self.check("master")
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("diff example-term.txt:1: ", out)
+        self.assertIn("path example-term.txt: ", out)
+
+    def test_no_merge_base_is_exit_4(self):
+        self.git("checkout", "-q", "--orphan", "fresh")
+        self.land_tree()
+        code, out, err = self.check("master")
+        self.assertEqual((code, out), (4, ""))
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertIn("cannot diff master...HEAD: ", err)
+        self.assertIn("no merge base", err)
+
+    def merge(self, ref, *options):
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        self.git(*ident, "merge", "-q", "--no-edit", *options, ref)
+
+
 class GitFailureTest(unittest.TestCase):
     """The verb over a fake git: no real git and no repository."""
 
@@ -555,8 +627,8 @@ class GitFailureTest(unittest.TestCase):
     READS = (
         ("log", "cannot list main..HEAD"),
         ("branch", "cannot read the branch name"),
-        ("diff", "cannot diff main..HEAD"),
-        ("paths", "cannot list the paths in main..HEAD"),
+        ("diff", "cannot diff main...HEAD"),
+        ("paths", "cannot list the paths in main...HEAD"),
     )
     RAISES = (
         (FileNotFoundError(2, "No such file or directory", "git"), "cannot run git: No such file"),

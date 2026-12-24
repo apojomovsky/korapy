@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
-# pre-commit: format check, ruff check, plus a staged-line scan. No
-# tests here: the full suite is the CI and takeoff gate, not a
-# per-commit gate, so a commit pays seconds, not minutes. Install with:
+# pre-commit: format check, ruff check, plus a scan of the staged lines
+# and paths. No tests here: the full suite is the CI and takeoff gate, not
+# a per-commit gate, so a commit pays seconds, not minutes. Install with:
 # make setup-hooks
 #
 # Three gates, all on the content about to be committed, whatever the
 # form of the commit (plain, `-a`, with paths, `--amend`). The format and
 # ruff checks read the worktree files of the Python names in it, which is
 # exact whenever the index matches the worktree and approximate when it
-# does not; the scan reads the diff itself, so it is always exact.
+# does not; the scan reads the diff itself, so it is always exact: the
+# lines it adds, and the paths it adds for personal data.
 # `make check` and CI repeat the format and ruff checks. Takeoff
 # and pre-push repeat the scan over every commit of the branch
-# (src/korapy/rangescan.py), because git runs no pre-commit hook for
-# `git rebase --continue`, `git am`, or a merge or cherry-pick it concludes.
+# (src/korapy/rangescan.py, which reads this one too), because git runs no
+# pre-commit hook for `git rebase --continue`, `git am`, or a merge or
+# cherry-pick it concludes.
 set -uo pipefail
 
 # Git exports GIT_DIR, GIT_INDEX_FILE and friends for the repo being
 # committed; a fixture git call inheriting them would act on this repo
 # instead of its own scratch repo. Drop them first, but keep the name of
-# the index for the two diffs below, and only for them: `git commit -a`
+# the index for the two reads below, and only for them: `git commit -a`
 # and `git commit PATH` build the commit in a temporary index, and the
 # repository's own index does not hold what they commit.
 commit_index="${GIT_INDEX_FILE:-}"
@@ -47,15 +49,7 @@ if [ "${#staged_py[@]}" -gt 0 ]; then
     }
 fi
 
-GIT_INDEX_FILE="$commit_index" git diff --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --text --cached -U0 \
-    | uv run --locked --quiet python -c '
-import sys
-from korapy import gitrun, staged
-found = staged.scan_diff(gitrun.decode(sys.stdin.buffer.read()))
-for line in staged.format_report(found):
-    print(line, file=sys.stderr)
-sys.exit(1 if found else 0)
-' || {
+uv run --locked --quiet python -c 'import sys; from korapy import rangescan; sys.exit(rangescan.pre_commit(sys.argv[1]))' "$commit_index" || {
     echo "pre-commit: staged scan refused the commit (see lines above)" >&2
     exit 1
 }

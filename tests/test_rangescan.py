@@ -14,6 +14,7 @@ from tests.test_hooks import clean_env
 DASH = "one \u2014 two\n"
 MARKER = "<" * 7 + " ours\n"
 EMAIL = "write to jane@" + "private.example\n"
+NAME = "jane@" + "private.example"
 ZERO = "0" * 40
 
 
@@ -133,6 +134,114 @@ class Merges(ScanRepo):
         self.assertIn(f"commit {sha[:7]}: b.md:1: ", line)
 
 
+class Paths(ScanRepo):
+    """Personal data in a path needs no added line to be found."""
+
+    def found(self, sha, path=NAME):
+        return f"commit {sha[:7]}: path {path}: personal-data: email address {NAME!r}"
+
+    def test_the_path_of_a_new_or_empty_or_binary_file_is_found(self):
+        for text in ("clean\n", "", b"\x89PNG\x00\xff\n"):
+            with self.subTest(text=text):
+                self.git("reset", "-q", "--hard", self.base)
+                sha = self.commit(NAME, text)
+                self.assertEqual(self.scan(), [self.found(sha)])
+
+    def test_the_target_of_a_rename_or_copy_is_found_and_the_source_is_not(self):
+        self.git("config", "diff.renames", "copies")
+        copy = self.commit(NAME, "base\n")
+        self.assertEqual(self.scan(), [self.found(copy)])
+        self.git("mv", NAME, "clean.md")
+        self.git("commit", "-q", "-m", "chore: x")
+        self.assertEqual(self.scan(copy), [])
+        before = self.git("rev-parse", "HEAD")
+        self.git("mv", "clean.md", NAME)
+        self.git("commit", "-q", "-m", "chore: x")
+        self.assertEqual(self.scan(before), [self.found(self.git("rev-parse", "HEAD"))])
+
+    def test_a_change_in_place_or_a_delete_is_not_reported(self):
+        old = self.commit(NAME, "clean\n")
+        self.commit(NAME, "more\n")
+        self.git("rm", "-q", NAME)
+        self.git("commit", "-q", "-m", "chore: x")
+        self.assertEqual(self.scan(old), [])
+
+    def test_a_path_a_later_commit_removes_is_found(self):
+        sha = self.commit(NAME, "clean\n")
+        self.git("rm", "-q", NAME)
+        self.git("commit", "-q", "-m", "chore: x")
+        self.assertEqual(self.scan(), [self.found(sha)])
+
+    def test_a_merge_is_charged_only_with_a_path_no_parent_has(self):
+        self.git("checkout", "-q", "-b", "side")
+        side = self.commit(NAME, "side\n")
+        self.git("checkout", "-q", "master")
+        self.commit("b.md", "ours\n")
+        self.git("merge", "-q", "--no-commit", "--no-ff", "side")
+        other = f"new-{NAME}"
+        merge = self.commit(other, "merge\n")
+        self.assertEqual(len(self.scan()), 2)
+        (line,) = self.scan("side")
+        self.assertTrue(line.startswith(f"commit {merge[:7]}: path {other}: "), line)
+        self.assertIn(self.found(side), self.scan())
+
+    def test_the_branch_diff_reports_the_paths_it_adds_since_the_merge_base(self):
+        self.commit(NAME, "clean\n")
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit("b.md", "topic\n")
+        self.git("checkout", "-q", "master")
+        self.git("rm", "-q", NAME)
+        self.git("commit", "-q", "-m", "chore: x")
+
+        def net():
+            return rangescan.scan_net("topic", "master", str(self.repo), git=gitrun.run)
+
+        self.assertEqual(net(), [])
+        self.git("checkout", "-q", "topic")
+        self.commit(f"new-{NAME}", "")
+        (line,) = net()
+        self.assertTrue(line.startswith(f"branch diff: path new-{NAME}: "), line)
+
+    def test_a_replace_ref_hides_no_path(self):
+        clean = self.commit("b.md", "clean\n")
+        self.git("reset", "-q", "--hard", self.base)
+        bad = self.commit(NAME, "")
+        self.git("replace", bad, clean)
+        self.assertEqual(self.scan(), [self.found(bad)])
+
+
+class OneReading(ScanRepo):
+    """The hook reads a staged change with the git calls of the range gate."""
+
+    def test_the_two_gates_differ_only_in_the_revisions(self):
+        calls = []
+
+        def git(args, cwd=None, **options):
+            calls.append((args, options))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        self.assertEqual(rangescan.pre_commit("some-index", git=git), 0)
+        rangescan.scan_net("HEAD", "main", None, git=git)
+        hook, gate = calls[:2], calls[2:]
+        for (staged_args, options), (range_args, _) in zip(hook, gate, strict=True):
+            self.assertEqual(options["env"]["GIT_INDEX_FILE"], "some-index")
+            swapped = ["main...HEAD" if arg == "--cached" else arg for arg in staged_args]
+            self.assertEqual(swapped, range_args)
+
+    def test_an_unread_index_is_refused_on_one_line(self):
+        for failing in ("-U0", "--name-status"):
+
+            def broken(args, cwd=None, *, failing=failing, **options):
+                code = 128 if failing in args else 0
+                return subprocess.CompletedProcess(args, code, "", "fatal: broken\n")
+
+            err = io.StringIO()
+            with self.subTest(failing=failing), redirect_stderr(err):
+                self.assertEqual(rangescan.pre_commit("some-index", git=broken), 1)
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn("fatal: broken", err.getvalue())
+
+
 class Net(ScanRepo):
     def test_a_line_a_merge_keeps_after_the_base_removed_it_is_found(self):
         self.commit("a.md", EMAIL)
@@ -177,7 +286,7 @@ class FailClosed(ScanRepo):
 
     def test_any_failing_read_raises(self):
         self.commit("a.md", "clean\n")
-        for failing in ("rev-list", "diff"):
+        for failing in ("rev-list", "diff", "--name-status"):
 
             def broken(args, cwd=None, *, failing=failing):
                 if failing in args:

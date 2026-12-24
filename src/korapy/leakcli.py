@@ -1,8 +1,9 @@
 """`korapy leakcheck`: the leak guard as a verb.
 
 Scans the commit messages in ``<base>..HEAD``, the current branch name, the
-added diff lines of that range, the paths it adds (new files, copies, rename
-targets), and a PR body file when given, against the ops root's private terms.
+lines and the paths (new files, copies, rename targets) the branch adds since
+its merge base with the base (``<base>...HEAD``), and a PR body file when
+given, against the ops root's private terms.
 Finding lines name the matched term, so this output stays on the ops side:
 never paste it into the shared side.
 """
@@ -29,9 +30,10 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     """`(messages, branch, diff, paths, body)` for the range (all seams injected).
 
     `messages` is a list of ``(sha, message)`` pairs, `branch` the current
-    branch name (empty when detached), `diff` the unified diff of the range,
-    `paths` the paths it adds, and `body` the body
-    file text (None when no file was given).
+    branch name (empty when detached), `diff` the unified diff from the merge
+    base, `paths` the paths that diff adds, and `body` the body file text
+    (None when no file was given). With no merge base there is no diff to
+    read, and git's refusal is a `CollectError`.
     """
     log = gitrun.read(
         git,
@@ -50,14 +52,13 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     branch = gitrun.read(
         git, ["branch", "--show-current"], cwd, "cannot read the branch name", CollectError
     ).strip()
+    # From the merge base: what the base removed since is not the branch's doing.
+    span = f"{base}...HEAD"
     diff = gitrun.read(
-        git,
-        [*addedlines.DIFF_ARGV, f"{base}..HEAD", "--"],
-        cwd,
-        f"cannot diff {base}..HEAD",
-        CollectError,
+        git, [*addedlines.DIFF_ARGV, span, "--"], cwd, f"cannot diff {span}", CollectError
     )
-    paths = diffscope.added_paths(base, git, cwd, CollectError)
+    failing = f"cannot list the paths in {span}"
+    paths = diffscope.added_paths([span], git, cwd, failing, CollectError)
     body = None
     if body_file is not None:
         try:
@@ -257,11 +258,12 @@ def add_parser(sub) -> None:
     p = sub.add_parser(
         "leakcheck",
         help="scan messages, branch, body, added diff lines and added paths for private terms",
-        description="Scan <base>..HEAD (commit messages, added diff lines, the "
-        "paths of new, copied and renamed files), "
+        description="Scan the commit messages in <base>..HEAD, the lines and "
+        "the paths (new, copied and renamed files) added since the merge "
+        "base with <base>, "
         "the current branch name, and a PR body file when given, against "
         "the ops root's private terms. Exit 1 names each finding; "
-        "exit 4 means the range cannot be read, or undecodable bytes or "
+        "exit 4 means the range cannot be read or has no merge base, or undecodable bytes or "
         "NULs could hide a non-ASCII term. Binary files are scanned too. Finding "
         "lines name the matched term, so keep this output on the ops side: "
         "never paste it into the shared side.",

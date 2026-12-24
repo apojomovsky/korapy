@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# pre-push: refuse force pushes and remote deletes, scan the lines of every
-# pushed commit, then run the type check plus the tests the push touches.
+# pre-push: refuse force pushes and remote deletes, scan the lines and
+# paths of every pushed commit, then run the type check plus the tests the
+# push touches.
 #
 # A push is a force when the remote ref is not an ancestor of what is pushed:
 # it drops the branch tip for every other agent and clone. A rewrite needs the
@@ -8,9 +9,9 @@
 #   KORAPY_FORCE_PUSH_APPROVED=1 git push --force-with-lease
 # New branches always pass. Install with: make setup-hooks
 #
-# After the guard, `rangescan.pre_push()` applies the pre-commit line rules
-# to every pushed commit. No proof skips it: a proof is about a tree, and a
-# line that a later commit removed is only in the history.
+# After the guard, `rangescan.pre_push()` applies the pre-commit line and
+# path rules to every pushed commit. No proof skips it: a proof is about a
+# tree, and what a later commit removed is only in the history.
 #
 # Then one resolver decides the gate: `push.hook_decision()` in
 # src/korapy/push.py skips only on the shared proof for the identical clean

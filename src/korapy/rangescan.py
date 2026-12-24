@@ -1,17 +1,20 @@
-"""The staged-line rules over every commit of a range.
+"""The pre-commit rules over a staged change, and over every commit of a range.
 
 Git runs no `pre-commit` hook for `git rebase --continue`, `git am`, or a
 cherry-pick or merge it concludes by itself, so those commits reach the later
 gates unscanned. The `pre-push` hook and the takeoff ritual read their range
-here: each commit on its own, so a line that a later commit removes is still
-found. The rules are `staged`'s and the parser is `addedlines`'.
+here: each commit on its own, so a line or a path that a later commit removes
+is still found. The `pre-commit` hook reads its index here too, so the gates
+cannot differ. The rules are `staged`'s, and the parsers are `addedlines` for
+the lines and `diffscope` for the paths.
 
-A range that cannot be read raises `gitrun.GitError`: it is never clean.
+A change that cannot be read raises `gitrun.GitError`: it is never clean.
 """
 
+import functools
 import sys
 
-from korapy import addedlines, gitrun, staged
+from korapy import addedlines, diffscope, gitenv, gitrun, staged
 
 #: The branch every range starts from: what it holds is already public. The
 #: full name, because a local tag called `origin/master` wins over the short one.
@@ -19,29 +22,35 @@ BASE = "refs/remotes/origin/master"
 
 #: What to do about a finding, for the end of a report.
 HINT = (
-    "a later commit does not remove the line from the branch history: rewrite the "
+    "a later commit does not remove the line or path from the branch history: rewrite the "
     "unpushed commit that adds it; when it is already pushed, tell the maintainer"
 )
 
 #: The same when only the whole branch has one: `scan` found no commit to rewrite.
-NET_HINT = "the branch still holds a line that its base does not: remove the line in a new commit"
+NET_HINT = "the branch still holds a line or path that its base does not: remove it in a new commit"
+
+
+def _real(git):
+    """`git` reading the real objects: a `git replace` ref would show others."""
+    return lambda args, cwd: git(["--no-replace-objects", *args], cwd)
 
 
 def _read(git, args, cwd, failing):
-    """One git read of the real objects: a `git replace` ref would show others."""
-    return gitrun.read(git, ["--no-replace-objects", *args], cwd, failing)
+    return gitrun.read(_real(git), args, cwd, failing)
 
 
 def _diff(git, revisions, cwd, failing):
-    """The findings in the lines the diff of `revisions` adds."""
+    """The findings in the lines and the paths the diff of `revisions` adds."""
     args = [*addedlines.DIFF_ARGV, "-U0", *revisions, "--"]
-    return staged.scan_diff(_read(git, args, cwd, failing))
+    found = staged.scan_diff(_read(git, args, cwd, failing))
+    paths = diffscope.added_paths(revisions, _real(git), cwd, failing, gitrun.GitError)
+    return found + staged.scan_paths(paths)
 
 
 def _added_by(sha, parents, cwd, git):
-    """The findings in the lines `sha` adds that none of its parents has.
+    """The findings in the lines and paths `sha` adds that none of its parents has.
 
-    A merge adds a line only when the diff against each parent does: a line
+    A merge adds one only when the diff against each parent does: what comes
     from one side belongs to that side's own commit.
     """
     if not parents:
@@ -82,6 +91,21 @@ def scan_net(tip, base, cwd, *, git):
     """
     found = _diff(git, [f"{base}...{tip}"], cwd, f"cannot diff {base}...{tip}")
     return staged.format_report(found, "branch diff")
+
+
+def pre_commit(index, cwd=None, *, git=gitrun.run):
+    """The `pre-commit` gate over the index file `index`: 0 when clean, else 1."""
+    env = {**gitenv.clean_env(), "GIT_INDEX_FILE": index}
+    try:
+        found = _diff(
+            functools.partial(git, env=env), ["--cached"], cwd, "cannot diff the staged change"
+        )
+    except gitrun.GitError as err:
+        print(f"pre-commit: {err}", file=sys.stderr)
+        return 1
+    for line in staged.format_report(found):
+        print(line, file=sys.stderr)
+    return 1 if found else 0
 
 
 def _pushed(text):

@@ -9,18 +9,19 @@ hook proves only what is cheap at commit time:
 - a scan of the staged added lines for the mechanical rules that need no
   test run: em-dash characters, merge-conflict markers, the
   personal-data patterns the public tree forbids, and per-line ignores
-  with no reason behind them.
+  with no reason behind them;
+- the personal-data patterns again, over the paths the change adds.
 
-Pure core, thin shell: `scan_diff` decides over the diff text, `python_files`
-over staged names; the hook in `.githooks/pre-commit` supplies both from
-git and runs the formatter. Tests inject strings; nothing here touches
-git, the network, or the tree.
+Pure core, thin shell: `scan_diff` decides over the diff text, `scan_paths`
+over the added paths, `python_files` over staged names; `rangescan` and the
+hook in `.githooks/pre-commit` supply them from git. Tests inject strings;
+nothing here touches git, the network, or the tree.
 """
 
 import re
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
-from korapy import addedlines
+from korapy import addedlines, leakguard
 
 #: The project's format check, kept in step with the Makefile `lint`
 #: target (`uv format --check ...`). The hook runs it; named here so the
@@ -134,10 +135,13 @@ PYTHON_SUFFIX = ".py"
 
 
 class Finding(NamedTuple):
-    """A rule hit: where it is, which rule, and the offending excerpt."""
+    """A rule hit: where it is, which rule, and the offending excerpt.
+
+    `line` is None when the hit is in the path itself.
+    """
 
     path: str
-    line: int
+    line: Optional[int]
     rule: str
     excerpt: str
 
@@ -256,7 +260,8 @@ def scan_diff(diff):
     Every added line under a file header counts. One with no header above it
     cannot be placed, so that fails the gate closed. A binary file is scanned
     for personal data only. Anything with no added lines (a pure rename, a
-    mode change, a deletion) is clean: there is nothing to scan.
+    mode change, a deletion) has nothing to scan here: `scan_paths` reads the
+    paths.
     """
     found = []
     for lines in addedlines.added_files(diff or ""):
@@ -266,6 +271,23 @@ def scan_diff(diff):
     return found
 
 
+def scan_paths(paths):
+    """The personal data in the paths a change adds: one Finding per hit.
+
+    The other rules are about lines. A path starts at the root of the tree, so
+    a home directory committed there counts like one further down.
+    """
+    return [
+        Finding(leakguard.printable(path), None, RULE_PERSONAL, hit)
+        for path in paths
+        for hit in personal_hits(f"/{path}")
+    ]
+
+
 def format_report(findings, source="pre-commit"):
     """A report line per finding, starting with `source`; empty when the scan is clean."""
-    return [f"{source}: {f.path}:{f.line}: {f.rule}: {f.excerpt}" for f in findings]
+    return [
+        f"{source}: {f'path {f.path}' if f.line is None else f'{f.path}:{f.line}'}: "
+        f"{f.rule}: {f.excerpt}"
+        for f in findings
+    ]
