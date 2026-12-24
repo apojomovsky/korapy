@@ -427,7 +427,7 @@ class NonAsciiTermInBinaryTest(unittest.TestCase):
     def check(self, data, *names):
         rules = [leakguard.Term("term", name, "korapy.toml") for name in names]
         diff = self.diff(data)
-        self.assertTrue(leakguard.may_hide([], "", diff, rules))
+        self.assertTrue(leakguard.may_hide([], "", diff, [], rules))
         return [found.term.text for found in leakguard.check_diff(diff, rules)]
 
     def test_random_bytes_hold_no_term(self):
