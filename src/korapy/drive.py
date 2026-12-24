@@ -2153,6 +2153,21 @@ def run_clean_pr_reviews(
     return {"started": started, "forge_calls": calls, "limited": limited, "blocked": blocked}
 
 
+#: The resume refusals no later pass can clear by retrying.
+RESUME_UNCLAIMED = "unclaimed"
+RESUME_EXHAUSTED = "exhausted"
+RESUME_UNDRIVEN = "undriven"
+PERMANENT_RESUME_REFUSALS = frozenset({RESUME_UNCLAIMED, RESUME_EXHAUSTED, RESUME_UNDRIVEN})
+
+
+class ResumeRefused(RuntimeError):
+    """A resume refused before launching, with a structured reason `code`."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def _run_answer_settlement(
     items,
     *,
@@ -2310,7 +2325,7 @@ def _run_answer_settlement(
             raise RuntimeError(f"{repo}#{number}: no pass row, resume refused")
         holder = getattr(row, "agent", "") or ""
         if not holder or not is_managed_agent(holder):
-            raise RuntimeError(f"{repo}#{number}: unclaimed, resume refused")
+            raise ResumeRefused(RESUME_UNCLAIMED, f"{repo}#{number}: unclaimed, resume refused")
         step = worker_resume_plan(
             resumes,
             repo,
@@ -2327,10 +2342,12 @@ def _run_answer_settlement(
                 f"(resume {attempt} of {resume_max})"
             )
         if step[0] == "exhausted":
-            raise RuntimeError(f"resumes exhausted, held for the maintainer")
+            raise ResumeRefused(RESUME_EXHAUSTED, "resumes exhausted, held for the maintainer")
         project = owners.get(key)
         if not project:
-            raise RuntimeError(f"{repo}#{number}: no driving project, resume refused")
+            raise ResumeRefused(
+                RESUME_UNDRIVEN, f"{repo}#{number}: no driving project, resume refused"
+            )
         wait = refused_plan(slot_refused, repo, number, now=moment, max_s=refused_max)
         if wait[0] == "wait":
             _, wait_s, kind, why = wait
@@ -2397,6 +2414,7 @@ def _run_answer_settlement(
             refused,
             table,
             comments_by_key,
+            refusal_codes=outcome["refusal_codes"],
             tracker_factory=tracker_factory,
             labels_tracker_factory=labels_tracker_factory,
             now=moment,
@@ -2413,25 +2431,13 @@ def _run_answer_settlement(
     }
 
 
-def _permanent_resume_refusal(reason) -> bool:
-    """Whether a refused resume can never converge by retrying. Pure.
-
-    An unclaimed holder, an exhausted resume budget, and a missing
-    driving project never resolve on a later pass, so a stale refusal
-    for one hands the ticket back like a refused close. Backoff waits
-    and other launcher errors may still converge, so they keep
-    retrying.
-    """
-    text = str(reason or "").lower()
-    return "unclaimed" in text or "resumes exhausted" in text or "no driving project" in text
-
-
 def _relabel_stale_answer_refusals(
     due,
     refused,
     table,
     comments_by_key,
     *,
+    refusal_codes,
     tracker_factory,
     labels_tracker_factory=None,
     now,
@@ -2444,26 +2450,25 @@ def _relabel_stale_answer_refusals(
     `due` and `refused` are the settlement's own lists, `table` maps keys
     to pass rows and `comments_by_key` the comments just read. A refused
     `"close"` older than `max_age_s` can never converge by retrying, and
-    neither can a refused `"resume"` whose reason is permanently
-    unresumable (an unclaimed holder, an exhausted budget, or no driving
-    project), so the loop hands those tickets back: the label goes on
-    first, then the journal entry, so the next pass lists them as
-    decisions through the offline label path. Backoff waits and other
-    launcher errors keep retrying instead (a holder may reappear, and
-    the resume budget escalates on its own path). A ticket the tracker
-    cannot label defers to a later pass. Returns the relabeled keys in
-    sorted order.
+    neither can a refused `"resume"` whose code in `refusal_codes` is in
+    `PERMANENT_RESUME_REFUSALS` (an unclaimed holder, an exhausted
+    budget, or no driving project; the refusal text is never read), so
+    the loop hands those tickets back: the label goes on first, then the
+    journal entry, so the next pass lists them as decisions through the
+    offline label path. Backoff waits and other launcher errors keep
+    retrying instead (a holder may reappear, and the resume budget
+    escalates on its own path). A ticket the tracker cannot label defers
+    to a later pass. Returns the relabeled keys in sorted order.
     """
     from korapy import answer as answer_mod
 
     refused_keys = {(repo, number) for repo, number, _ in refused or ()}
     action_by_key = {(repo, number): action for repo, number, action in due or ()}
-    reason_by_key = {(repo, number): reason for repo, number, reason in refused or ()}
     close_keys = {key for key, action in action_by_key.items() if action == "close"}
     resume_keys = {
         key
         for key, action in action_by_key.items()
-        if action == "resume" and _permanent_resume_refusal(reason_by_key.get(key))
+        if action == "resume" and refusal_codes.get(key) in PERMANENT_RESUME_REFUSALS
     }
     targets = sorted((close_keys | resume_keys) & refused_keys)
     rows = [table[key] for key in targets if key in (table or {})]
@@ -5150,7 +5155,9 @@ def settle_answers(due, *, tracker_factory, resume_one, events=None, now=0.0, ou
     it, and journals one `answer-resume` event. A refused close or
     resume is never recorded and journals nothing, so the next pass
     retries it instead of losing the answer. Returns `{"closed": [...],
-    "resumed": [...], "refused": [...]}`.
+    "resumed": [...], "refused": [...], "refusal_codes": {...}}`, where
+    `refusal_codes` maps a ticket to the `ResumeRefused` code its resume
+    raised; any other error carries no code.
     """
     import io as _io
 
@@ -5159,6 +5166,7 @@ def settle_answers(due, *, tracker_factory, resume_one, events=None, now=0.0, ou
     closed = []
     resumed = []
     refused = []
+    refusal_codes = {}
     for repo, number, action in due or ():
         ref = f"{repo}#{number}"
         if action == "close":
@@ -5195,6 +5203,8 @@ def settle_answers(due, *, tracker_factory, resume_one, events=None, now=0.0, ou
             except Exception as problem:
                 print(f"{ref}: answer resume refused ({problem}), left held", file=trouble)
                 refused.append((repo, number, f"{problem}"))
+                if isinstance(problem, ResumeRefused):
+                    refusal_codes[(repo, number)] = problem.code
                 continue
             resumed.append((repo, number))
             print(f"{ref}: maintainer answered, worker resumed", file=stream)
@@ -5203,7 +5213,12 @@ def settle_answers(due, *, tracker_factory, resume_one, events=None, now=0.0, ou
                     events.append({"event": "answer-resume", "at": now, "ticket": ref})
                 except Exception:
                     pass
-    return {"closed": closed, "resumed": resumed, "refused": refused}
+    return {
+        "closed": closed,
+        "resumed": resumed,
+        "refused": refused,
+        "refusal_codes": refusal_codes,
+    }
 
 
 #: The proceeding kinds the summary counts after starts, in order.
@@ -12220,8 +12235,38 @@ def _worktree_size(path):
         return 0
 
 
+def _newly_opened_tickets(before, after, now):
+    """Tickets with an open entry in `after` that `before` did not hold open. Pure.
+
+    Compared per entry and ticket: a fresh agent on a ticket an older
+    open entry already names reads as new, and so does an open entry
+    whose ticket changed since `before`.
+    """
+
+    def opened(entries):
+        found = set()
+        for entry in entries:
+            ticket = registry.ticket_of(entry)
+            if ticket is None:
+                continue
+            if registry.status(entry, now) in (registry.FINISHED, registry.GONE):
+                continue
+            found.add((entry.get("id"), entry.get("started_at"), ticket))
+        return found
+
+    return frozenset(ticket for _id, _at, ticket in opened(after) - opened(before))
+
+
 def sweep_worktree_rows(
-    ops_root, hroots, *, live, worktrees_setting, gc_plan, pr_index_fn, git_run
+    ops_root,
+    hroots,
+    *,
+    live,
+    worktrees_setting,
+    gc_plan,
+    pr_index_fn,
+    git_run,
+    opened=frozenset(),
 ):
     """`(removable, kept, notes, roots)` planning one root's worktree phase.
 
@@ -12236,7 +12281,9 @@ def sweep_worktree_rows(
     silent. The live-unit hold check is ticket-scoped: only a
     ticket-named branch can read as held, while an unreadable live
     set (`live is None`) keeps every planned registered row with the
-    "live units unreadable" reason, ticket-named or not. `roots`
+    "live units unreadable" reason, ticket-named or not. `opened`
+    holds the tickets a registry entry opened on since the plan: the
+    re-check keeps their worktrees like a live unit's. `roots`
     holds the worktree roots the remover is contained to. A repo the
     sweep cannot read is noted and skipped, never fatal: other repos
     still sweep.
@@ -12293,6 +12340,14 @@ def sweep_worktree_rows(
                         (
                             row.path,
                             f"a live unit holds ticket {ticket[0]}-{ticket[1]}",
+                        )
+                    )
+                    continue
+                if ticket is not None and ticket in opened:
+                    kept.append(
+                        (
+                            row.path,
+                            f"an agent opened ticket {ticket[0]}-{ticket[1]} since the plan",
                         )
                     )
                     continue
@@ -12416,12 +12471,14 @@ def reclaim_sweep(
     re-listed just before `hygiene.apply` with freshly resolved live
     tags, so a reappeared worktree is kept with its fresh reason.
     `entries_fn` and `live_fn` are the optional apply-time readers for
-    the other two snapshots: when set, the sweep re-reads both after
-    planning and just before `hygiene.apply`, so a reopened entry or
-    a unit started since the plan is kept too; without them the plan
-    snapshot stands (the `drive reclaim` verb's single pass). A
-    re-read that finds the registry unreadable (a None return or a
-    raising reader) keeps every due row: nothing is proven.
+    the other two snapshots: when set, the sweep re-reads both once
+    per phase, after planning it and before its whole re-verification
+    (the worktree re-check, then `hygiene.apply`), so a reopened entry
+    or a unit started by then is kept too, with its fresh reason. A
+    unit that starts during the re-verification or the removals is
+    still missed. Without them the plan snapshot stands. A re-read that
+    finds the registry unreadable (a None return or a raising reader)
+    keeps every due row and worktree: nothing is proven.
     A root whose rules are unusable is skipped with a note; other
     roots still sweep. Roots sharing ground across different ops
     roots are all skipped: one tree never sweeps under two owners.
@@ -12469,6 +12526,19 @@ def reclaim_sweep(
     )
     if swept_images and resolve_tags is None:
         raise settings.SettingsError(f"[hygiene.{swept_images[0]}] needs the tag script seam")
+
+    def reread():
+        """The apply-time `(entries, live)`, None for an unreadable one."""
+        try:
+            fresh_entries = entries_fn() if entries_fn is not None else entries
+        except (settings.SettingsError, OSError):
+            fresh_entries = None
+        try:
+            fresh_live = live_fn() if live_fn is not None else live
+        except (settings.SettingsError, OSError):
+            fresh_live = None
+        return fresh_entries, fresh_live
+
     removed: list[str] = []
     kept: list[tuple[str, str]] = []
     wt_roots_all: list[str] = []
@@ -12493,29 +12563,38 @@ def reclaim_sweep(
             wt_roots_all.extend(wt_roots)
         victims.sort(key=lambda item: item[3], reverse=True)
         victims = victims[:max_paths]
-        if victims:
+        wt_entries, wt_live = reread() if victims else (None, None)
+        if victims and wt_entries is None:
+            kept.extend(
+                (path, "registry unreadable at apply") for _clone, path, _proof, _size in victims
+            )
+        elif victims:
+            opened = _newly_opened_tickets(entries, wt_entries, now)
             fresh_paths = set()
+            fresh_reasons = {}
             for root, rules, hroots in loaded:
                 if root in skipped:
                     continue
-                fresh, _, _, _ = sweep_worktree_rows(
+                fresh, fresh_kept, _, _ = sweep_worktree_rows(
                     root,
                     hroots,
-                    live=live,
+                    live=wt_live,
+                    opened=opened,
                     worktrees_setting=worktrees_setting,
                     gc_plan=gc_plan,
                     pr_index_fn=pr_index_fn,
                     git_run=git_run,
                 )
                 fresh_paths.update(path for _clone, path, _proof, _size in fresh)
+                fresh_reasons.update(fresh_kept)
             ground = [os.path.realpath(r) for r in wt_roots_all]
             remove_wt = make_remove(
                 [hroot for _root, _rules, hroots in loaded for hroot in hroots.values()]
                 + wt_roots_all
             )
             for _clone, path, _proof, size in victims:
-                if path not in fresh_paths:
-                    kept.append((path, "no longer planned"))
+                if path in fresh_reasons or path not in fresh_paths:
+                    kept.append((path, fresh_reasons.get(path, "no longer planned")))
                     continue
                 if not any(worktrees.inside(os.path.realpath(path), one) for one in ground):
                     kept.append((path, "escapes its declared root"))
@@ -12577,14 +12656,7 @@ def reclaim_sweep(
     if not removed and not ordered:
         return ReclaimOutcome([], kept, tuple(notes), True)
     wanted = set(ordered)
-    try:
-        apply_entries = entries_fn() if entries_fn is not None else entries
-    except (settings.SettingsError, OSError):
-        apply_entries = None
-    try:
-        apply_live = live_fn() if live_fn is not None else live
-    except (settings.SettingsError, OSError):
-        apply_live = None
+    apply_entries, apply_live = reread()
     if apply_entries is None:
         for row in ordered:
             kept.append((row.path, "registry unreadable at apply"))
@@ -12767,6 +12839,8 @@ def manual_reclaim(
     list_worktrees,
     worktrees_setting,
     state_path,
+    entries_fn=None,
+    live_fn=None,
     env=None,
     as_json=False,
     gc_plan=None,
@@ -12779,7 +12853,8 @@ def manual_reclaim(
     but at once (the period never gates a manual run) and with the
     stamp saved afterwards, so the next automatic sweep still waits
     its period. `entries` and `live` are values, not readers: a manual
-    run always sweeps, so nothing is lazily gated. Returns `OK` when
+    run always sweeps, so nothing is lazily gated; `entries_fn` and
+    `live_fn` are the sweep's apply-time re-readers. Returns `OK` when
     the sweep ran (even when nothing was reclaimable) and `NO` when
     it was skipped (disabled, no roots, or an unreadable registry:
     nothing is proven). When every root was skipped and nothing was
@@ -12818,6 +12893,8 @@ def manual_reclaim(
             live=live,
             list_worktrees=list_worktrees,
             worktrees_setting=worktrees_setting,
+            entries_fn=entries_fn,
+            live_fn=live_fn,
             env=env,
             gc_plan=gc_plan,
             pr_index_fn=pr_index_fn,

@@ -853,6 +853,8 @@ def cmd_drive_reclaim(args: argparse.Namespace) -> int:
         resolve_tags=diskcli.production_live_tags,
         entries=drive.production_registry_entries(),
         live=diskcli.production_live(),
+        entries_fn=drive.production_registry_entries,
+        live_fn=diskcli.production_live,
         list_worktrees=lambda root, setting: diskcli.ticket_worktrees(root, setting, run=gc.git),
         worktrees_setting=host_settings["git.worktrees"],
         state_path=drive.reclaim_stamp_path(),
