@@ -1244,23 +1244,29 @@ class Measured:
     pids: int | None = None
 
 
+def _finite_token(token):
+    """One procfs number token as a float, or None when unusable.
+
+    The one parse behind the loadavg and pressure-stall readers: a
+    non-finite token (`inf`, `nan`, an overflowing exponent) reads as
+    unknown, exactly like an unparsable one.
+    """
+    try:
+        value = float(token)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _first_float(text):
     """The first whitespace-separated number, or None when missing.
 
-    A non-finite first token (`inf`, `nan`, an overflowing exponent)
-    reads as unknown, exactly like a missing or unparsable one: the
+    A non-finite first token reads as unknown (`_finite_token`): the
     launch gate and the snapshot divide from here, so one crafted
     loadavg cannot saturate on one path and read unknown on the other.
     """
-    if not isinstance(text, str):
-        return None
-    try:
-        value = float(text.split()[0])
-    except (ValueError, IndexError):
-        return None
-    if not math.isfinite(value):
-        return None
-    return value
+    tokens = text.split() if isinstance(text, str) else []
+    return _finite_token(tokens[0]) if tokens else None
 
 
 def _valid_ncpu(cpu_count):
@@ -1333,15 +1339,12 @@ def _meminfo_mb(text):
 
 
 def _some_avg10(text):
-    """The `avg10=` value of a pressure-stall file, or None when missing."""
+    """The first `avg10=` value of a pressure-stall file, or None when unusable."""
     if not isinstance(text, str):
         return None
     for token in text.split():
         if token.startswith("avg10="):
-            try:
-                return float(token[len("avg10=") :])
-            except ValueError:
-                return None
+            return _finite_token(token[len("avg10=") :])
     return None
 
 

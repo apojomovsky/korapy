@@ -215,6 +215,24 @@ def _journal_locked(env=None):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def wait_seconds(value, where):
+    """One queue wait as finite seconds of zero or more, else a LaneError.
+
+    The one check for a lane wait, whichever source set it: the
+    `lanes.wait_s` setting and the `--wait-s` flag both read through
+    here, and `where` names the source in the message.
+    """
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(value)
+        wait_s = float(value)
+        if not math.isfinite(wait_s) or wait_s < 0:
+            raise ValueError(value)
+    except (ValueError, OverflowError):
+        raise LaneError(f"{where} {value!r} must be a number of zero or more seconds") from None
+    return wait_s
+
+
 def resolve_lane(name, resolved):
     """`(slots, wait_s)` for `name` from the resolved settings.
 
@@ -227,17 +245,9 @@ def resolve_lane(name, resolved):
         slots = resolved["lanes.tests"]
     else:
         slots = DEFAULT_SLOTS
-    wait_s = resolved["lanes.wait_s"]
     if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
         raise LaneError(f"lanes.tests {slots!r} must be a whole number of one or more")
-    if (
-        isinstance(wait_s, bool)
-        or not isinstance(wait_s, (int, float))
-        or not math.isfinite(wait_s)
-        or wait_s < 0
-    ):
-        raise LaneError(f"lanes.wait_s {wait_s!r} must be a number of zero or more seconds")
-    return slots, float(wait_s)
+    return slots, wait_seconds(resolved["lanes.wait_s"], "lanes.wait_s")
 
 
 def live_flock(path):
@@ -366,6 +376,8 @@ def run_in_lane(
 ):
     """Run `argv` in one of `slots` slots, waiting up to `wait_s`.
 
+    Polls every `POLL_S`, or sooner when less of the wait is left, so
+    a sub-second wait never overshoots by a whole poll.
     Takes the first free slot lock, runs the command through `run`
     (a required seam returning its exit code), appends the journal row
     while still holding the slot, then releases it. Past the deadline
@@ -381,15 +393,17 @@ def run_in_lane(
     """
     append = journal if journal is not None else (lambda row: append_journal(row, env))
     lock_paths = [slot_path(name, index, env) for index in range(slots)]
-    deadline = monotonic() + wait_s
+    queued_at = monotonic()
+    deadline = queued_at + wait_s
     taken = try_slot(lock_paths, flock)
     while taken is None:
-        if monotonic() >= deadline:
-            raise LaneTimeout(waited_s=monotonic() - (deadline - wait_s))
-        sleep(POLL_S)
+        moment = monotonic()
+        if moment >= deadline:
+            raise LaneTimeout(waited_s=moment - queued_at)
+        sleep(min(POLL_S, deadline - moment))
         taken = try_slot(lock_paths, flock)
     _, handle = taken
-    waited_s = monotonic() - (deadline - wait_s)
+    waited_s = monotonic() - queued_at
     start = monotonic()
     try:
         exit_code = run(list(argv), cwd)

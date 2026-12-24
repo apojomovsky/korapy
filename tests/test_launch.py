@@ -3099,6 +3099,61 @@ class CliTest(OpsCase):
             code = launchcli.run_verb(["stop", "lib", "5", "--root", bare], self.system.seams())
         self.assertEqual(code, 4)
 
+    def test_every_verb_reports_a_bare_root_like_the_other_root_flags(self):
+        pf = self.prompt_file()
+        verbs = (
+            ["launch", "lib", "5", "--prompt-file", pf],
+            ["resume", "lib", "5", "--message", "go"],
+            ["stop", "lib", "5"],
+            ["tail", "lib", "5"],
+        )
+        # The good root is the working directory: an explicit bare root
+        # must be refused, never replaced by the one found upward.
+        here = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, here)
+        for name in ("bare-1", "bare-2"):
+            bare = os.path.join(self.tmp, name)
+            os.makedirs(bare)
+            with self.assertRaises(settings.SettingsError) as shared:
+                settings.resolve_root(bare)
+            self.assertEqual(str(shared.exception), f"no korapy.toml in --root {bare}")
+            for argv in verbs:
+                with self.subTest(root=name, verb=argv[0]):
+                    out, errs = io.StringIO(), io.StringIO()
+                    with mock.patch("sys.stdout", out), mock.patch("sys.stderr", errs):
+                        code = launchcli.run_verb([*argv, "--root", bare], self.system.seams())
+                    self.assertEqual(code, 4)
+                    self.assertEqual(errs.getvalue(), f"korapy: {shared.exception}\n")
+        self.assertEqual(self.system.started, [])
+
+    def test_an_explicit_root_wins_over_the_one_found_upward(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        with open(os.path.join(other, settings.PROJECT_FILE), "w", encoding="utf-8") as h:
+            h.write("")
+        here = os.getcwd()
+        os.chdir(other)
+        self.addCleanup(os.chdir, here)
+        self.assertEqual(launchcli._root(argparse.Namespace(root=self.root)), self.root)
+        found = launchcli._root(argparse.Namespace(root=None))
+        self.assertEqual(os.path.realpath(found), os.path.realpath(other))
+
+    def test_no_root_above_the_working_directory_is_exit_4_naming_the_flag(self):
+        bare = os.path.join(self.tmp, "nowhere")
+        os.makedirs(bare)
+        here = os.getcwd()
+        os.chdir(bare)
+        self.addCleanup(os.chdir, here)
+        out, errs = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", errs):
+            code = launchcli.run_verb(["stop", "lib", "5"], self.system.seams())
+        self.assertEqual(code, 4)
+        self.assertEqual(
+            errs.getvalue(),
+            "korapy: no korapy.toml above the working directory: pass --root\n",
+        )
+
     def test_a_runtime_config_must_be_a_json_object(self):
         pf = self.prompt_file()
         cfg = os.path.join(self.tmp, "cfg.json")

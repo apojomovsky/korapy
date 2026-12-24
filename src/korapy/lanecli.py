@@ -12,7 +12,6 @@ the suite's verdict.
 """
 
 import argparse
-import math
 import os
 import time
 
@@ -74,12 +73,12 @@ def cmd_run(
         return USAGE
     if args.wait_s is not None:
         try:
-            wait_s = float(args.wait_s)
-        except (TypeError, ValueError):
+            wait_s = lane.wait_seconds(float(args.wait_s), "--wait-s")
+        except ValueError:
             _err(f"--wait-s {args.wait_s!r} must be a number of seconds")
             return USAGE
-        if isinstance(args.wait_s, bool) or not math.isfinite(wait_s) or wait_s < 0:
-            _err(f"--wait-s {args.wait_s!r} must be a number of zero or more seconds")
+        except lane.LaneError as err:
+            _err(str(err))
             return USAGE
     try:
         result = lane.run_in_lane(

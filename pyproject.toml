@@ -270,8 +270,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/heavycli.py" = ["TID251"]
 # One subprocess seam per operation, tests inject.
 "src/korapy/heavy.py" = ["TID251"]
-# Grandfathered function-level hub call.
-"src/korapy/hubcli.py" = ["TID251"]
 # One seam for every hub network call.
 "src/korapy/hub.py" = ["TID251"]
 # run_in_lane takes run; tests inject fakes.
