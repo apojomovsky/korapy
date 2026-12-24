@@ -36,5 +36,8 @@ auditing the other consumer's tests.
   launch and drive.
 - A change to one runner's behavior needs no audit of the other
   consumer's tests.
+- Since ticket 2461 both bodies call `gitrun`, which owns the argv, the
+  environment and the decoding of git output. The seams, their fakes and
+  their failure contracts stay separate.
 - A new consumer that needs git gets its own seam with its own fake,
   not a share of one of these two.

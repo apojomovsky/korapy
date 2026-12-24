@@ -1096,6 +1096,20 @@ class HygieneWireTest(DiskCase):
         self.assertIn(("/wt/acme/.worktrees/1102-slug", "acme"), listing.pairs)
         self.assertEqual(listing.mains, (os.path.realpath(os.path.join(ops, "main")),))
 
+    def test_an_undecodable_worktree_path_fails_the_listing(self):
+        ops = self.write_ops('[[repo]]\nname = "acme"\nclone.path = "main"\n')
+        for path, reason in (("/wt/5-caf\ufffd", "not valid UTF-8"), ("/wt/5-a\nb", "listing")):
+
+            def run(args, cwd, path=path):
+                text = f"worktree {path}\nbranch refs/heads/feat/5-a\n"
+                return SimpleNamespace(returncode=0, stdout=text, stderr="")
+
+            with self.subTest(path=ascii(path)):
+                listing = diskcli.ticket_worktrees(ops, ".worktrees/", run=run)
+                self.assertTrue(listing.failed)
+                self.assertEqual(listing.pairs, ())
+                self.assertIn(reason, listing.notes[0])
+
     def test_ticket_worktrees_reports_a_failed_listing(self):
         ops = self.write_ops('[[repo]]\nname = "acme"\nclone.path = "main"\n')
 

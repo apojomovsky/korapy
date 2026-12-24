@@ -3,8 +3,7 @@
 The caller resolves the `git.branch` and `git.worktrees` settings once,
 through `korapy.settings`, and passes the values in. This module never
 reads the registry, so it cannot disagree with the caller about a default.
-Every git call goes through the one seam `git`, which runs with
-`gitenv.clean_env()`.
+Every git call goes through the one seam `git`, whose body is `gitrun`.
 
 `ensure_worktree` picks a ticket's branch: the one that already has a
 worktree, else the one ticket branch that exists (local or on origin), else
@@ -17,9 +16,8 @@ main clone. Removal belongs to host hygiene, not here.
 
 import os
 import re
-import subprocess
 
-from korapy.gitenv import clean_env
+from korapy import gitrun
 
 TYPES = ("feat", "fix", "docs", "test", "ci", "build", "chore", "refactor", "perf", "revert")
 
@@ -48,17 +46,7 @@ class WorktreeError(RuntimeError):
 
 def git(args, cwd):
     """The one git seam here: a CompletedProcess; a failed command is not an error."""
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=clean_env(),
-            timeout=GIT_TIMEOUT_S,
-        )
-    except (OSError, subprocess.SubprocessError) as err:
-        raise WorktreeError(f"cannot run git in {cwd}: {err}") from None
+    return gitrun.run_or_raise(args, cwd, WorktreeError, timeout=GIT_TIMEOUT_S)
 
 
 def _tail(proc):
@@ -151,19 +139,49 @@ def branch_for(number, title, *, template):
     return branch
 
 
+#: The line keys of one `git worktree list --porcelain` record, in the
+#: order git prints them; keys that share a rank exclude each other.
+_LIST_RANK = {"HEAD": 1, "bare": 1, "branch": 2, "detached": 2, "locked": 3, "prunable": 4}
+
+
+def worktree_records(text):
+    """`[(path, ref)]` from `git worktree list --porcelain`, ref "" without one.
+
+    git prints a path as it is, so a line break in one starts a line that is
+    not git's. Any line out of place is refused with `WorktreeError`: the path
+    before it may be cut short and name another worktree. A path may still
+    hold bytes that did not decode: a caller that acts on one checks
+    `gitrun.is_exact`.
+    """
+    records: list[tuple[str, str]] = []
+    rank = None
+    # Not splitlines(): it also splits on characters a path may hold.
+    for line in (text or "").split("\n"):
+        key, _, value = line.partition(" ")
+        if not line:
+            rank = None
+        elif key == "worktree" and value and rank is None:
+            records.append((value, ""))
+            rank = 0
+        elif rank is not None and _LIST_RANK.get(key, 0) > rank:
+            rank = _LIST_RANK[key]
+            if key == "branch":
+                records[-1] = (records[-1][0], value)
+        else:
+            raise WorktreeError("the worktree listing has a line git does not print")
+    return records
+
+
 def parse_worktree_list(text):
-    """{abspath: branch} from `git worktree list --porcelain`.
+    """{abspath: branch} from `worktree_records`; refused like it.
 
     A detached or bare worktree maps to "".
     """
-    trees, path = {}, None
-    for line in (text or "").splitlines():
-        if line.startswith("worktree "):
-            path = os.path.normpath(line[len("worktree ") :].strip())
-            trees[path] = ""
-        elif line.startswith("branch refs/heads/") and path is not None:
-            trees[path] = line[len("branch refs/heads/") :].strip()
-    return trees
+    heads = "refs/heads/"
+    return {
+        os.path.normpath(path): ref[len(heads) :] if ref.startswith(heads) else ""
+        for path, ref in worktree_records(text)
+    }
 
 
 def ticket_branches(number, names):
@@ -252,7 +270,7 @@ def ensure_worktree(
 
     Refused with `WorktreeError` when the root escapes the clone, the main
     clone sits on the ticket's branch, a registered worktree for it is
-    missing, outside the root or has no `.git` file, a leftover directory is
+    missing, at a path that is not UTF-8, outside the root or has no `.git` file, a leftover directory is
     not a worktree on it, local and origin have diverged, origin cannot be
     fetched, or there is no branch and no title to derive one.
     """
@@ -297,6 +315,8 @@ def ensure_worktree(
     for path, current in trees.items():
         if current != branch:
             continue
+        if not gitrun.is_exact(path):
+            raise WorktreeError(f"{path} is registered for {branch} but is not valid UTF-8")
         if os.path.realpath(path) == main:
             raise WorktreeError(
                 f"the main clone {main} is on {branch}: switch it back to "

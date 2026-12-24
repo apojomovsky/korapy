@@ -156,11 +156,11 @@ def _err(text):
 
 def cmd_gc(args: argparse.Namespace) -> int:
     repo = os.path.abspath(args.repo or os.getcwd())
-    top = gc.git(["rev-parse", "--show-toplevel"], cwd=repo)
-    if top.returncode != 0:
-        _err(f"not a git clone: {repo}")
+    try:
+        repo = gc.clone_root(repo, gc.git)
+    except gc.GcError as err:
+        _err(str(err))
         return UNREACHABLE
-    repo = os.path.realpath(top.stdout.strip())
     ops_root = settings.find_root(repo)
     try:
         cfg = settings.load(root=ops_root)

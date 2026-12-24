@@ -28,9 +28,8 @@ so the two keep agreeing.
 """
 
 import re
-import subprocess
 
-from korapy.gitenv import clean_env
+from korapy import gitrun
 
 #: Merge-ups walked back through the first parents. A branch merged up
 #: this many times in a row without a review in between is not a case to
@@ -44,17 +43,7 @@ _HEX_ID = re.compile(r"[0-9a-fA-F]+")
 
 def _git(args, cwd):
     """The one git seam here: a CompletedProcess, or None when git cannot run."""
-    try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            env=clean_env(),
-            timeout=GIT_TIMEOUT_S,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    return gitrun.run_or_none(args, cwd, timeout=GIT_TIMEOUT_S)
 
 
 def _ok(proc):

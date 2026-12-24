@@ -16,6 +16,7 @@ from unittest import mock
 
 from korapy import cli, detect, init, projects, settings, tracker
 from korapy.gitenv import clean_env
+from tests.test_gitrun import stub_git
 
 
 def proc(returncode=0, stdout="", stderr=""):
@@ -1149,6 +1150,19 @@ class ErrorsCase(Fixture):
         env = {"KORAPY_CONFIG": os.path.join(self.root, "none")}
         resolved = settings.load(root=self.root, repo=self.name, env=env)
         self.assertEqual(resolved["clone.default_branch"], "staging")
+
+
+class GitCannotRunCase(Fixture):
+    def test_init_and_uninit_exit_4_on_one_line(self):
+        before = self.snapshot()
+        for failure in (FileNotFoundError(2, "No such file"), subprocess.TimeoutExpired("git", 9)):
+            for verb in (self.run_cli, self.run_uninit):
+                with self.subTest(verb=verb.__name__, failure=type(failure).__name__):
+                    with stub_git(lambda args, failure=failure: failure):
+                        code, out, err = verb(self.root)
+                    self.assertEqual((code, out), (4, ""))
+                    self.assertRegex(err, r"\Akorapy: git rev-parse in [^\n]*\n\Z")
+        self.assertEqual(self.snapshot(), before)
 
 
 class SlugCase(unittest.TestCase):

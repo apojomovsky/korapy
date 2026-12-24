@@ -1,4 +1,4 @@
-"""The one runner for local git calls: argv, environment, capture, failures.
+"""The one runner for git calls: argv, environment, capture, failures.
 
 Modules keep their injectable seams (`syncli.git`, the `git` parameter of
 `leakcli.collect`); this is the body behind them, so the argv shape, the
@@ -6,10 +6,14 @@ environment scrub and the failure contract are written once. It is never the
 default of a seam that deletes: those take their implementation as a required
 argument.
 
+A name read from git and then acted on (a branch, a path) must pass
+`is_exact` first: replacement is for scanning text, not for naming things.
+
 `read` and `attempt` turn a git that fails into one error a verb reports on
 one line. They take the caller's seam, so each module keeps its own fake.
 """
 
+import functools
 import subprocess
 
 from korapy.gitenv import clean_env
@@ -28,7 +32,21 @@ class GitError(RuntimeError):
     """A git read failed: a gate must fail, not pass on what it did not read."""
 
 
-def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S):
+def is_exact(name):
+    """Whether `name` is the real name, so it may be acted on.
+
+    False when a byte was not UTF-8: replaced by `run`, or surrogate-escaped
+    by a directory listing. Two such names can read alike, or like a third.
+    """
+    return UNDECODABLE not in name and shown(name) == name
+
+
+def shown(name):
+    """`name` for a report: it always encodes, and is never acted on."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
     """`git <args>` in `cwd` as a CompletedProcess, whatever its exit code.
 
     The one decoding rule: UTF-8 on every host, and `UNDECODABLE` for bytes
@@ -36,6 +54,8 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S):
     survive for a scan. Several bad bytes may become one `UNDECODABLE`, and a
     path holding it may not name the real file. The result encodes as UTF-8
     (surrogate escapes would not); printing it to an ASCII stdout still raises.
+
+    `env` is the whole environment; None is `gitenv.clean_env()`.
 
     Raises `OSError` when git cannot start and
     `subprocess.TimeoutExpired` when it hangs.
@@ -46,7 +66,7 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S):
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        env=clean_env(),
+        env=clean_env() if env is None else env,
         timeout=timeout,
     )
 
@@ -71,6 +91,12 @@ def attempt(git, args, cwd, failing, error=GitError):
     except (OSError, subprocess.SubprocessError) as err:
         reason = getattr(err, "strerror", None) or str(err)
         raise error(f"{failing}: cannot run git: {reason}") from None
+
+
+def run_or_raise(args, cwd, error, *, timeout):
+    """`run` whatever git's exit code; a git that cannot start or hangs raises `error`."""
+    runner = functools.partial(run, timeout=timeout)
+    return attempt(runner, args, cwd, f"git {args[0]} in {cwd}", error)
 
 
 def read(git, args, cwd, failing, error=GitError):

@@ -700,7 +700,7 @@ def run(opts, git=gc.git, forge=None, tracker=None, provisioner_factory=None):
     except iface.ForgeError as err:
         print(f"korapy: {err}", file=sys.stderr)
         return UNREACHABLE
-    except (NewError, init.InitError) as err:
+    except (NewError, init.InitError, gc.GcError) as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
 

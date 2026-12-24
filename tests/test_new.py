@@ -22,6 +22,7 @@ from korapy import cli, forge as iface, gc, init, new, settings
 from korapy import tracker as tracker_iface
 from tests import support
 from tests.test_forge import FakeForge
+from tests.test_gitrun import stub_git
 from tests.test_init import FakeGit
 from tests.test_tracker import FakeTracker
 
@@ -277,6 +278,16 @@ def isolated_git_identity(test):
         handle.write("[user]\n\tname = Suite\n\temail = suite@korapy.invalid\n")
     support.patch_env(test, XDG_CONFIG_HOME=xdg)
     return xdg
+
+
+class GitCannotRun(unittest.TestCase):
+    def test_new_exits_4_on_one_line(self):
+        for failure in (FileNotFoundError(2, "No such file"), subprocess.TimeoutExpired("git", 9)):
+            with tempfile.TemporaryDirectory() as tmp:
+                with stub_git(lambda args, failure=failure: failure):
+                    code, _, err = run_new(path=tmp)
+            self.assertEqual(code, 4)
+            self.assertRegex(err, r"\Akorapy: git rev-parse in [^\n]*\n\Z")
 
 
 class TemplateNames(unittest.TestCase):
