@@ -241,13 +241,13 @@ def _node_reads_tracker_repo(node):
     """Whether one node itself reads `tracker.repo` outside the helper.
 
     Subscripts (`resolved["tracker.repo"]`) and `METHOD_READS` calls
-    (`.get`, `.pop`, `.setdefault`, `__getitem__`) carrying the key in key position (positionally as in
-    `resolved.get("tracker.repo")`, or as a `key`-named keyword value
-    as in `resolved.get(key="tracker.repo")`) alike: any of these
+    (`.get`, `.pop`, `.setdefault`, `__getitem__`) carrying the key in
+    key position (positionally as in `resolved.get("tracker.repo")`, or
+    as a `key`-named keyword value as in
+    `resolved.get(key="tracker.repo")`) alike: any of these
     spellings re-introduces a second resolver, including the explicit
     dunder call (`resolved.__getitem__("tracker.repo")`). Only those
-    methods count, so an unrelated call merely
-    mentioning the string (as in `label(mode="tracker.repo")`) still
+    methods count, so an unrelated call merely mentioning the string (as in `label(mode="tracker.repo")`) still
     passes. Only the first positional argument is the key, so a
     literal sitting in a later slot (as in
     `resolved.get("other", "tracker.repo")`) is a fallback value, not

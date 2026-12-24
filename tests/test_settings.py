@@ -513,7 +513,8 @@ def _is_reader_literal(node, parents):
     display row, an error message) names the setting without reading
     its resolved value. The same test covers an alias load (`A_KEY`
     bound to the key): any other load position names the setting
-    without reading it.
+    without reading it. A wrapper around the lookup is such a call:
+    `find_unread_keys` says what to do for a key read only through one.
     """
     parent = parents.get(id(node))
     if isinstance(parent, ast.Subscript):
@@ -582,15 +583,20 @@ def find_unread_keys(keys, root):
     a return value, or when an alias name bound to the key
     (`KEY = "a.key"`) is loaded in the same read positions within the
     function (or module) that binds it, or when a subscript f-string
-    template covers its namespace. A literal or alias parked in a tuple/list/dict/set
-    container, named in a `==`/`in` check or passed to any other call
-    (`parse_duration(value, "a.key")`) does not count, and neither does
-    a bare alias assignment with no load of the name.
+    template covers its namespace. A literal or alias parked in a
+    tuple/list/dict/set container, named in a `==`/`in` check or passed
+    to any other call (`parse_duration(value, "a.key")`) does not count,
+    and neither does a bare alias assignment with no load of the name.
     Comments and docstrings never match: only string constants, name
     loads, and subscript shapes are walked. The walk is a cheap gate,
     not a dataflow proof: a name rebound to another value in the same
     scope still counts for every key it was bound to there, and a
     lookup in any mapping but the registry itself counts.
+
+    A key read only through a wrapper (`worker_setting(resolved,
+    "a.key", default)`) is reported unread. That fails loudly and no key
+    is in that position today; for one that is, read it directly
+    somewhere or teach `_is_reader_literal` the wrapper.
     """
     wanted = set(keys)
     read = set()

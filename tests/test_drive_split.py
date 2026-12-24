@@ -79,19 +79,38 @@ REPOMAPS_NAMES = (
 )
 
 
-def module_imports_drive(name):
-    """Line numbers where module `name` imports `korapy.drive` itself."""
-    tree = ast.parse((SRC / f"{name}.py").read_text(encoding="utf-8"))
-    hits = []
+def _module_imports(tree, module):
+    """`(line, bound names)` of every import of `korapy.<module>` in `tree`.
+
+    The one walk every guard here shares, so they agree on what imports
+    the module: `import korapy.module`, `from korapy import module` and
+    `from korapy.module import name`, plus the relative twins of the
+    last two (`from . import module`, `from .module import name`).
+    A relative import reads as rooted at `korapy` at any depth.
+    """
+    imports = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if node.module == "korapy.drive":
-                hits.append(node.lineno)
-            elif node.module == "korapy":
-                hits.extend(node.lineno for alias in node.names if alias.name == "drive")
-        elif isinstance(node, ast.Import):
-            hits.extend(node.lineno for alias in node.names if alias.name == "korapy.drive")
-    return hits
+        if isinstance(node, ast.Import):
+            aliases = [alias for alias in node.names if alias.name == f"korapy.{module}"]
+        elif isinstance(node, ast.ImportFrom):
+            source = node.module or ""
+            if node.level:
+                source = f"korapy.{source}" if source else "korapy"
+            if source == f"korapy.{module}":
+                imports.append((node.lineno, {module}))
+                continue
+            aliases = [a for a in node.names if source == "korapy" and a.name == module]
+        else:
+            continue
+        if aliases:
+            imports.append((node.lineno, {alias.asname or module for alias in aliases}))
+    return imports
+
+
+def drive_imports(path):
+    """Line numbers where file `path` imports `korapy.drive` itself."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [line for line, _ in _module_imports(tree, "drive")]
 
 
 def _private_uses(path, module):
@@ -105,15 +124,8 @@ def _private_uses(path, module):
     """
     tree = ast.parse(path.read_text(encoding="utf-8"))
     names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("korapy", None):
-            names.update(alias.asname or alias.name for alias in node.names if alias.name == module)
-        elif isinstance(node, ast.ImportFrom) and node.module == f"korapy.{module}":
-            names.add(module)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == f"korapy.{module}":
-                    names.add(alias.asname or module)
+    for _, bound in _module_imports(tree, module):
+        names |= bound
 
     def is_module(node):
         if isinstance(node, ast.Name):
@@ -172,7 +184,7 @@ class DriveSplitTest(unittest.TestCase):
     def test_read_paths_no_longer_import_drive(self):
         for name in OFF_DRIVE:
             with self.subTest(module=name):
-                self.assertEqual(module_imports_drive(name), [])
+                self.assertEqual(drive_imports(SRC / f"{name}.py"), [])
 
     def test_no_module_imports_a_private_drive_name(self):
         for path in sorted(SRC.rglob("*.py")):
@@ -192,6 +204,8 @@ class DriveSplitTest(unittest.TestCase):
         "from korapy import {m} as s\ns._git()\n",
         "import korapy.{m} as s\ns._git()\n",
         "from . import {m}\n{m}._git()\n",
+        "from .{m} import git\n{m}._git()\n",
+        "from .{m} import _git\n",
         "import korapy.{m}\n{m}._git()\n",
         "import korapy.{m}\nkorapy.{m}._git()\n",
         "from korapy import {m}\n{m}._git()\n",
@@ -217,6 +231,32 @@ class DriveSplitTest(unittest.TestCase):
         "from korapy import {m}\ngetattr(other, name)\n",
         "from korapy import {m}\nother._git()\n",
     )
+
+    def test_drive_imports_sees_every_import_form(self):
+        for source in (
+            "import korapy.drive\n",
+            "import korapy.drive as d\n",
+            "from korapy import drive\n",
+            "from korapy import drive as d\n",
+            "from korapy.drive import run\n",
+            "from . import drive\n",
+            "from . import drive as d\n",
+            "from .drive import run\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.uses(drive_imports, source), [1])
+
+    def test_drive_imports_passes_other_modules(self):
+        for source in (
+            "import korapy.drivestate\n",
+            "from korapy import drivestate as drive\n",
+            "from korapy.drivestate import drive_dir\n",
+            "from . import drivestate\n",
+            "from .drivestate import drive_dir\n",
+            "from other import drive\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.uses(drive_imports, source), [])
 
     def test_private_uses_flags_every_private_shape(self):
         for module, finder in (("syncli", private_syncli_uses), ("drive", private_drive_uses)):
