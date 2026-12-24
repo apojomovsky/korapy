@@ -147,6 +147,15 @@ class Net(ScanRepo):
         (line,) = rangescan.scan_net("HEAD", fixed, str(self.repo), git=gitrun.run)
         self.assertIn("branch diff: a.md:1: personal-data", line)
 
+    def test_a_line_the_base_removed_later_is_not_charged_to_a_branch_behind(self):
+        self.commit("a.md", EMAIL)
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit("b.md", "topic\n")
+        self.git("checkout", "-q", "master")
+        self.commit("a.md", "clean\n")
+        net = rangescan.scan_net("topic", "master", str(self.repo), git=gitrun.run)
+        self.assertEqual(net, [])
+
 
 class Replaced(ScanRepo):
     def test_a_replace_ref_hides_no_line(self):

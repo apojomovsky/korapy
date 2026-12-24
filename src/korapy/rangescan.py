@@ -23,6 +23,9 @@ HINT = (
     "unpushed commit that adds it; when it is already pushed, tell the maintainer"
 )
 
+#: The same when only the whole branch has one: `scan` found no commit to rewrite.
+NET_HINT = "the branch still holds a line that its base does not: remove the line in a new commit"
+
 
 def _read(git, args, cwd, failing):
     """One git read of the real objects: a `git replace` ref would show others."""

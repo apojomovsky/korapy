@@ -209,6 +209,7 @@ class Tree(TicketWorktree):
         self.assertNotIn("branch diff", err)
         self.assertIn("a later commit does not remove the line from the branch history", err)
         self.assertIn("already pushed, tell the maintainer", err)
+        self.assertNotIn("remove the line in a new commit", err)
 
     def test_a_line_a_merge_brings_back_is_refused(self):
         self.commit(
@@ -226,6 +227,10 @@ class Tree(TicketWorktree):
         self.assertEqual(code, 1)
         self.assertIn("branch diff: g.md:1: personal-data", err)
         self.assertNotIn("pre-pr-check: commit ", err)
+        self.assertIn("remove the line in a new commit", err)
+        self.assertNotIn("a later commit does not remove", err)
+        self.commit(self.tree, "docs: remove it", name="g.md", text="clean\n")
+        self.assertEqual(self.takeoff(), (0, ""))
 
     def test_a_tag_named_like_the_base_hides_no_commit(self):
         self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
