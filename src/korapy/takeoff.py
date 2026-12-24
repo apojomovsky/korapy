@@ -477,7 +477,7 @@ def _check_body(forge, text, number):
 
 
 def _check_leak(toplevel, base, body_file, found_terms):
-    """No commit message, branch name, added line, changed path or body leaks a private term."""
+    """No commit message, branch name, added line, added path or body leaks a private term."""
     try:
         collected = leakcli.collect(base, toplevel, body_file=body_file)
         findings = leakcli.scan_range(*collected, found_terms)

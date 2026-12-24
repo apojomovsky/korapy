@@ -310,7 +310,7 @@ def check_diff(unified, terms):
 
 
 def check_paths(paths, terms):
-    """Scan each path of a changed file; `where` is ``path <path>``.
+    """Scan each path a range adds; `where` is ``path <path>``.
 
     A path is one text even when it holds a newline, so a term is looked for in
     the whole of it, separators included. The line is always 1.

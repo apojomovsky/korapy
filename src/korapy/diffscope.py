@@ -74,13 +74,13 @@ def _rows(listing, failing, error):
     return rows
 
 
-def moved_paths(base, git, cwd, error):
-    """Each path that `base` or HEAD has and the other has not, in git's order.
+def added_paths(base, git, cwd, error):
+    """Each path that HEAD has and `base` has not, in git's order.
 
-    An added or copied file gives its path, a deleted one the path it had, and
-    a renamed one both. A file that only changed in place gives none. NUL
-    ends a name, so an odd one is whole; the options undo the user's config
-    that would hide a path. A git that fails raises `error`.
+    That is the path of an added or copied file and the new path of a renamed
+    one. A path that `base` already has, deleted or changed since, is not
+    news. NUL ends a name, so an odd one is whole; the options undo the
+    user's config that would hide a path. A git that fails raises `error`.
     """
     args = [
         "diff",
@@ -90,7 +90,7 @@ def moved_paths(base, git, cwd, error):
         "--no-renames",
         "-z",
         "--name-status",
-        "--diff-filter=AD",
+        "--diff-filter=A",
         f"{base}..HEAD",
         "--",
     ]

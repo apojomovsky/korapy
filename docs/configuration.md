@@ -236,7 +236,7 @@ ops repository's own name and path, the host name and the home
 directory path. `[private]` lives in the ops root's file only: the
 host config and `[[repo]]` entries cannot set it. A bad pattern is a
 configuration error, and `korapy leakcheck` scans a branch's messages,
-branch name, body, added lines and changed paths against the list.
+branch name, body, added lines and added paths against the list.
 
 ## Hygiene rules
 

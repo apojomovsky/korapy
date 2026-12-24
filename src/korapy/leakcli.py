@@ -1,8 +1,8 @@
 """`korapy leakcheck`: the leak guard as a verb.
 
 Scans the commit messages in ``<base>..HEAD``, the current branch name, the
-added diff lines of that range, the paths of the files it adds, renames, copies
-or deletes, and a PR body file when given, against the ops root's private terms.
+added diff lines of that range, the paths it adds (new files, copies, rename
+targets), and a PR body file when given, against the ops root's private terms.
 Finding lines name the matched term, so this output stays on the ops side:
 never paste it into the shared side.
 """
@@ -30,7 +30,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
 
     `messages` is a list of ``(sha, message)`` pairs, `branch` the current
     branch name (empty when detached), `diff` the unified diff of the range,
-    `paths` the paths that only one end of it has, and `body` the body
+    `paths` the paths it adds, and `body` the body
     file text (None when no file was given).
     """
     log = gitrun.read(
@@ -57,7 +57,7 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
         f"cannot diff {base}..HEAD",
         CollectError,
     )
-    paths = diffscope.moved_paths(base, git, cwd, CollectError)
+    paths = diffscope.added_paths(base, git, cwd, CollectError)
     body = None
     if body_file is not None:
         try:
@@ -256,9 +256,9 @@ def add_parser(sub) -> None:
 
     p = sub.add_parser(
         "leakcheck",
-        help="scan messages, branch, body, added diff lines and changed paths for private terms",
+        help="scan messages, branch, body, added diff lines and added paths for private terms",
         description="Scan <base>..HEAD (commit messages, added diff lines, the "
-        "paths of added, renamed, copied and deleted files), "
+        "paths of new, copied and renamed files), "
         "the current branch name, and a PR body file when given, against "
         "the ops root's private terms. Exit 1 names each finding; "
         "exit 4 means the range cannot be read, or undecodable bytes or "

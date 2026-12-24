@@ -65,7 +65,7 @@ class ParseTest(unittest.TestCase):
         )
 
     def test_a_listing_that_does_not_pair_up_is_an_error(self):
-        for out in ("A\0a", "A\0", "R100\0a\0", "A\0\0", "\0a\0"):
+        for out in ("A\0a", "A\0a\0M", "A\0", "R100\0a\0", "A\0\0", "\0a\0"):
             with self.subTest(out=out):
                 with self.assertRaisesRegex(diffscope.DiffError, "cannot list the changes in b"):
                     diffscope.changes("b", fake_git(out))

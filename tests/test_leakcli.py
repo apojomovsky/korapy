@@ -474,14 +474,14 @@ class PathTest(RepoCase):
         self.assertIn("path an-example/term-b/a.txt: example/term (korapy.toml)", out)
         self.assertIn("path top/deep/x: ^top/.*x$ (korapy.toml)", out)
 
-    def test_a_rename_to_or_from_a_private_path_is_found(self):
+    def test_only_the_target_of_a_rename_is_scanned(self):
         self.land("clean.txt", b"ordinary\n" * 9)
         clean = self.rev("HEAD")
         self.move("clean.txt", "example-term/a.txt")
         private = self.rev("HEAD")
         self.check_paths(clean, "example-term/a.txt")
         self.move("example-term/a.txt", "clean.txt")
-        self.check_paths(private, "example-term/a.txt")
+        self.assertEqual(self.check(private), (0, "", ""))
         # The scan is of the net diff: there and back is no change.
         self.assertEqual(self.check(clean), (0, "", ""))
 
@@ -492,12 +492,32 @@ class PathTest(RepoCase):
         self.land("example-term.txt", b"ordinary\n" * 9)
         self.check_paths(base, "example-term.txt")
 
-    def test_a_deleted_private_path_is_found(self):
+    def test_a_deleted_private_path_is_clean(self):
         self.land("example-term/a.txt", b"ordinary\n")
         base = self.rev("HEAD")
         self.git("rm", "-q", "example-term/a.txt")
         self.land_tree()
-        self.check_paths(base, "example-term/a.txt")
+        self.assertEqual(self.check(base), (0, "", ""))
+        # Taking a private path away does not excuse a leak beside it.
+        self.land("docs/example-term.txt")
+        self.check_paths(base, "docs/example-term.txt")
+
+    def test_a_branch_behind_a_base_that_gained_a_private_path_is_clean(self):
+        self.git("checkout", "-q", "-b", "feature")
+        self.git("checkout", "-q", "master")
+        self.land("example-term/a.txt", b"ordinary\n")
+        self.git("checkout", "-q", "feature")
+        self.land("clean.txt", b"ordinary\n")
+        self.assertEqual(self.check("master"), (0, "", ""))
+
+    def test_deleting_a_non_utf8_path_is_not_refused_under_a_non_ascii_rule(self):
+        self.make_ops('[private]\nterms = ["Za\u017c\u00f3\u0142\u0107"]\n')
+        name = b"caf\xe9.txt"
+        self.land(name, b"ordinary\n")
+        base = self.rev("HEAD")
+        os.unlink(os.path.join(os.fsencode(self.repo), name))
+        self.land_tree()
+        self.assertEqual(self.check(base), (0, "", ""))
 
     def test_a_change_in_place_at_a_private_path_is_clean(self):
         self.land("example-term/a.txt", b"ordinary\n")
@@ -672,7 +692,14 @@ class GitFailureTest(unittest.TestCase):
                 self.check_refusal(self.run_bytes(log=log), "cannot list")
 
     def test_a_path_listing_that_does_not_pair_up_is_exit_4(self):
-        for listing in (b"A\x00a.txt", b"A\x00", b"A\x00a\x00D\x00", b"\x00a\x00", b"A\x00\x00"):
+        for listing in (
+            b"A\x00a.txt",
+            b"A\x00",
+            b"A\x00a\x00A",
+            b"A\x00a\x00A\x00",
+            b"\x00a\x00",
+            b"A\x00\x00",
+        ):
             with self.subTest(listing=listing):
                 self.check_refusal(self.run_bytes(paths=listing), "cannot list the paths")
 
@@ -737,7 +764,7 @@ class GitFailureTest(unittest.TestCase):
                 {"log": b"abc123\x00" + raw + b"\n\x00"},
                 {"branch": raw + b"\n"},
                 {"paths": b"A\x00dir/" + raw + b"\x00"},
-                {"paths": b"D\x00" + raw + b"/a.txt\x00"},
+                {"paths": b"A\x00" + raw + b"/a.txt\x00"},
             ):
                 for flags in ((), ("--json",)):
                     with self.subTest(rule=rule, codec=codec, read=list(reads), flags=flags):
