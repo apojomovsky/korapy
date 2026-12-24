@@ -11,6 +11,7 @@ from unittest import mock
 
 from korapy import cli, leakcli, settings
 from korapy.gitenv import clean_env
+from tests.test_gitrun import stub_git
 
 TERM = "Acme Client"
 
@@ -361,6 +362,102 @@ class GitFailureTest(unittest.TestCase):
         code, out, err = self.run_cli(message="land Acme Client work")
         self.assertEqual(code, 1, err)
         self.assertIn(TERM, out)
+
+    def run_bytes(self, *argv, **reads):
+        """The verb over a git whose output is bytes; `reads` replaces an answer."""
+        answers = {"log": b"abc123\x00ordinary work\n\x1e", "branch": b"work\n", "diff": b""}
+        answers.update(reads)
+        out, err = io.StringIO(), io.StringIO()
+        with stub_git(lambda args: answers[args[0]]):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["leakcheck", "--ops", self.ops, "--base", "main", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    @staticmethod
+    def added(line):
+        return b"diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+" + line + b"\n"
+
+    def test_undecodable_bytes_without_a_term_are_clean(self):
+        for read, text in (
+            ("log", b"abc123\x00caf\xe9\n\x1e"),
+            ("branch", b"caf\xe9\n"),
+            ("diff", self.added(b"caf\xe9")),
+        ):
+            with self.subTest(read=read):
+                self.assertEqual(self.run_bytes(**{read: text}), (0, "", ""))
+
+    def test_a_term_beside_undecodable_bytes_is_still_found(self):
+        for read, text in (
+            ("log", b"abc123\x00caf\xe9 Acme Client\n\x1e"),
+            ("branch", b"caf\xe9Acme Client\n"),
+            ("diff", self.added(b"\xe9Acme Client\xe9")),
+        ):
+            with self.subTest(read=read):
+                code, out, err = self.run_bytes(**{read: text})
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(TERM, out)
+
+    #: Private rules a legacy encoding can hide: the key, the text, the codec.
+    HIDDEN = (
+        ("terms", "Za\u017c\u00f3\u0142\u0107", "Za\u017c\u00f3\u0142\u0107", "cp1250"),
+        ("terms", "Za\u017c\u00f3\u0142\u0107", "Za\u017c\u00f3\u0142\u0107", "iso8859_2"),
+        ("terms", "\u9867\u5ba2", "\u9867\u5ba2", "euc_jp"),
+        ("patterns", "caf\u00e9-[0-9]+", "caf\u00e9-42", "latin-1"),
+        ("patterns", "m\\u00fcller", "m\u00fcller", "latin-1"),
+        ("patterns", "m\\xfcller", "m\u00fcller", "latin-1"),
+        ("patterns", "m\\374ller", "m\u00fcller", "latin-1"),
+        (
+            "patterns",
+            "m\\N{LATIN SMALL LETTER U WITH DIAERESIS}ller",
+            "m\u00fcller",
+            "latin-1",
+        ),
+    )
+
+    def configure(self, key, text):
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(f"[private]\n{key} = ['{text}']\n")
+
+    def test_a_rule_undecodable_bytes_may_hide_is_exit_4(self):
+        for key, rule, text, codec in self.HIDDEN:
+            self.configure(key, rule)
+            raw = text.encode(codec)
+            for reads in (
+                {"diff": self.added(raw)},
+                {"log": b"abc123\x00" + raw + b"\n\x1e"},
+                {"branch": raw + b"\n"},
+            ):
+                for flags in ((), ("--json",)):
+                    with self.subTest(rule=rule, codec=codec, read=list(reads), flags=flags):
+                        result = self.run_bytes(*flags, **reads)
+                        self.check_refusal(result, "cannot scan: undecodable bytes")
+                        self.assertNotIn(rule, result[2])
+                        self.assertNotIn("a.txt", result[2])
+
+    def test_undecodable_bytes_outside_the_added_lines_are_not_refused(self):
+        self.configure("terms", "\u9867\u5ba2")
+        diff = (
+            b"diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n"
+            b" caf\xe9\n-caf\xe9\n+clean\n"
+        )
+        self.assertEqual(self.run_bytes(diff=diff), (0, "", ""))
+
+    def test_a_backslash_in_a_plain_term_is_not_an_escape(self):
+        self.configure("terms", "share\\users")
+        self.assertEqual(self.run_bytes(diff=self.added(b"caf\xe9")), (0, "", ""))
+
+    def test_a_finding_wins_over_the_refusal(self):
+        self.configure("terms", "Caf\u00e9 Client")
+        code, out, err = self.run_bytes(diff=self.added(b"caf\xe9 client \xf3\xb3"))
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("diff a.txt:1", out)
+
+    def test_a_deleted_working_directory_is_exit_4(self):
+        gone = FileNotFoundError(2, "No such file or directory")
+        for flags in ((), ("--json",)):
+            with self.subTest(flags=flags):
+                with mock.patch.object(os, "getcwd", side_effect=gone):
+                    self.check_refusal(self.run_cli(*flags), "working directory", "No such file")
 
 
 class GuardTermsTest(RepoCase):

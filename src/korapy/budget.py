@@ -274,9 +274,11 @@ def changed_lines(base, cwd=None):
     """Added-plus-removed lines in `base...HEAD`, or None when git cannot tell.
 
     Returns None (not zero) when the range does not resolve, so a caller can
-    say "unknown" instead of reporting a budget computed from nothing.
+    say "unknown" instead of reporting a budget computed from nothing. A git
+    that cannot run raises `gitrun.GitError`: that is not about the range.
     """
-    result = _git(["diff", "--numstat", f"{base}...HEAD"], cwd=cwd)
+    numstat = ["diff", "--numstat", f"{base}...HEAD"]
+    result = gitrun.attempt(_git, numstat, cwd, f"cannot size {base}...HEAD")
     if result.returncode != 0:
         return None
     total = 0
@@ -467,7 +469,7 @@ def main_cli(argv):
         root, repo = resolve_root_repo(args.root, args.repo)
         cfg = load_numbers(root=root, repo=repo)
         text = dispatch_block(default_base(args.base), cfg=cfg)
-    except settings.SettingsError as err:
+    except (settings.SettingsError, gitrun.GitError) as err:
         print(f"korapy budget: {err}", file=sys.stderr)
         return 4
     print(text)

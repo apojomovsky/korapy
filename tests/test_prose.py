@@ -482,6 +482,7 @@ import io
 from contextlib import redirect_stdout, redirect_stderr
 
 from korapy import cli
+from tests.test_gitrun import CANNOT_RUN, stub_git
 
 
 class RenderTest(unittest.TestCase):
@@ -526,6 +527,71 @@ class ProseCommandTest(unittest.TestCase):
     def test_verify_exits_zero_when_clean(self):
         with mock.patch.object(prose, "verify", return_value=[]), redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["prose", "--verify"]), 0)
+
+
+class ProseGitTest(unittest.TestCase):
+    """`korapy prose` over a fake git, with and without `--verify`."""
+
+    LISTING = b"A\0a.py\0"
+    DIFF = b"@@ -0,0 +1,2 @@\n+# caf\xe9 as requested\n+x = 1\n"
+
+    def run_cli(self, *flags, listing=LISTING, diff=DIFF, lines=("x = 1",)):
+        def answer(args):
+            return listing if "--name-status" in args else diff
+
+        out, err = io.StringIO(), io.StringIO()
+        with stub_git(answer), mock.patch.object(prose, "_read_lines", return_value=lines):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["prose", "--base", "main", *flags])
+        return code, out.getvalue(), err.getvalue()
+
+    def check_refusals(self, reason, **git):
+        for flags in ((), ("--verify",)):
+            with self.subTest(flags=flags, reason=reason):
+                code, out, err = self.run_cli(*flags, **git)
+                self.assertEqual((code, out), (4, ""), err)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertTrue(err.startswith("korapy prose: "), err)
+                self.assertIn(reason, err)
+
+    def test_a_git_that_cannot_run_is_exit_4_at_every_read(self):
+        for failure, reason in CANNOT_RUN:
+            self.check_refusals(reason, listing=failure)
+            self.check_refusals(reason, diff=failure)
+            self.check_refusals(reason, listing=b"R090\0b.py\0a.py\0", diff=failure)
+
+    def test_a_failed_file_diff_is_exit_4_not_clean(self):
+        self.check_refusals("fatal: broken", diff=(128, b"", b"fatal: broken\n"))
+
+    def test_a_failed_blob_diff_falls_back_to_the_range_diff(self):
+        def answer(args):
+            if "--name-status" in args:
+                return b"R090\0b.py\0a.py\0"
+            if "main:b.py" in args:
+                return (128, self.DIFF, b"fatal: no such blob\n")
+            return b"@@ -0,0 +1,1 @@\n+x = 1\n"
+
+        out = io.StringIO()
+        with stub_git(answer), mock.patch.object(prose, "_read_lines", return_value=("x = 1",)):
+            with redirect_stdout(out):
+                code = cli.main(["prose", "--base", "main", "--verify"])
+        self.assertEqual((code, out.getvalue()), (0, "prose lint clean\n"))
+
+    def test_undecodable_output_is_still_linted(self):
+        code, out, err = self.run_cli("--verify")
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("narrative", out)
+        code, out, err = self.run_cli("--verify", diff=b"@@ -0,0 +1,1 @@\n+# caf\xe9\n")
+        self.assertEqual((code, err), (0, ""))
+
+    def test_an_undecodable_path_is_exit_4_not_skipped(self):
+        self.check_refusals("not UTF-8", listing=b"A\0caf\xe9.py\0", lines=None)
+
+    def test_an_undecodable_path_nobody_lints_is_skipped(self):
+        for path in (b"caf\xe9.txt", b"vendor/caf\xe9.py"):
+            with self.subTest(path=path):
+                code, _, err = self.run_cli("--verify", listing=b"A\0" + path + b"\0", lines=None)
+                self.assertEqual((code, err), (0, ""))
 
 
 class BodyProseTest(unittest.TestCase):
