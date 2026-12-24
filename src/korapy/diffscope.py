@@ -19,17 +19,44 @@ from typing import NamedTuple, Optional
 
 from korapy import gitrun
 
-#: The base a branch diffs against when nobody names one.
-DEFAULT_BASE = "origin/master"
+#: The base a branch diffs against when nobody names one: what it holds is
+#: already public. The full name, because git prefers a local tag called
+#: `origin/master` to the remote branch when it is given the short one.
+BASE = "refs/remotes/origin/master"
 BASE_ENV = "BASE_REF"
+
+
+def base_name(base):
+    """The short name of a base ref, for a message: never to be passed to git."""
+    return re.sub(r"^refs/(?:remotes|heads)/", "", base)
+
+
 #: The help text every --base flag shows.
-BASE_HELP = f"default {DEFAULT_BASE} or ${BASE_ENV}"
+BASE_HELP = f"default {base_name(BASE)} or ${BASE_ENV}"
 
 
-def default_base(given=None, env=None):
-    """The base ref: `given` (a --base flag), else $BASE_REF, else origin/master."""
+def default_base(given=None, env=None, *, git=gitrun.run, cwd=None, error=gitrun.GitError):
+    """The base ref: `given` (a --base flag), else $BASE_REF, else `BASE`.
+
+    A base is a branch, so a short name that a branch has becomes its full
+    name, the remote branch first: a tag of that name would hide commits. A
+    `~N` or `^N` suffix is kept. Any other name (a commit, a tag, `HEAD`) stays
+    as given. A git that cannot run raises `error`.
+    """
     env = os.environ if env is None else env
-    return given or env.get(BASE_ENV) or DEFAULT_BASE
+    named = given or env.get(BASE_ENV)
+    if not named:
+        return BASE
+    split = re.fullmatch(r"([^~^:]+)([~^].*)?", named)
+    # `@{...}` reads a reflog or an upstream, and takes no full name.
+    if split is None or "@{" in named:
+        return named
+    short, suffix = split.group(1), split.group(2) or ""
+    for ref in (f"refs/remotes/{short}", f"refs/heads/{short}", f"refs/remotes/{short}/HEAD"):
+        lookup = ["show-ref", "--verify", "--quiet", ref]
+        if gitrun.attempt(git, lookup, cwd, f"cannot resolve {named}", error).returncode == 0:
+            return ref + suffix
+    return named
 
 
 # Vendored and generated paths no first-party gate lints. One pattern lives
@@ -80,15 +107,11 @@ def added_paths(revisions, git, cwd, failing, error):
     `revisions` are the arguments that name the diff (`["main...HEAD"]`, two
     commits, `["--cached"]`). An added path is that of a new or copied file and
     the new path of a renamed one. A path the old side already has, deleted or
-    changed since, is not news. NUL ends a name, so an odd one is whole; the
-    options undo the user's config that would hide a path. A git that fails
-    raises `error`, starting with `failing`.
+    changed since, is not news. NUL ends a name, so an odd one is whole. A git
+    that fails raises `error`, starting with `failing`.
     """
     args = [
-        "diff",
-        "--no-ext-diff",
-        "--no-relative",
-        "--ignore-submodules=none",
+        *gitrun.DIFF,
         "--no-renames",
         "-z",
         "--name-status",
@@ -103,10 +126,11 @@ def added_paths(revisions, git, cwd, failing, error):
 def changes(base, git, cwd=None, pathspec=()):
     """Added, copied, modified and renamed files in base...HEAD.
 
+    Every path is relative to the top of the checkout, wherever `cwd` is.
     `git` is the caller's runner, so each gate keeps its own test seam.
     """
     args = [
-        "diff",
+        *gitrun.DIFF,
         "-M",
         "-C",
         "--find-copies-harder",
@@ -117,7 +141,7 @@ def changes(base, git, cwd=None, pathspec=()):
     ]
     if pathspec:
         args += ["--", *pathspec]
-    failing = f"cannot list the changes in {base}...HEAD"
+    failing = f"cannot list the changes in {base_name(base)}...HEAD"
     result = []
     for status, paths in _rows(gitrun.read(git, args, cwd, failing, DiffError), failing, DiffError):
         if len(paths) == 2:

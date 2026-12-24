@@ -234,14 +234,15 @@ class GcTest(unittest.TestCase):
     # -- base resolver -----------------------------------------------------
 
     def test_default_base_is_diffscopes(self):
-        self.assertEqual(diffscope.default_base(), "origin/master")
+        self.assertEqual(diffscope.default_base(), diffscope.BASE)
         plan = gc.plan(self.repo.path, pr_index={}, root=".worktrees/")
         self.assertEqual(plan.base, diffscope.default_base())
 
     def test_missing_base_fails_closed_with_a_note(self):
         plan = gc.plan(self.repo.path, pr_index={}, root=".worktrees/")
         self.assertFalse(plan.base_ok)
-        self.assertIn("origin/master", gc.format_plan(plan))
+        self.assertIn("base ref origin/master does not", gc.format_plan(plan))
+        self.assertEqual(gc.plan_dict(plan)["base"], "origin/master")
 
     # -- worktree root ------------------------------------------------------
 

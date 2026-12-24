@@ -30,7 +30,7 @@ import textwrap
 from dataclasses import dataclass
 from typing import cast
 
-from korapy import gitrun, settings
+from korapy import diffscope, gitrun, settings
 
 # Minutes a reviewer needs before the diff size matters: loading context,
 # building, and running the repository's fast gates at least once. This
@@ -277,8 +277,8 @@ def changed_lines(base, cwd=None):
     say "unknown" instead of reporting a budget computed from nothing. A git
     that cannot run raises `gitrun.GitError`: that is not about the range.
     """
-    numstat = ["diff", "--numstat", f"{base}...HEAD"]
-    result = gitrun.attempt(_git, numstat, cwd, f"cannot size {base}...HEAD")
+    numstat = [*gitrun.DIFF, "-M", "--numstat", f"{base}...HEAD"]
+    result = gitrun.attempt(_git, numstat, cwd, f"cannot size {diffscope.base_name(base)}...HEAD")
     if result.returncode != 0:
         return None
     total = 0
@@ -348,10 +348,10 @@ def describe(base, cwd=None, cfg=None):
     cfg = numbers() if cfg is None else cfg
     lines = changed_lines(base, cwd=cwd)
     if lines is None:
-        return [f"cannot compute a budget: {base}...HEAD does not resolve"]
+        return [f"cannot compute a budget: {diffscope.base_name(base)}...HEAD does not resolve"]
     expected, limit = budget(lines, cfg)
     report = [
-        f"diff scope: {lines} changed lines against {base}",
+        f"diff scope: {lines} changed lines against {diffscope.base_name(base)}",
         f"expected duration: {expected} minutes",
         f"hard limit: {limit} minutes",
     ]
@@ -406,9 +406,9 @@ def add_flags(parser):
     standalone parser below both build from here, so a flag means the same
     thing however the budget is run.
     """
-    from korapy.diffscope import BASE_HELP
-
-    parser.add_argument("--base", default=None, help=f"base ref to diff against ({BASE_HELP})")
+    parser.add_argument(
+        "--base", default=None, help=f"base ref to diff against ({diffscope.BASE_HELP})"
+    )
     parser.add_argument(
         "--root", default=None, help="the ops root (default: nearest korapy.toml upward)"
     )
@@ -459,8 +459,6 @@ def main_cli(argv):
     verb, so the two spellings cannot disagree about flags, a missing
     project file, or bad values.
     """
-    from korapy.diffscope import default_base
-
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as err:
@@ -468,7 +466,7 @@ def main_cli(argv):
     try:
         root, repo = resolve_root_repo(args.root, args.repo)
         cfg = load_numbers(root=root, repo=repo)
-        text = dispatch_block(default_base(args.base), cfg=cfg)
+        text = dispatch_block(diffscope.default_base(args.base), cfg=cfg)
     except (settings.SettingsError, gitrun.GitError) as err:
         print(f"korapy budget: {err}", file=sys.stderr)
         return 4

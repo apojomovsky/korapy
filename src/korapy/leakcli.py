@@ -35,17 +35,18 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     (None when no file was given). With no merge base there is no diff to
     read, and git's refusal is a `CollectError`.
     """
+    shown = diffscope.base_name(base)
     log = gitrun.read(
         git,
         ["log", "-z", "--format=tformat:%H%x00%B", f"{base}..HEAD"],
         cwd,
-        f"cannot list {base}..HEAD",
+        f"cannot list {shown}..HEAD",
         CollectError,
     )
     # NUL is the one character a message cannot hold, so it alone separates.
     fields = log.split("\x00")
     if fields.pop() or len(fields) % 2:
-        raise CollectError(f"cannot list {base}..HEAD: unexpected git log output")
+        raise CollectError(f"cannot list {shown}..HEAD: unexpected git log output")
     messages = [
         (sha, message.strip("\n")) for sha, message in zip(fields[::2], fields[1::2], strict=True)
     ]
@@ -55,9 +56,9 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     # From the merge base: what the base removed since is not the branch's doing.
     span = f"{base}...HEAD"
     diff = gitrun.read(
-        git, [*addedlines.DIFF_ARGV, span, "--"], cwd, f"cannot diff {span}", CollectError
+        git, [*addedlines.DIFF_ARGV, span, "--"], cwd, f"cannot diff {shown}...HEAD", CollectError
     )
-    failing = f"cannot list the paths in {span}"
+    failing = f"cannot list the paths in {shown}...HEAD"
     paths = diffscope.added_paths([span], git, cwd, failing, CollectError)
     body = None
     if body_file is not None:
@@ -221,8 +222,8 @@ def cmd_leakcheck(args):
         reason = err.strerror or err
         print(f"korapy leakcheck: cannot read the working directory: {reason}", file=sys.stderr)
         return USAGE
-    base = diffscope.default_base(args.base)
     try:
+        base = diffscope.default_base(args.base, cwd=cwd, error=CollectError)
         ops_root = find_ops_root(cwd, args.ops)
     except (CollectError, settings.SettingsError) as err:
         print(f"korapy leakcheck: {err}", file=sys.stderr)

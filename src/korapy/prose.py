@@ -247,7 +247,13 @@ def changed_files(base, cwd=None):
 def extract(base, cwd=None):
     """Every comment block added by base...HEAD, classified and hashed."""
     blocks = []
-    for change in changed(base, cwd=cwd):
+    files = changed(base, cwd=cwd)
+    # Git names each file from the top of the checkout: read them from there.
+    up = gitrun.read(
+        _git, ["rev-parse", "--show-cdup"], cwd, "cannot find the checkout", diffscope.DiffError
+    ).strip()
+    cwd = os.path.join(cwd or "", up) or None
+    for change in files:
         path = change.path
         syntax = syntax_for(path)
         if syntax is None:
@@ -274,7 +280,7 @@ def extract(base, cwd=None):
             diff = None
             pathspec = [path]
         if diff is None:
-            in_range = [*addedlines.DIFF_ARGV, "-M", "-U0", f"{base}...HEAD", "--", *pathspec]
+            in_range = [*addedlines.DIFF_ARGV, "-U0", f"{base}...HEAD", "--", *pathspec]
             diff = gitrun.read(_git, in_range, cwd, failing, diffscope.DiffError)
         for start, lines in parse_diff(diff, syntax, file_lines):
             kind = classify(lines[0], start, span, syntax)

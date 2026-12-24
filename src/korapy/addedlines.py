@@ -12,17 +12,15 @@ from typing import NamedTuple, Optional
 
 from korapy import gitrun
 
-#: The start of every git call whose output `added_lines` reads. The options
-#: undo the user's config that would hide, convert, colour or rename lines, and
+#: The start of every git call whose output `added_lines` reads. Past
+#: `gitrun.DIFF`, the options undo the config that names the sides or pairs the
+#: files another way (`-M` is git's own default, `diff.renames` may differ), and
 #: `--text` prints the lines of a file git calls binary (a NUL byte, the
 #: `-diff` attribute, a binary driver, `core.bigFileThreshold`) instead of the
 #: words "Binary files differ".
 DIFF_ARGV = (
-    "diff",
-    "--no-color",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-relative",
+    *gitrun.DIFF,
+    "-M",
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "--text",

@@ -902,6 +902,22 @@ class PackagedHookRuns(unittest.TestCase):
             env=env,
         )
 
+    def test_a_replace_ref_hides_no_force_push(self):
+        def rev(name):
+            return git(self.repo, "rev-parse", name, env=self.env).stdout.strip()
+
+        remote = rev("HEAD")
+        amended = git(self.repo, "commit", "-q", "--amend", "-m", "chore: three", env=self.env)
+        self.assertEqual(amended.returncode, 0, amended.stderr)
+        rewritten = rev("HEAD")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "chore: four", env=self.env)
+        child = git(self.repo, "commit-tree", "-p", remote, "-m", "x", "HEAD^{tree}", env=self.env)
+        replaced = git(self.repo, "replace", rewritten, child.stdout.strip(), env=self.env)
+        self.assertEqual(replaced.returncode, 0, replaced.stderr)
+        proc = self.run_pre_push(f"refs/heads/x {rewritten} refs/heads/x {remote}\n")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("refusing a force push", proc.stderr)
+
     def run_commit_msg(self, message):
         target = self.repo / "MSG"
         target.write_text(message)

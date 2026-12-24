@@ -16,6 +16,9 @@ from tests.test_gitrun import NOT_NEWLINES, stub_git
 
 TERM = "Acme Client"
 
+#: What `git show-ref --verify --quiet` answers for a ref that does not exist.
+NO_REF = (1, b"", b"")
+
 
 def read_name(args):
     """Which read of `leakcli.collect` a git argv is: the listing is a `diff` too."""
@@ -141,6 +144,24 @@ class VerbTest(RepoCase):
                     self.assertEqual((code, err), (1, ""))
                     self.assertIn("diff notes.md:1: Acme Client", out)
             self.git("config", "--unset", key)
+
+    def test_a_line_in_a_copied_file_is_found_whatever_the_config(self):
+        ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
+        text = "Acme Client plans\n" + "ordinary\n" * 9
+        self.write("notes.md", text)
+        self.git("add", "-A")
+        self.commit("more ordinary work")
+        base = self.rev("HEAD")
+        self.write("copy.md", text)
+        self.write("notes.md", text + "more\n")
+        self.git("add", "-A")
+        self.commit("more ordinary work")
+        for value in ("true", "false", "copies"):
+            self.git("config", "diff.renames", value)
+            with self.subTest(renames=value):
+                code, out, err = self.run_cli("--ops", ops, "--base", base)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("diff copy.md:1: Acme Client", out)
 
     def test_the_range_diff_uses_the_shared_options(self):
         calls = []
@@ -554,6 +575,57 @@ class PathTest(TermRepo):
         self.assertEqual(len(err.splitlines()), 1)
 
 
+class LocalRefTest(TermRepo):
+    """No local ref hides what the branch really adds."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("update-ref", "refs/remotes/origin/master", self.base)
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("checkout", "-q", "-b", "work")
+
+    def check_found(self, *argv):
+        code, out, err = self.run_cli("--ops", self.ops, *argv)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(f"diff notes.md:1: {self.FOUND}", out)
+
+    def test_a_tag_named_like_the_base_hides_no_commit(self):
+        self.land("notes.md", b"example-term\n")
+        for name in ("origin/master", "origin/main", "master"):
+            self.git("tag", name, "HEAD")
+        self.check_found()
+        for base in ("origin/master", "origin/main", "origin/main~0", "master"):
+            with self.subTest(base=base):
+                self.check_found("--base", base)
+                with mock.patch.dict(os.environ, {"BASE_REF": base}):
+                    self.check_found()
+
+    def test_a_tag_named_like_the_remote_hides_no_commit(self):
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.land("notes.md", b"example-term\n")
+        self.git("tag", "origin", "HEAD")
+        self.check_found("--base", "origin")
+
+    def test_an_unreadable_default_base_has_a_readable_name(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/master")
+        code, out, err = self.run_cli("--ops", self.ops)
+        self.assertEqual((code, out), (4, ""))
+        self.assertIn("cannot list origin/master..HEAD: ", err)
+
+    def test_a_replace_ref_hides_no_message_line_or_path(self):
+        self.land("clean.md", b"clean\n")
+        clean = self.rev("HEAD")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("example-term.md", "example-term\n")
+        self.git("add", "-A")
+        self.commit("add example-term")
+        self.git("replace", self.rev("HEAD"), clean)
+        code, out, err = self.run_cli("--ops", self.ops)
+        self.assertEqual((code, err), (1, ""))
+        for where in ("commit ", "diff example-term.md:1: ", "path example-term.md: "):
+            self.assertIn(f"\n{where}", f"\n{out}")
+
+
 class BehindTest(TermRepo):
     """A branch is charged with what it adds, not with what its base took away."""
 
@@ -655,7 +727,9 @@ class GitFailureTest(unittest.TestCase):
 
         def answer(args):
             read = read_name(args)
-            return failure if read == failing else outputs[read].encode()
+            if read == failing:
+                return failure
+            return NO_REF if read == "show-ref" else outputs[read].encode()
 
         out, err = io.StringIO(), io.StringIO()
         # `gitrun` is the only caller: patching here keeps its contract in the test.
@@ -681,6 +755,12 @@ class GitFailureTest(unittest.TestCase):
                     with self.subTest(read=read, failure=type(failure).__name__, flags=flags):
                         result = self.run_cli(*flags, failing=read, failure=failure)
                         self.check_refusal(result, doing, reason)
+
+    def test_a_git_that_cannot_run_is_exit_4_when_it_resolves_the_base(self):
+        for failure, reason in self.RAISES:
+            with self.subTest(failure=type(failure).__name__):
+                result = self.run_cli(failing="show-ref", failure=failure)
+                self.check_refusal(result, "cannot resolve main", reason)
 
     def test_a_nonzero_git_is_exit_4_at_every_read(self):
         failure = (127, b"", b"git: not found")
@@ -712,7 +792,7 @@ class GitFailureTest(unittest.TestCase):
     def run_bytes(self, *argv, **reads):
         """The verb over a git whose output is bytes; `reads` replaces an answer."""
         answers = {"log": b"abc123\x00ordinary work\n\x00", "branch": b"work\n"}
-        answers.update({"diff": b"", "paths": b"", **reads})
+        answers.update({"diff": b"", "paths": b"", "show-ref": NO_REF, **reads})
         out, err = io.StringIO(), io.StringIO()
         with stub_git(lambda args: answers[read_name(args)]):
             with redirect_stdout(out), redirect_stderr(err):

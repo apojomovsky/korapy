@@ -28,6 +28,24 @@ LOOKUP_TIMEOUT_S = 30
 UNDECODABLE = "\ufffd"
 
 
+#: Before every subcommand: read the objects a push sends, not the ones a local
+#: `git replace` ref shows in their place.
+REAL_OBJECTS = "--no-replace-objects"
+
+#: The start of every diff a gate reads. The options undo the user's config
+#: that would hide a file or change how it prints: `diff.relative` drops the
+#: files outside the working directory, `diff.ignoreSubmodules` a submodule.
+DIFF = (
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-relative",
+    "--ignore-submodules=none",
+    "--submodule=short",
+)
+
+
 class GitError(RuntimeError):
     """A git read failed: a gate must fail, not pass on what it did not read."""
 
@@ -55,12 +73,12 @@ def decode(raw):
 def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
     """`git <args>` in `cwd` as a CompletedProcess, whatever its exit code.
 
-    The output is decoded by `decode`: every line and all the ASCII text
-    survive for a scan, a CR included (text mode would turn it into a newline):
-    split the output with `lines`. Several bad bytes may become one
-    `UNDECODABLE`, and a path holding it may not name the real file. The result
-    encodes as UTF-8 (surrogate escapes would not); printing it to an ASCII
-    stdout still raises.
+    Git reads the real objects (`REAL_OBJECTS`). The output is decoded by
+    `decode`: every line and all the ASCII text survive for a scan, a CR
+    included (text mode would turn it into a newline): split the output with
+    `lines`. Several bad bytes may become one `UNDECODABLE`, and a path holding
+    it may not name the real file. The result encodes as UTF-8 (surrogate
+    escapes would not); printing it to an ASCII stdout still raises.
 
     `env` is the whole environment; None is `gitenv.clean_env()`.
 
@@ -68,7 +86,7 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
     `subprocess.TimeoutExpired` when it hangs.
     """
     proc = subprocess.run(
-        ["git", *args],
+        ["git", REAL_OBJECTS, *args],
         cwd=cwd,
         capture_output=True,
         env=clean_env() if env is None else env,
