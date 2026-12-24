@@ -9,6 +9,7 @@ state dir.
 
 import argparse
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -1032,9 +1033,32 @@ def status_paragraph(path):
     return " ".join(paragraph)
 
 
-def numbered_design_docs():
+def numbered_design_entries(docs_dir=DOCS_DIR):
+    """Every entry named like a numbered design doc, file or not."""
+    return sorted(docs_dir.glob("[0-9][0-9]-*.md"))
+
+
+def numbered_design_docs(docs_dir=DOCS_DIR):
     """Every numbered design doc the status vocabulary covers."""
-    return sorted(path for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
+    return [path for path in numbered_design_entries(docs_dir) if path.is_file()]
+
+
+class NumberedDesignDocs(unittest.TestCase):
+    """Only files count as design docs, and `docs/` holds no impostor."""
+
+    def test_a_directory_named_like_a_doc_is_not_a_doc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docs_dir = Path(tmp)
+            doc = docs_dir / "01-real.md"
+            doc.write_text("# 01: real\n", encoding="utf-8")
+            stray = docs_dir / "02-stray.md"
+            stray.mkdir()
+            self.assertEqual(numbered_design_entries(docs_dir), [doc, stray])
+            self.assertEqual(numbered_design_docs(docs_dir), [doc])
+
+    def test_every_numbered_entry_in_docs_is_a_file(self):
+        strays = [path.name for path in numbered_design_entries() if not path.is_file()]
+        self.assertEqual(strays, [], "docs/NN-*.md entries that are not files")
 
 
 class DesignDocStatuses(unittest.TestCase):
