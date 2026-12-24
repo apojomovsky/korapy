@@ -20,10 +20,21 @@ import pathlib
 import re
 import threading
 import unittest
-from importlib import resources
 
 from korapy import serve
-from tests.test_web_next import STYLE_ATTR, next_bytes, strip_full_line_comments
+from tests.test_web_next import (
+    NEXT_CONTENT_TYPES,
+    NEXT_FILES,
+    NEXT_JS_FILES,
+    STYLE_ATTR,
+    assert_shell_scripts_and_no_inline_code,
+    next_bytes,
+    next_text,
+    storage_calls,
+    strip_full_line_comments,
+    web_bytes,
+    web_text,
+)
 
 
 def shared_storage_remainder(text):
@@ -51,34 +62,11 @@ CSP = (
 #: the switch, because the new views import them.
 SHARED_FILES = ("api.js", "fmt.js")
 
-#: The new shell: the document plus its assets under `/ui/next/<name>`.
-NEXT_FILES = (
-    "index.html",
-    "agent.js",
-    "app.js",
-    "home.js",
-    "words.js",
-    "tokens.css",
-    "components.css",
-    "theme.js",
-)
-
 CONTENT_TYPES = {
     "api.js": "text/javascript; charset=utf-8",
     "fmt.js": "text/javascript; charset=utf-8",
-    "index.html": "text/html; charset=utf-8",
-    "agent.js": "text/javascript; charset=utf-8",
-    "app.js": "text/javascript; charset=utf-8",
-    "home.js": "text/javascript; charset=utf-8",
-    "words.js": "text/javascript; charset=utf-8",
-    "tokens.css": "text/css; charset=utf-8",
-    "components.css": "text/css; charset=utf-8",
-    "theme.js": "text/javascript; charset=utf-8",
+    **NEXT_CONTENT_TYPES,
 }
-
-
-def web_bytes(name):
-    return resources.files("korapy").joinpath(f"web/{name}").read_bytes()
 
 
 def trivial_doc():
@@ -374,14 +362,14 @@ class VersionContract(WebCase):
 class SourceDiscipline(unittest.TestCase):
     def test_no_dangerous_sinks_or_external_references_in_js(self):
         for name in ("api.js", "fmt.js"):
-            text = web_bytes(name).decode("utf-8")
+            text = web_text(name)
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
-        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js"):
-            text = next_bytes(name).decode("utf-8")
+        for name in NEXT_JS_FILES:
+            text = next_text(name)
             self.assertNotIn("innerHTML", text, name)
             self.assertNotIn("eval(", text, name)
             self.assertNotIn("document.write", text, name)
@@ -396,46 +384,38 @@ class SourceDiscipline(unittest.TestCase):
         # misses `style =` and `STYLE=` variants the next guard trips
         # on, so this guard routes through the same fact.
         for name in ("api.js", "fmt.js"):
-            text = web_bytes(name).decode("utf-8")
+            text = web_text(name)
             self.assertNotIn(".style", text, name)
             self.assertIsNone(STYLE_ATTR.search(text), name)
-        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
-            text = next_bytes(name).decode("utf-8")
+        for name in (*NEXT_JS_FILES, "index.html"):
+            text = next_text(name)
             self.assertNotIn(".style", text, name)
             self.assertIsNone(STYLE_ATTR.search(text), name)
 
     def test_no_external_references_in_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
-            text = next_bytes(name).decode("utf-8")
+            text = next_text(name)
             self.assertNotIn("http://", text, name)
             self.assertNotIn("https://", text, name)
 
     def test_shell_has_no_inline_code_or_handlers(self):
-        text = next_bytes("index.html").decode("utf-8")
-        scripts = re.findall(r"<script\b[^>]*>", text)
-        self.assertEqual(len(scripts), 2)
-        theme, app = scripts
-        self.assertIn('src="/ui/next/theme.js"', theme)
-        self.assertNotIn("type=", theme)
-        self.assertIn('src="/ui/next/app.js"', app)
-        self.assertIn('type="module"', app)
-        self.assertNotIn("<style", text)
-        self.assertIsNone(re.search(r"\son\w+\s*=", text))
+        text = next_text("index.html")
+        assert_shell_scripts_and_no_inline_code(self, text)
 
     def test_only_the_token_and_theme_touch_storage(self):
         found = set()
         for text in (
-            web_bytes("api.js").decode("utf-8"),
-            web_bytes("fmt.js").decode("utf-8"),
-            next_bytes("index.html").decode("utf-8"),
+            web_text("api.js"),
+            web_text("fmt.js"),
+            next_text("index.html"),
         ):
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
-        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js"):
-            found.update(re.findall(r"korapy\.[A-Za-z_]+", next_bytes(name).decode("utf-8")))
+        for name in NEXT_JS_FILES:
+            found.update(re.findall(r"korapy\.[A-Za-z_]+", next_text(name)))
         self.assertEqual(found, {"korapy.token", "korapy.theme"})
 
     def test_volatile_keys_match_the_server(self):
-        text = web_bytes("fmt.js").decode("utf-8")
+        text = web_text("fmt.js")
         # Parse the Set literal itself: collecting only the known
         # names would pass with an extra member sitting beside them.
         found = re.search(r"VOLATILE_KEYS = new Set\(\[([^\]]*)\]\)", text)
@@ -458,7 +438,7 @@ class SourceDiscipline(unittest.TestCase):
                 self.assertIn(f"`{key}`", found.group(0))
 
     def test_poll_cadence_is_pinned(self):
-        api = web_bytes("api.js").decode("utf-8")
+        api = web_text("api.js")
         self.assertIn("export const POLL_MS = 5000;", api)
         self.assertIn("export const PEEK_POLL_MS = 3000;", api)
 
@@ -478,20 +458,18 @@ class SourceDiscipline(unittest.TestCase):
         self.assertLessEqual(total, 260 * 1024)
 
     def test_fetch_maps_network_failure_to_the_failure_branch(self):
-        text = web_bytes("api.js").decode("utf-8")
+        text = web_text("api.js")
         self.assertIn("return { status: 0, data: null };", text)
 
     def test_token_key_has_a_single_resolver(self):
-        api = web_bytes("api.js").decode("utf-8")
+        api = web_text("api.js")
         self.assertIn('export const TOKEN_KEY = "korapy.token";', api)
-        for name in NEXT_FILES:
-            if not name.endswith(".js"):
-                continue
-            text = next_bytes(name).decode("utf-8")
+        for name in NEXT_JS_FILES:
+            text = next_text(name)
             self.assertNotIn('"korapy.token"', text, name)
 
     def test_token_helpers_live_in_the_shared_module(self):
-        api = web_bytes("api.js").decode("utf-8")
+        api = web_text("api.js")
         self.assertIn("export function loadVersion(token)", api)
         self.assertIn('"/v1/version"', api)
         self.assertIn("export function saveToken(value)", api)
@@ -507,19 +485,16 @@ class SourceDiscipline(unittest.TestCase):
         # another constant) has no such literal, and the next-shell
         # pin in test_web_next never reads this directory. Pin every
         # storage call site here instead of with assertIn, so a third
-        # call (or a read, or one in fmt.js) fails closed. The pattern
-        # covers both storage areas and any method name, with an empty
-        # first argument so a keyless wipe is a recorded call rather
-        # than an invisible one. The pin alone fails open on bracketed
+        # call (or a read, or one in fmt.js) fails closed. The shared
+        # storage_calls resolver covers both storage areas, any method
+        # name and a keyless wipe. The pin alone fails open on bracketed
         # access, so the guards below deny the shapes it cannot see,
         # mirroring test_only_theme_and_token_touch_storage.
         direct = {}
         for name in SHARED_FILES:
-            text = web_bytes(name).decode("utf-8")
-            for storage, method, arg in re.findall(
-                r"((?:local|session)Storage)\.(\w+)\s*\(([^),]*)", text
-            ):
-                direct.setdefault(name, []).append((storage, method, arg.strip()))
+            text = web_text(name)
+            if calls := storage_calls(text):
+                direct[name] = calls
             self.assertNotIn("sessionStorage", text, name)
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)

@@ -16,11 +16,8 @@ real state dirs.
 
 import re
 import unittest
-from importlib import resources
 
-
-def next_text(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
+from tests.test_web_next import next_text
 
 
 def design_text(name):

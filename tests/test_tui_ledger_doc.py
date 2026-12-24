@@ -15,9 +15,10 @@ import re
 import unittest
 from pathlib import Path
 
+from tests.test_web_next import next_text
+
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
-WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
 WORDS_RS = ROOT / "tui" / "src" / "words.rs"
 AGENTS_VIEW_RS = ROOT / "tui" / "src" / "agents_view.rs"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -232,7 +233,7 @@ class LedgerDocContent(unittest.TestCase):
         strip may wrap so one line carries no `in review` (Low 1696),
         so the asserts run over the joined strip, not per line.
         """
-        self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
+        self.assertIn('"in review"', next_text("words.js"))
         blocks = ledger_blocks(self.text)
         strip = pipeline_strip_lines(line for _info, lines in blocks for line in lines)
         self.assertTrue(strip)

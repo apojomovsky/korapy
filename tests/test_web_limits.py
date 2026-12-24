@@ -18,7 +18,6 @@ import math
 import re
 import sys
 import unittest
-from importlib import resources
 from pathlib import Path
 
 from korapy import limits, quota, resources as R, snapshot
@@ -35,6 +34,7 @@ from tests.test_snapshot import (
     usage,
     view,
 )
+from tests.test_web_next import next_text
 
 FIXTURE = Path(__file__).resolve().parent.parent / "docs" / "assets" / "dashboard-fixture.json"
 
@@ -1162,10 +1162,6 @@ class FixtureLimits(unittest.TestCase):
         sentence = self.fixture_doc()["limits"]["provider"]["so_what"]
         self.assertIn("provider-a", sentence)
         self.assertNotIn("provider-b", sentence)
-
-
-def next_text(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
 
 
 WAITING_BASE = "A ticket that waits shows here with the limit that stopped it."

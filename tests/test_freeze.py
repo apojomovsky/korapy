@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 from korapy import freeze
+from tests.test_web_next import next_text
 
 
 def item_state(states, calls=None):
@@ -618,9 +619,7 @@ class DoctorFreezeRowTest(unittest.TestCase):
 
 class HeldCardTest(unittest.TestCase):
     def test_no_hardcoded_freeze_file_name_in_the_dashboard(self):
-        from importlib import resources
-
-        app = resources.files("korapy").joinpath("web/next/app.js").read_text(encoding="utf-8")
+        app = next_text("app.js")
         self.assertNotIn("drive.freeze", app)
 
 

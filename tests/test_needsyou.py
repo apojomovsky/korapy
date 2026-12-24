@@ -17,6 +17,7 @@ from korapy import needsyou, snapshot
 from korapy import dashboard as dashboard_mod
 from tests.test_serve import DRIVE, ServeCase, healthy_doc
 from tests.test_snapshot import T0, config, doc_limits, doc_pressure, entry, quota_view, usage, view
+from tests.test_web_next import web_text
 
 HOST = "host-1"
 DAY = 86_400.0
@@ -346,9 +347,7 @@ class CleanTextContract(unittest.TestCase):
     def test_the_server_and_web_cleaners_cover_the_same_ranges(self):
         import re
 
-        fmt = (
-            Path(__file__).resolve().parent.parent / "src" / "korapy" / "web" / "fmt.js"
-        ).read_text(encoding="utf-8")
+        fmt = web_text("fmt.js")
         match = re.search(r"function cleanText\(value\) \{.*?/\[(.*?)\]/g", fmt, re.S)
         self.assertIsNotNone(match, "web cleanText character class")
         assert match is not None
@@ -359,9 +358,7 @@ class CleanTextContract(unittest.TestCase):
     def test_hostile_controls_strip_on_both_sides(self):
         for point in (0x00, 0x07, 0x1B, 0x7F, 0x80, 0x9F, 0x202E, 0x200F):
             self.assertEqual(needsyou.clean_text(f"a{chr(point)}b"), "ab", hex(point))
-        fmt = (
-            Path(__file__).resolve().parent.parent / "src" / "korapy" / "web" / "fmt.js"
-        ).read_text(encoding="utf-8")
+        fmt = web_text("fmt.js")
         for snippet in (
             "\\u0000-\\u0008",
             "\\u000B",

@@ -17,13 +17,9 @@ dirs.
 import re
 import unittest
 
-from tests.test_web_next import DESIGN, next_bytes
+from tests.test_web_next import DESIGN, STYLE_ATTR, next_text
 
 MOCKUP_PAGES = ("home.html", "tickets.html", "limits.html", "agent.html")
-
-
-def next_text(name):
-    return next_bytes(name).decode("utf-8")
 
 
 def design_text(name):
@@ -130,7 +126,7 @@ class MockupDiscipline(unittest.TestCase):
         for name in MOCKUP_PAGES + ("components.html",):
             with self.subTest(page=name):
                 text = design_text(name)
-                self.assertNotIn("style=", text, name)
+                self.assertIsNone(STYLE_ATTR.search(text), name)
                 self.assertNotIn("<style", text, name)
                 for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
                     self.assertEqual(match.group(1).strip(), "", name)
