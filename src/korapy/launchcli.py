@@ -432,9 +432,10 @@ def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
 def cmd_stop(args, seams: Seams) -> int:
     tgt = _target(args)
     stopped = launch.stop(tgt, args.number, stop_fn=seams.stop_fn)
-    left = launch.unproven(tgt, args.number, list_fn=seams.list_fn)
+    # Named before the next read, which can fail: a stop is never silent.
     for unit in stopped:
         print(f"stopped {unit}")
+    left = launch.unproven(tgt, args.number, list_fn=seams.list_fn)
     if left:
         print(
             f"korapy: live but not proven ours, not stopped: {', '.join(left)}",

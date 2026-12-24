@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import time
 import unittest
@@ -582,6 +583,164 @@ class EarlierPrefix(TreesCase):
         registry.register(other, "omp", ticket=registry.make_ticket("my-lib", 5, "ops"))
         self.assert_left_running(other)
         self.assertEqual(self.system.stopped, [mine])
+
+    def side_root(self, prefix="side-agent-"):
+        """A second ops root over the same repo name, with its own prefix setting."""
+        side = os.path.join(self.tmp, "side")
+        shutil.copytree(self.root, side)
+        path = os.path.join(side, settings.PROJECT_FILE)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertEqual(text.count("[agents]\n"), 1)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text.replace("[agents]\n", f'[agents]\nunit_prefix = "{prefix}"\n'))
+        return side
+
+    def start_from(self, root):
+        return launch.launch(
+            launch.target(root, "lib"), 5, "do it", title="feat: add it", **self.seams()
+        )[0]
+
+    def drop_entry(self, unit):
+        """The registry forgets a silent agent: the next `register` collects its entry."""
+        self.silence(unit, 7200)
+        registry.register("elsewhere", "omp")
+        self.assertIsNone(registry.entry(unit))
+
+    def test_stop_leaves_the_worker_of_an_unregistered_root(self):
+        # Its entry records no project, and the log and ticket are shared.
+        unit = self.start_from(self.side_root())
+        self.assertEqual(unit, "side-agent-lib-5")
+        found = registry.entry(unit)
+        assert found is not None
+        self.assertEqual(found["ticket"]["project"], "")
+        self.assert_left_running(unit)
+        self.assertFalse(self.ended(unit))
+
+    def test_stop_leaves_another_projects_worker_whose_entry_is_gone(self):
+        side = self.side_root()
+        self.register("web-agent-", name="web", root=side)
+        unit = self.start_from(side)
+        self.register("web-two-agent-", name="web", root=side)
+        self.assert_left_running(unit)
+        self.drop_entry(unit)
+        self.assert_left_running(unit)
+
+    def test_stop_without_an_entry_trusts_the_log_only_with_no_other_project(self):
+        unit = self.moved()
+        self.drop_entry(unit)
+        web = os.path.join(projects.projects_dir(), "web.toml")
+        self.register("web-agent-", name="web", root=os.path.join(self.tmp, "web"))
+        self.assert_left_running(unit)
+        os.unlink(web)
+        self.assertEqual(self.stop()[0], 0)
+        self.assertEqual(self.system.stopped, [unit])
+
+    def test_stop_leaves_a_unit_under_the_current_prefix_another_project_started(self):
+        self.moved()
+        theirs = "ops-agent-lib-5-r1"
+        self.log(theirs)
+        registry.register(theirs, "omp", ticket=registry.make_ticket("lib", 5, "web"))
+        self.assert_left_running(theirs)
+        self.assertFalse(self.ended(theirs))
+
+    def test_ownership_of_a_logged_unit(self):
+        def held(project, repo="lib", number=5):
+            return {"ticket": {"project": project, "repo": repo, "number": number}}
+
+        old, now, web = "old-agent-lib-5", "ops-agent-lib-5", "web-agent-lib-5"
+        for unit, project, entry, others, own in (
+            # Under the current prefix: ours unless the entry says otherwise.
+            (now, "ops", None, ["web-agent-"], True),
+            (now, "ops", held("ops"), ["web-agent-"], True),
+            (now, "ops", held(""), ["web-agent-"], True),
+            (now, "", held(""), [], True),
+            (now, "ops", held("web"), [], False),
+            (now, "ops", held("ops", number=6), [], False),
+            # Under another prefix: the entry must name this project.
+            (old, "ops", held("ops"), ["web-agent-"], True),
+            (web, "ops", held("ops"), ["web-agent-"], True),
+            (old, "ops", held("web"), [], False),
+            (old, "ops", held(""), [], False),
+            (old, "", held("web"), [], False),
+            (old, "ops", held("ops", repo="my-lib"), [], False),
+            (old, "ops", held("ops", number=6), [], False),
+            # No project on either side: the prefix is what is left.
+            (old, "", held(""), ["web-agent-"], True),
+            (web, "", held(""), ["web-agent-"], False),
+            # No ticket recorded: the log decides with no other project.
+            (old, "ops", None, [], True),
+            (old, "ops", {"ticket": None}, [], True),
+            (old, "", None, [], True),
+            (old, "ops", None, ["web-agent-"], False),
+            (old, "ops", {"ticket": None}, ["web-agent-"], False),
+            # Another ticket's name is never ours.
+            ("ops-agent-lib-55", "ops", held("ops"), [], False),
+            ("ops-agent-my-5", "ops", held("ops"), [], False),
+        ):
+            with self.subTest(unit=unit, project=project, entry=entry, others=others):
+                found = launch._is_own(
+                    unit,
+                    "lib",
+                    5,
+                    prefix="ops-agent-",
+                    project=project,
+                    entry=entry,
+                    others=others,
+                )
+                self.assertIs(found, own)
+
+    def two_logged(self):
+        """Two live units of the ticket, one under each prefix, both registered."""
+        old, new = self.moved(), "ops-agent-lib-5-r1"
+        self.log(new)
+        registry.register(new, "omp", ticket=registry.make_ticket("lib", 5, "ops"))
+        return old, new
+
+    def test_stop_fails_closed_when_the_manager_answers_for_one_unit_only(self):
+        old, new = self.two_logged()
+        for answered in (old, new):
+            with (
+                self.subTest(answered=answered),
+                mock.patch.object(
+                    units, "tree_table", return_value={answered: {"alive": True, "procs": []}}
+                ),
+            ):
+                self.assertEqual(self.stop()[0], 3)
+                self.assertEqual(self.system.stopped, [])
+                self.assertFalse(self.ended(old) or self.ended(new))
+
+    def test_a_failed_stop_keeps_its_entry_open(self):
+        unit = self.moved()
+
+        def failing(name):
+            raise units.UnitsError("refused")
+
+        with self.assertRaises(units.UnitsError) as caught:
+            launch.stop(self.target(), 5, stop_fn=failing)
+        self.assertEqual(caught.exception.exit_code, 4)
+        self.assertFalse(self.ended(unit))
+
+    def test_stop_ignores_a_malformed_log_line(self):
+        unit = self.moved()
+        junk = ["not a unit", "--all", "old-agent-lib-5-r0", "\x00"]
+        self.log(*junk)
+
+        def table(names):
+            self.assertEqual([name for name in names if name in junk], [])
+            return self.system.tree_table(names)
+
+        with mock.patch.object(units, "tree_table", table):
+            self.assertEqual(self.stop(), (0, f"stopped {unit}\n", ""))
+        self.assertEqual(self.system.stopped, [unit])
+
+    def test_stop_names_what_it_stopped_when_the_next_read_fails(self):
+        unit = self.moved()
+        down = units.Unreachable("no bus")
+        with mock.patch.object(launch, "unproven", side_effect=down):
+            code, out, err = self.stop()
+        self.assertEqual((code, out), (3, f"stopped {unit}\n"))
+        self.assertIn("no bus", err)
 
 
 class PartialAnswer(unittest.TestCase):

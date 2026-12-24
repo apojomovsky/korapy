@@ -152,6 +152,11 @@ def _gen_of(unit):
     return int(match.group(1)) if match else 0
 
 
+def well_formed(name):
+    """True when `name` has the shape of an agent unit name under some prefix (pure)."""
+    return isinstance(name, str) and _WELL_FORMED.fullmatch(name) is not None
+
+
 def names_ticket(name, repo, number):
     """True when `name` is a unit of (repo, number) under some prefix (pure).
 
@@ -159,7 +164,7 @@ def names_ticket(name, repo, number):
     holds any more. The shape alone never proves ownership: a prefix
     can end in what reads as part of a longer repo name.
     """
-    if not isinstance(name, str) or not _WELL_FORMED.fullmatch(name):
+    if not well_formed(name):
         return False
     tail = f"{repo}-{number}"
     stem = _GEN.sub("", name)

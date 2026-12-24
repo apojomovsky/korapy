@@ -755,23 +755,28 @@ def _is_own(unit, repo, number, *, prefix, project, entry, others):
     """Whether a unit the ticket's session logs name is this target's to stop (pure).
 
     The logs prove korapy started it, but projects that share a
-    repository name share the ticket's session dir. A unit under the
-    current `prefix` is ours. Under any other prefix its registry
-    `entry` decides: it must hold this ticket, and the project it
-    records must be `project` (ours, "" when the root is unregistered).
-    With no project recorded, a unit under a prefix in `others`, the
-    other registered projects' prefixes, is theirs.
+    repository name share the ticket's session dir. A registry `entry`
+    for another ticket or another project makes the unit theirs under
+    any prefix; else a unit under the current `prefix` is ours. Under
+    any other prefix the entry must record `project` (ours, "" when the
+    root is unregistered): one that records none is no proof for a
+    registered project. With no entry the log alone cannot tell projects
+    apart, so the unit is ours only when `others`, the other registered
+    projects' prefixes, is empty. A unit under one of `others` is theirs
+    when no project is recorded on either side.
     """
     if not units.names_ticket(unit, repo, number):
         return False
+    held = registry.ticket_of(entry or {})
+    recorded = (entry["ticket"].get("project") or "") if held is not None else ""
+    if held not in (None, (repo, number)) or (recorded and recorded != project):
+        return False
     if (units.parse_unit(prefix, unit) or ())[:2] == (repo, number):
         return True
-    held = registry.ticket_of(entry or {})
-    if held is not None:
-        if held != (repo, number):
-            return False
-        if entry["ticket"].get("project"):
-            return entry["ticket"]["project"] == project
+    if held is None:
+        return not others
+    if recorded or project:
+        return recorded == project
     return not any(units.parse_unit(other, unit) for other in others)
 
 
@@ -780,8 +785,10 @@ def _live_logged(tgt, number, logged):
 
     Liveness is the reading admission refuses with (`_unit_trees`), so
     `stop` finds every own unit a refusal names. Raises Unreachable
-    (exit 3) when the manager does not answer for one of them.
+    (exit 3) when the manager does not answer for one of them. A log line
+    that is no unit name is ignored: nothing could ever answer for it.
     """
+    logged = {unit for unit in logged if units.well_formed(unit)}
     registered = projects.load_all()
     trees = _unit_trees(tgt, logged, registered=registered)
     unread = sorted(unit for unit in logged if _unit_alive(trees, unit) is None)
