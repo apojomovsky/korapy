@@ -1195,12 +1195,47 @@ class SealTest(unittest.TestCase):
                 ("drive.py", "systemctl", "_timer_systemctl"),
                 ("hubcli.py", "systemctl", "_heartbeat_systemctl"),
                 ("doctor.py", "systemctl", "_check_drive_timer"),
+                # The refusal text only: see the guard on `admit` below.
+                ("launch.py", "systemctl", "admit"),
                 ("resourcedoctor.py", "systemctl", "load_slice_actual"),
                 ("resourcedoctor.py", "systemctl", "_check_slices"),
                 ("resourcedoctor.py", "systemctl", "load_unit_accounting"),
                 ("serve.py", "systemctl", "_serve_systemctl"),
             },
         )
+
+    def test_admit_names_systemctl_only_in_its_refusal_text(self):
+        """`launch.admit` may tell the maintainer to stop a unit, never stop one.
+
+        `systemctl` may appear only as literal text of a message that is
+        an argument of a raised error: not in a list, a tuple, a string
+        to split, or an expression inside the message.
+        """
+        tree = dict(self._modules("src", "korapy"))["launch.py"]
+        (admit,) = (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "admit"
+        )
+        message = set()
+        for node in ast.walk(admit):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                for arg in node.exc.args:
+                    parts = arg.values if isinstance(arg, ast.JoinedStr) else [arg]
+                    message.update(id(part) for part in parts if isinstance(part, ast.Constant))
+        named = [
+            node
+            for node in ast.walk(admit)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and "systemctl" in node.value
+        ]
+        self.assertTrue(named)
+        self.assertEqual([node.lineno for node in named if id(node) not in message], [])
+        used = {node.id for node in ast.walk(admit) if isinstance(node, ast.Name)}
+        used |= {node.attr for node in ast.walk(admit) if isinstance(node, ast.Attribute)}
+        runners = {"subprocess", "default_run", "run_step", "stop"}
+        self.assertEqual({n for n in used if n in runners or "systemctl" in n}, set())
 
     def test_only_systemctl_stop_builds_a_stop_argv_in_src(self):
         found = set()

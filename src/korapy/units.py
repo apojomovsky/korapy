@@ -319,8 +319,9 @@ def agent_units(ids, prefixes):
 
     korapy launches register under their unit name, so a korapy agent's
     registry id IS its unit; foreign ids never parse. Only the returned
-    ids may be asked of `tree_table`: a unit reading never judges an id
-    that is not shaped like a unit under a known prefix.
+    ids may be asked of `tree_table`, besides the units a session log
+    proves korapy started: a unit reading never judges an id that is
+    neither proven nor shaped like a unit under a known prefix.
     """
     found = {}
     for ident in ids or ():
