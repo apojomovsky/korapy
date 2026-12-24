@@ -160,6 +160,8 @@ def worktree_records(text):
         key, _, value = line.partition(" ")
         if not line:
             rank = None
+        elif "\r" in line:
+            raise WorktreeError("the worktree listing has a line that holds a carriage return")
         elif key == "worktree" and value and rank is None:
             records.append((value, ""))
             rank = 0
