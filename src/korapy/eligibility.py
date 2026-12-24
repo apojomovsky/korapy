@@ -160,6 +160,16 @@ def merged_in_scope(pull, claimed_at):
     return False
 
 
+def open_pulls(pulls) -> list:
+    """The open pull requests among a row's linked pulls, in order. Pure.
+
+    The one open-pull rule behind the gate, the area lock, the review
+    and merge steps and the sweeps. Unreadable pulls (None) read as
+    none open here; readers that must fail closed check None first.
+    """
+    return [pull for pull in pulls or () if getattr(pull, "state", "") == "open"]
+
+
 def merged_pull(row: TicketRow):
     """The row's first in-scope merged linked pull, else None. Pure.
 
@@ -306,7 +316,7 @@ def area_hold(candidate: TicketRow, rows, *, prefix: str, hold_until_merged: boo
                 holds = True
             else:
                 try:
-                    holds = any(getattr(pull, "state", "") == "open" for pull in pulls)
+                    holds = bool(open_pulls(pulls))
                 except TypeError:
                     holds = False
         if not holds:

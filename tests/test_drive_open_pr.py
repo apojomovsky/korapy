@@ -4,8 +4,9 @@ The loop's whole point is worker, reviewer, record, then merge. A
 worker that finishes with its pull request open must hand over to a
 reviewer on the next pass: the pass requests the row, the gate turns
 the request into a review takeover, and no fresh start ever launches
-on it. When the claim is already gone, the row still gates as
-refused (an open pull, never a fresh start), and an approving review
+on it. When the claim is already gone, a finished worker behind the
+row still hands to a reviewer; with none, or with several open pulls,
+the row gates as refused (never a fresh start). An approving review
 record with green checks reaches the merge step.
 
 Fakes only: a temporary board store, the ready-made basic policy, an
@@ -20,7 +21,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import drive, drivehub, reviewrecord
+from korapy import drive, drivehub, launch, reviewrecord
 from tests.test_drive import project_named, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_forge import FakeForge, make_pr
@@ -43,6 +44,13 @@ def open_pr_tracker(number=7, pr=9):
     """A tracker double with one open issue and one open pull on it."""
     fake = FakeTracker([reading(repo=REPO, number=number, updated_at=1900.0)])
     fake.index[REPO] = {number: [reading(repo=REPO, number=pr, kind="pr", state="open")]}
+    return fake
+
+
+def two_open_prs_tracker():
+    """A tracker double with one open issue and two open pulls on it."""
+    fake = open_pr_tracker()
+    fake.index[REPO][7].append(reading(repo=REPO, number=11, kind="pr", state="open"))
     return fake
 
 
@@ -106,21 +114,102 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
         self.assertNotIn("fresh start", out)
         self.assertIn("pulls calls 1", out)
 
-    def test_released_claim_with_open_pr_is_refused_never_a_fresh_start(self):
+    def test_released_finished_worker_with_open_pr_gets_a_review(self):
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)
         launcher = FakeLauncher()
+        fake = open_pr_tracker()
+        code, out, _ = self.run_open_pr(
+            store, fake, launcher, finished_for={(REPO, 7): (WORKER, "worker", "ok")}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        project, repo, number, kind, agent, _title, author = launcher.calls[0]
+        self.assertEqual((project, repo, number, kind, author), ("blue", REPO, 7, "review", WORKER))
+        claim = store.claim_of(REPO, 7)
+        assert claim is not None
+        self.assertEqual(claim.agent, agent)
+        self.assertNotIn("fresh start", out)
+        # The routing spends no call: one listing, as for a refused row.
+        self.assertIn("pulls calls 1", out)
+        self.assertEqual([call[0] for call in fake.calls].count("pulls_index"), 1)
+
+    def test_plan_routes_the_released_finished_worker_like_the_pass(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
         code, out, _ = self.run_open_pr(
             store,
             open_pr_tracker(),
-            launcher,
+            FakeLauncher(),
+            plan=True,
             finished_for={(REPO, 7): (WORKER, "worker", "ok")},
         )
+        self.assertEqual(code, 0)
+        self.assertIn(f"worker `{WORKER}` finished with pull #9 open", out)
+        self.assertIsNone(store.claim_of(REPO, 7))
+
+    def test_released_claim_with_no_finished_worker_is_refused(self):
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        launcher = FakeLauncher()
+        code, out, _ = self.run_open_pr(store, open_pr_tracker(), launcher, finished_for={})
         self.assertEqual(code, 0)
         self.assertEqual(launcher.calls, [])
         self.assertIn("pull #9 is open, not a fresh start", out)
         self.assertNotIn("unclaimed, fresh start", out)
         self.assertIn("pulls calls 1", out)
+
+    def test_two_open_pulls_launch_nothing_and_are_both_named(self):
+        for finished in ({}, {(REPO, 7): (WORKER, "worker", "ok")}):
+            with self.subTest(finished=finished):
+                store = stored(self.db, [(REPO, 7, "open")])
+                self.addCleanup(store.close)
+                launcher = FakeLauncher()
+                code, out, _ = self.run_open_pr(
+                    store, two_open_prs_tracker(), launcher, finished_for=finished
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(launcher.calls, [])
+                self.assertIn("pulls #9, #11 are open, not a fresh start", out)
+                self.assertIsNone(store.claim_of(REPO, 7))
+
+    def test_an_open_pull_in_another_repo_routes_nothing_to_review(self):
+        # The same ticket number carries an open pull in another repo:
+        # this ticket has none, so its own row gates as before.
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        fake = open_pr_tracker()
+        fake.index["acme/lib"] = fake.index.pop(REPO)
+        launcher = FakeLauncher()
+        code, _, _ = self.run_open_pr(
+            store, fake, launcher, finished_for={(REPO, 7): (WORKER, "worker", "ok")}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual([call[3] for call in launcher.calls], ["start"])
+
+    def test_a_refused_routed_review_is_not_tried_twice_in_one_pass(self):
+        # The clean review path sees the same row right after: a second
+        # launch in the pass would only bypass the refusal backoff.
+        store = stored(self.db, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        forge = FakeForge(
+            pulls=[
+                make_pr(repo=REPO, number=9, author="alice", checks_state="passing", head_sha=HEAD)
+            ]
+        )
+        launcher = FakeLauncher()
+        launcher.errors[(REPO, 7)] = launch.CapFull("no slot")
+        code, _, _ = self.run_open_pr(
+            store,
+            open_pr_tracker(),
+            launcher,
+            finished_for={(REPO, 7): (WORKER, "worker", "ok")},
+            forge=forge,
+            operators={REPO: ["alice"]},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIsNone(store.claim_of(REPO, 7))
 
     def test_plan_with_open_pr_refuses_never_a_fresh_start(self):
         # Ticket 2305: the plan view applies the same open-pull check
@@ -177,6 +266,13 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
         self.assertNotIn("unclaimed, fresh start", real_text)
 
     def test_approving_record_with_green_checks_reaches_the_merge(self):
+        # Whether the newest finished entry is the reviewer or still
+        # the released worker, the record decides: merge, no review.
+        for finished in ((REVIEWER, "reviewer", "ok"), (WORKER, "worker", "ok")):
+            with self.subTest(finished=finished):
+                self.check_approving_record_merges(finished)
+
+    def check_approving_record_merges(self, finished):
         store = stored(self.db, [(REPO, 7, "open")])
         self.addCleanup(store.close)
         reviewrecord.write_record(
@@ -209,7 +305,7 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
             store,
             fake,
             launcher,
-            finished_for={(REPO, 7): (REVIEWER, "reviewer", "ok")},
+            finished_for={(REPO, 7): finished},
             review_reader=lambda repo, number: dict(record),
             merge_run=lambda candidate: drivehub.merge_candidate_run(candidate, forge),
             merge_auto=True,
@@ -217,6 +313,7 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(launcher.calls, [])
         self.assertEqual(forge.calls, [("merge", REPO, 9, HEAD, "squash")])
+        self.assertIn("merge-ready", out)
         self.assertIn("pulls calls 1", out)
 
 

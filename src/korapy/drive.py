@@ -502,7 +502,7 @@ def no_checks_candidates(rows, pr_info, live_set, now, *, grace_s=DEFAULT_NO_CHE
         if not holder or not is_managed_agent(holder):
             continue
         pulls = getattr(row, "pulls", ()) or ()
-        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        opened = eligibility.open_pulls(pulls)
         if len(opened) != 1:
             continue
         pr_number = getattr(opened[0], "number", 0)
@@ -1380,7 +1380,7 @@ def stuck_pipeline_sweep(
         pulls = (pulls_by_key or {}).get((repo, number))
         if not pulls:
             continue
-        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        opened = eligibility.open_pulls(pulls)
         if len(opened) != 1:
             continue
         if max_calls is not None and calls >= max_calls:
@@ -1571,7 +1571,7 @@ def run_no_checks_repair(
         if (repo, number) in skip:
             continue
         pulls = getattr(row, "pulls", ()) or ()
-        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        opened = eligibility.open_pulls(pulls)
         if len(opened) != 1:
             continue
         pr_number = getattr(opened[0], "number", 0)
@@ -1766,7 +1766,7 @@ def clean_pr_review_holdup(row, pr, *, operators, record) -> str | None:
     if pulls is None:
         return "linked pulls unreadable"
     try:
-        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        opened = eligibility.open_pulls(pulls)
     except TypeError:
         return "linked pulls unreadable"
     if len(opened) != 1:
@@ -1835,6 +1835,22 @@ def _clean_hold_refusal(read_labels, row, *, label) -> str | None:
         return None
     linked = [(repo, pull.number) for pull in getattr(row, "pulls", None) or ()]
     return hold.reason(read_labels, (repo, number), linked, hold_label=label)
+
+
+def review_attempts(final_rows, launched) -> set:
+    """The (repo, number) pairs the clean review path leaves alone. Pure.
+
+    Every ticket this pass launched, plus every review whose launch it
+    already tried and lost or that waits out a refusal backoff: a
+    second launch in the same pass would only bypass that backoff. A
+    review the claim path refused before trying stays open to the
+    clean path.
+    """
+    found = {(repo, number) for _, repo, number in launched}
+    for row in final_rows:
+        if row.kind == "review" and row.code in ("launch", WAITING_CODE):
+            found.add((row.repo, row.number))
+    return found
 
 
 def _clean_quota_shut(owners, quota_for, ledger, moment) -> dict:
@@ -2029,7 +2045,7 @@ def run_clean_pr_reviews(
                 )
             continue
         try:
-            opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+            opened = eligibility.open_pulls(pulls)
         except TypeError:
             if err is not None:
                 print(
@@ -2652,6 +2668,48 @@ def _skip(candidate, kind, code, reason) -> Gated:
     )
 
 
+def _named_pulls(pulls) -> str:
+    """Every pull request in `pulls` by number, for a refusal reason. Pure.
+
+    One reads `pull #9` and more read `pulls #9, #4`, in listing order:
+    a ticket can carry several open pulls, and a reason that names only
+    the first hides the rest.
+    """
+    numbers = ", ".join(f"#{pull.number}" for pull in pulls)
+    return f"pull {numbers}" if len(pulls) == 1 else f"pulls {numbers}"
+
+
+def _merge_ready_record(reviews, key, fix_threshold):
+    """The ticket's latest review record when it is merge-ready, else None. Pure.
+
+    Merge-ready means an approving verdict with no finding that still
+    wants a fix round at `fix_threshold` (falsy reads the shared
+    default, following it past import time).
+    """
+    record = (reviews or {}).get(key)
+    if not reviewrecord.approves(record):
+        return None
+    if reviewrecord.fix_wanted(record, fix_threshold or reviewrecord.DEFAULT_FIX_THRESHOLD):
+        return None
+    return record
+
+
+def released_worker(newest) -> str | None:
+    """The finished worker behind an unclaimed row, else None. Pure.
+
+    `newest` is the ticket's newest finished entry. Only a recorded
+    worker role hands to a reviewer once its claim is gone: with no
+    claim left to match, an entry with another or no role proves no
+    finished work. A failed worker never does, exactly as while it
+    held the claim, and an entry without an id names no author.
+    """
+    if _finished_role(newest) != "worker":
+        return None
+    if worker_failed_outcome(_finished_outcome(newest)):
+        return None
+    return _finished_agent(newest) or None
+
+
 def _stale_area_holder(holder, *, claims_by_key=None, live_keys=None) -> bool:
     """Whether a managed agent label with no live backing never holds. Pure.
 
@@ -2674,7 +2732,7 @@ def _stale_area_holder(holder, *, claims_by_key=None, live_keys=None) -> bool:
     if pulls is None:
         return False
     try:
-        opened = any(getattr(pull, "state", "") == "open" for pull in pulls)
+        opened = eligibility.open_pulls(pulls)
     except TypeError:
         return False
     if opened:
@@ -2750,11 +2808,9 @@ def area_refusal(
                 return (
                     f"{ref}: area {area} possibly held by {other} (pulls unreadable), start refused"
                 )
-            opened = [pull for pull in holder.pulls or () if getattr(pull, "state", "") == "open"]
+            opened = eligibility.open_pulls(holder.pulls)
             if opened:
-                return (
-                    f"{ref}: area `{area}` held by {other} pull #{opened[0].number}, start refused"
-                )
+                return f"{ref}: area `{area}` held by {other} {_named_pulls(opened)}, start refused"
             return f"{ref}: area `{area}` held by {other}, start refused"
         return None
     candidate_areas = eligibility.area_paths(candidate.labels, prefix=prefix)
@@ -2791,9 +2847,9 @@ def area_refusal(
                 return f"{ref}: area `{':'.join(candidate_area)}` held by {other} (agent `{first.agent}`), start refused"
             if getattr(first, "pulls", ()) is None:
                 return f"{ref}: area {':'.join(candidate_area)} possibly held by {other} (pulls unreadable), start refused"
-            opened = [pull for pull in first.pulls or () if getattr(pull, "state", "") == "open"]
+            opened = eligibility.open_pulls(first.pulls)
             if opened:
-                return f"{ref}: area `{':'.join(candidate_area)}` held by {other} pull #{opened[0].number}, start refused"
+                return f"{ref}: area `{':'.join(candidate_area)}` held by {other} {_named_pulls(opened)}, start refused"
             return f"{ref}: area `{':'.join(candidate_area)}` held by {other}, start refused"
         held = ", ".join(f"{holder.repo}#{holder.number}" for holder in overlapping)
         return (
@@ -3209,8 +3265,12 @@ def gate(
     With no review map (`reviews` None) the check cannot run and the
     row gates as before. A fresh start on an
     unclaimed row with an open linked pull (`row.pulls`, listed once
-    per repository when the rows were built) is refused: the pull, not
-    a new worker, carries the ticket. Research rows skip both
+    per repository when the rows were built) is refused, naming every
+    open pull: the pull, not a new worker, carries the ticket. With
+    exactly one open pull and a finished worker behind the row
+    (`released_worker`: its claim was released before a reviewer took
+    it), the request becomes a `review` naming that worker instead,
+    unless the latest record is already merge-ready. Research rows skip both
     linked-pull checks (unreadable and open): a research ticket
     finishes as a Findings comment, so it never waits for a pull
     request. A `review` requested on a research row is refused, and a
@@ -3429,14 +3489,8 @@ def gate(
     if not holder and request.kind in ("start", "review", "fix", "resume"):
         newest = (finished or {}).get((row.repo, row.number))
         if newest is None or _finished_role(newest) == reviewrecord.REVIEWER_ROLE:
-            record = (reviews or {}).get((row.repo, row.number))
-            if (
-                record is not None
-                and reviewrecord.approves(record)
-                and not reviewrecord.fix_wanted(
-                    record, fix_threshold or reviewrecord.DEFAULT_FIX_THRESHOLD
-                )
-            ):
+            record = _merge_ready_record(reviews, (row.repo, row.number), fix_threshold)
+            if record is not None:
                 return _skip(
                     candidate,
                     kind,
@@ -3451,16 +3505,36 @@ def gate(
         return _skip(
             candidate, kind, "row", f"{ref}: linked pulls unreadable, {kind} refused{detail}"
         )
+    handoff = None
+    handoff_reason = ""
     if not holder and kind == "start" and iface.RESEARCH not in (row.labels or ()):
-        opened = [pull for pull in row.pulls or () if getattr(pull, "state", "") == "open"]
-        if opened:
+        opened = eligibility.open_pulls(row.pulls)
+        if len(opened) == 1:
+            handoff = released_worker((finished or {}).get((row.repo, row.number)))
+        if handoff is not None:
+            record = _merge_ready_record(reviews, (row.repo, row.number), fix_threshold)
+            if record is not None:
+                return _skip(
+                    candidate,
+                    kind,
+                    "row",
+                    f"{ref}: latest review {record.get('verdict')} wants no fix round, "
+                    "merge-ready, skipped",
+                )
+            kind = "review"
+            handoff_reason = (
+                f"{ref}: unclaimed, worker `{handoff}` finished with "
+                f"{_named_pulls(opened)} open, reviewer takes over"
+            )
+        elif opened:
+            verb = "is" if len(opened) == 1 else "are"
             return _skip(
                 candidate,
                 kind,
                 "row",
-                f"{ref}: pull #{opened[0].number} is open, not a fresh start, skipped",
+                f"{ref}: {_named_pulls(opened)} {verb} open, not a fresh start, skipped",
             )
-        if row.board_review:
+        elif row.board_review:
             return _skip(
                 candidate,
                 kind,
@@ -3567,7 +3641,7 @@ def gate(
         if holder:
             reason = f"{ref}: worker `{holder}` finished, reviewer takes over"
         else:
-            reason = f"{ref}: unclaimed, review slot"
+            reason = handoff_reason or f"{ref}: unclaimed, review slot"
     elif kind == "resume":
         reason = (
             failure_reason
@@ -7778,7 +7852,7 @@ def release_stale_claims(
         if pulls is None:
             print(f"{item.repo}#{item.number}: pulls not checked this pass, claim kept", file=out)
             continue
-        if any(getattr(pull, "state", "") == "open" for pull in pulls):
+        if eligibility.open_pulls(pulls):
             pull_keys.add(key)
             continue
         owner = stuck_project(item.repo, item.number) if stuck_project is not None else None
@@ -12026,7 +12100,7 @@ def merge_candidate(by_key, projects_for, reviews) -> MergeCandidate | None:
         row = by_key[key]
         if row.state != "open":
             continue
-        pulls = [pull for pull in row.pulls or () if pull.state == "open"]
+        pulls = eligibility.open_pulls(row.pulls)
         if len(pulls) != 1:
             continue
         record = reviews.get(key)
@@ -13854,7 +13928,7 @@ def triage_release_candidates(items, *, driven, hold_label, hold_labels, states,
             has_open_pull = None
         else:
             try:
-                has_open_pull = any(getattr(pull, "state", "") == "open" for pull in pulls)
+                has_open_pull = bool(eligibility.open_pulls(pulls))
             except TypeError:
                 has_open_pull = None
         updated = getattr(item, "tracker_updated_at", 0.0)
@@ -15858,7 +15932,7 @@ def _launching_pass_body(
             err=err,
             events=journal,
             idle=idle,
-            skip_keys={(repo, number) for (_, repo, number) in launched},
+            skip_keys=review_attempts(final_rows, launched),
             forge_max_calls=clean_budget,
             read_labels=read_labels,
             hold_label=hold_label,

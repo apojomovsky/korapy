@@ -167,12 +167,7 @@ class BoardOpenPrTest(unittest.TestCase):
         store = board_stored(self.db, [(REPO, 7, "open", "In Review")])
         self.addCleanup(store.close)
         launcher = FakeLauncher()
-        code, out, _ = self.run_claiming(
-            store,
-            open_pr_tracker(),
-            launcher,
-            finished_for={(REPO, 7): (WORKER, "worker", "ok")},
-        )
+        code, out, _ = self.run_claiming(store, open_pr_tracker(), launcher)
         self.assertEqual(code, 0)
         self.assertEqual(launcher.calls, [])
         self.assertIn("not a fresh start", out)
