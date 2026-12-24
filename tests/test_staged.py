@@ -200,6 +200,45 @@ index 111..222 100644
         )
         self.assertEqual(staged.scan_diff(diff), [])
 
+    @staticmethod
+    def blob(*lines, start="\0\ufffd"):
+        added = "".join(f"+{line}\n" for line in (start, *lines))
+        return f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,{len(lines) + 1} @@\n{added}"
+
+    def test_a_binary_file_is_scanned_for_personal_data_only(self):
+        noise = ("\u2014", "<" * 7 + " x", "=" * 7, "|" * 7 + " x")
+        self.assertEqual(staged.scan_diff(self.blob(*noise)), [])
+        for text in (HIT, "x\0/" + "home/someone/x", "8.8." + "8.8"):
+            with self.subTest(text=text):
+                (found,) = staged.scan_diff(self.blob(f"\ufffd\0 {text}\0", *noise))
+                self.assertEqual((found.line, found.rule), (2, staged.RULE_PERSONAL))
+
+    def test_a_text_file_with_a_stray_nul_keeps_every_rule(self):
+        (found,) = staged.scan_diff(self.blob("\u2014", start="\0"))
+        self.assertEqual((found.line, found.rule), (2, staged.RULE_EM_DASH))
+
+    def test_personal_data_in_utf16_text_is_found(self):
+        for start in ("\0\ufffd", "\0"):
+            with self.subTest(start=start):
+                (found,) = staged.scan_diff(self.blob("\0".join(HIT) + "\0", start=start))
+                self.assertEqual((found.line, found.rule), (2, staged.RULE_PERSONAL))
+
+    def test_noise_in_a_binary_file_is_not_an_email_address(self):
+        for noise in (
+            "q@" + "\u0416.x",
+            "q@" + "x.y",
+            "q@" + "xy.z",
+            "\u0416@" + "xy.zz",
+            "q@" + "x.yy",
+        ):
+            with self.subTest(noise=noise):
+                self.assertEqual(staged.scan_diff(self.blob(noise)), [])
+                self.assertEqual(len(staged.scan_line(noise)), 1)
+
+    def test_a_long_run_of_word_characters_is_scanned_fast(self):
+        # Without the shortcut this search is quadratic: hours, not milliseconds.
+        self.assertEqual(staged.personal_hits("U" * 2_000_000), [])
+
     def test_text_without_added_lines_is_clean(self):
         self.assertEqual(staged.scan_diff("not a diff at all\n"), [])
 

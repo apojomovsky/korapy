@@ -184,6 +184,16 @@ class Tree(TicketWorktree):
         self.assertEqual(code, 1)
         self.assertIn("em-dash in an added line at g.md:1: ", err)
 
+    def test_an_em_dash_counts_in_binary_looking_text_not_in_a_blob(self):
+        (self.tree / "a.png").write_bytes(b"\x89PNG\x00\xff\n" + "\u2014\n".encode())
+        self.run_git(self.tree, "add", "a.png")
+        self.commit(self.tree, "docs: mark it", name=".gitattributes", text="*.md -diff\n")
+        self.assertEqual(self.takeoff(), (0, ""))
+        self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertIn("em-dash in an added line at g.md:1: ", err)
+
     def test_a_diff_from_git_is_read_at_the_seam(self):
         real = check.gitrun.run
 

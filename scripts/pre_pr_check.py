@@ -9,7 +9,7 @@ Blocking checks (exit 1, with a fix line each):
   - the tree is a worktree under `.worktrees/`, on a `<type>/<n>-<slug>` branch
   - the tree is clean, and not behind `origin/master`
   - every commit since `origin/master` passes the commit-msg rules
-  - no added line carries an em-dash
+  - no added line of a text file carries an em-dash
   - the PR body has real newlines, links the branch's ticket with
     `Closes #N` or `Refs #N`, and has a non-empty `## Review` section
   - with --test, the suite passes, or a fresh matrix stamp proves
@@ -90,7 +90,7 @@ def check_commits(cwd, rules):
             found.append(f"commit {sha[:7]}: {problem}")
     in_range = [*addedlines.DIFF_ARGV, f"{BASE}...HEAD"]
     diff = gitrun.read(gitrun.run, in_range, cwd, f"cannot diff {BASE}...HEAD")
-    for added in addedlines.added_lines(diff):
+    for added in addedlines.text_lines(diff):
         if EM_DASH in added.text:
             excerpt = added.text[:79].strip()
             found.append(f"em-dash in an added line at {added.where}: {excerpt!r}")

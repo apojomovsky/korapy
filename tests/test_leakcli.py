@@ -11,6 +11,7 @@ from unittest import mock
 
 from korapy import addedlines, cli, leakcli, settings
 from korapy.gitenv import clean_env
+from tests.test_addedlines import BINARY_LOOKING, BLOB
 from tests.test_gitrun import NOT_NEWLINES, stub_git
 
 TERM = "Acme Client"
@@ -317,6 +318,89 @@ class VerbTest(RepoCase):
         self.assertEqual(os.path.realpath(found), os.path.realpath(ops))
 
 
+class BinaryFileTest(RepoCase):
+    """The verb on files git calls binary: scanned, never passed in silence."""
+
+    def setUp(self):
+        super().setUp()
+        self.ops = self.make_ops('[private]\nterms = ["example-term"]\n')
+
+    def land(self, name, data):
+        with open(os.path.join(self.repo, name), "wb") as handle:
+            handle.write(data)
+        self.git("add", "-A")
+        self.commit("ordinary work")
+
+    def check(self, base=None):
+        return self.run_cli("--ops", self.ops, "--base", base or self.base)
+
+    def test_a_term_in_a_binary_looking_file_is_found(self):
+        for name, (attributes, config, start) in BINARY_LOOKING.items():
+            with self.subTest(name=name):
+                self.write(".gitattributes", attributes)
+                if config:
+                    self.git("config", *config)
+                self.land("a.md", start)
+                base = self.rev("HEAD")
+                self.land("a.md", start + b"for example-term\n")
+                code, out, err = self.check(base)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("diff a.md:2: example-term (korapy.toml)\n  for example-term\n", out)
+                if config:
+                    self.git("config", "--unset", config[0])
+
+    def test_a_blob_is_clean_until_it_holds_a_term(self):
+        self.land("a.png", BLOB * 50)
+        self.assertEqual(self.check(), (0, "", ""))
+        self.land("a.png", BLOB * 50 + b"\x00Author\x00example-term\xff\x1b[2J" + BLOB)
+        code, out, err = self.check()
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("diff a.png:", out)
+        # The excerpt never sends a control character to the terminal.
+        self.assertTrue(out.replace("\n", "").isprintable(), ascii(out))
+        self.assertIn("Author example-term", out)
+
+    def test_a_term_at_the_end_of_a_large_blob_is_found(self):
+        self.land("big.bin", BLOB * 150_000)
+        self.assertEqual(self.check(), (0, "", ""))
+        self.land("big.bin", BLOB * 150_000 + b"example-term")
+        self.assertEqual(self.check()[0], 1)
+
+    def test_a_moved_or_deleted_blob_adds_nothing(self):
+        self.land("a.png", BLOB * 50 + b"example-term")
+        base = self.rev("HEAD")
+        self.git("mv", "a.png", "b.png")
+        self.commit("ordinary work")
+        self.assertEqual(self.check(base), (0, "", ""))
+        self.git("rm", "-q", "b.png")
+        self.commit("ordinary work")
+        self.assertEqual(self.check(base), (0, "", ""))
+
+    def test_a_term_in_utf16_or_utf32_text_is_found(self):
+        for codec in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
+            with self.subTest(codec=codec):
+                base = self.rev("HEAD")
+                self.land(f"{codec}.txt", "one\r\nfor Example-Term\r\n".encode(codec))
+                code, out, _ = self.check(base)
+                self.assertEqual(code, 1)
+                self.assertIn(f"diff {codec}.txt:2: example-term", out)
+
+    def test_a_non_ascii_term_a_blob_or_utf16_may_hide_is_exit_4(self):
+        # Every UTF-16 byte of this term is valid UTF-8: only the NULs betray it.
+        self.make_ops('[private]\nterms = ["Za\u017c\u0142"]\n')
+        for name, data in (
+            ("a.png", BLOB),
+            ("a.txt", "Za\u017c\u0142".encode("utf-16-le")),
+        ):
+            with self.subTest(name=name):
+                base = self.rev("HEAD")
+                self.land(name, data)
+                code, out, err = self.check(base)
+                self.assertEqual((code, out), (4, ""))
+                self.assertIn("cannot scan: ", err)
+                self.assertEqual(len(err.splitlines()), 1)
+
+
 class GitFailureTest(unittest.TestCase):
     """The verb over a fake git: no real git and no repository."""
 
@@ -520,7 +604,7 @@ class GitFailureTest(unittest.TestCase):
                 for flags in ((), ("--json",)):
                     with self.subTest(rule=rule, codec=codec, read=list(reads), flags=flags):
                         result = self.run_bytes(*flags, **reads)
-                        self.check_refusal(result, "cannot scan: undecodable bytes")
+                        self.check_refusal(result, "cannot scan: undecodable bytes or NULs")
                         self.assertNotIn(rule, result[2])
                         self.assertNotIn("a.txt", result[2])
 

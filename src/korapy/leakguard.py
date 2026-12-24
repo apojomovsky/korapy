@@ -131,9 +131,11 @@ def _with_builtins(configured, ops_root, *, host, home, ops_name):
 def _excerpt(line):
     """The matching line, stripped and cut to EXCERPT_LEN characters.
 
-    A line separator inside it prints as a space: a report line stays whole.
+    A character that does not print (a line separator, a control character of
+    a binary file) becomes a space: a report line stays whole and harmless.
     """
-    return " ".join(line.splitlines()).strip()[:EXCERPT_LEN]
+    shown = "".join(char if char.isprintable() else " " for char in line)
+    return shown.strip()[:EXCERPT_LEN]
 
 
 def _undecodable_spelling(lowered):
@@ -161,6 +163,7 @@ def _names_non_ascii(term):
 def may_hide(messages, branch, diff, terms):
     """Whether undecodable bytes in scanned text could hide one of `terms`.
 
+    So can a NUL: in UTF-16, some characters are bytes that decode to others.
     Only text the scan covers counts, so of the diff only the added lines.
     """
     if not any(_names_non_ascii(term) for term in terms):
@@ -168,7 +171,7 @@ def may_hide(messages, branch, diff, terms):
     scanned = [message for _, message in messages]
     scanned.append(branch)
     scanned.extend(added.text for added in addedlines.added_lines(diff))
-    return any(gitrun.UNDECODABLE in text for text in scanned)
+    return any(gitrun.UNDECODABLE in text or addedlines.NUL in text for text in scanned)
 
 
 def _compile(terms):
@@ -191,8 +194,9 @@ def _compile(terms):
 def _line_matches(line, compiled):
     """The first hit of each term on one line, or nothing."""
     out = []
+    readings = addedlines.readings(line)
     for term, matcher in compiled:
-        hit = matcher(line)
+        hit = next((hit for hit in map(matcher, readings) if hit is not None), None)
         if hit is not None:
             start, _ = hit
             out.append((term, start))

@@ -53,6 +53,11 @@ CONFLICT_RES = (
 #: domains the public tree may carry.
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
+#: An email address in a binary file. A few random bytes often read as a short one,
+#: and a refused image has no fix, so there it takes ASCII, a domain of two
+#: characters and a top-level domain of two letters.
+BINARY_EMAIL_RE = re.compile(r"[A-Za-z0-9_.+-]+@(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]{2,}\.[A-Za-z]{2,}")
+
 #: Domains an added line may mention: the documentation domains and the
 #: project's own invalid domain for example addresses.
 ALLOWED_DOMAINS = ("example.com", "example.net", "example.org", "korapy.invalid")
@@ -131,14 +136,24 @@ def _ipv4_allowed(octets):
     return any(quad[: len(prefix)] == tuple(prefix) for prefix in ALLOWED_IPV4[1:])
 
 
-def personal_hits(text):
+def personal_hits(text, email_re=EMAIL_RE):
     """The personal-data patterns in `text`: emails, IPs, home paths.
 
     Returns one short reason per hit. Allowlisted documentation values
     (example domains, loopback and TEST-NET addresses) never hit.
     """
+    for reading in addedlines.readings(text):
+        hits = _personal_hits(reading, email_re)
+        if hits:
+            return hits
+    return []
+
+
+def _personal_hits(text, email_re):
     hits = []
-    for match in EMAIL_RE.finditer(text):
+    # The search is quadratic in a long run of word characters, so skip it when
+    # it cannot match: such runs pad binary files.
+    for match in email_re.finditer(text) if "@" in text else ():
         if not _email_allowed(match.group(0)):
             hits.append(f"email address {match.group(0)!r}")
     for match in IPV4_RE.finditer(text):
@@ -183,6 +198,18 @@ def is_noqa_scope(path):
     return is_python(path or "")
 
 
+def scan_binary(lines):
+    """The personal data in the added lines of a binary file: one Finding per hit.
+
+    The other rules are about prose and code; random bytes break them by chance.
+    """
+    found = []
+    for path, lineno, text in lines:
+        for hit in personal_hits(text, BINARY_EMAIL_RE):
+            found.append(Finding(path, lineno, RULE_PERSONAL, hit))
+    return found
+
+
 def scan_lines(lines):
     """`scan_line` over `(path, line, text)` rows: one Finding per hit."""
     found = []
@@ -199,14 +226,16 @@ def scan_diff(diff):
     """The findings in a unified diff's added lines.
 
     Every added line under a file header counts. One with no header above it
-    cannot be placed, so that fails the gate closed. Anything with no added
-    lines (a pure rename, a mode change, a deletion) is clean: there is
-    nothing to scan.
+    cannot be placed, so that fails the gate closed. A binary file is scanned
+    for personal data only. Anything with no added lines (a pure rename, a
+    mode change, a deletion) is clean: there is nothing to scan.
     """
-    added = list(addedlines.added_lines(diff or ""))
-    if any(line.path is None for line in added):
-        return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
-    return scan_lines(added)
+    found = []
+    for lines in addedlines.added_files(diff or ""):
+        if any(line.path is None for line in lines):
+            return [Finding("", 0, RULE_CONFLICT, "unparsable diff: inspect the staged change")]
+        found.extend(scan_binary(lines) if addedlines.is_binary(lines) else scan_lines(lines))
+    return found
 
 
 def format_report(findings):

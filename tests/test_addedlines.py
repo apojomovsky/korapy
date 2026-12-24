@@ -28,6 +28,21 @@ LOOKALIKES = (
 )
 
 
+#: Bytes with what every real image or object file has: a NUL, and bytes that
+#: are not UTF-8.
+BLOB = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xd8\n"
+
+#: Each way a readable file is binary to git: the `.gitattributes` line, the
+#: git config, and the start of the file.
+BINARY_LOOKING = {
+    "a NUL byte": ("", (), b"\x00\n"),
+    "-diff": ("*.md -diff\n", (), b"\n"),
+    "binary": ("*.md binary\n", (), b"\n"),
+    "a binary driver": ("*.md diff=bin\n", ("diff.bin.binary", "true"), b"\n"),
+    "core.bigFileThreshold": ("", ("core.bigFileThreshold", "1"), b"\n"),
+}
+
+
 def rows(diff):
     return [tuple(row) for row in addedlines.added_lines(diff)]
 
@@ -189,7 +204,70 @@ class RealGitTest(unittest.TestCase):
         os.rename(os.path.join(self.repo, "old"), os.path.join(self.repo, "renamed"))
         self.write("tail", b"a\n++ b")
         self.write("z", b"++ z\n")
-        expected = [("tail", 1, "a"), ("tail", 2, "++ b"), ("z", 1, "++ z")]
+        expected = [
+            ("bin", 1, "\x00two"),
+            ("tail", 1, "a"),
+            ("tail", 2, "++ b"),
+            ("z", 1, "++ z"),
+        ]
         for flags in (("-M",), ("-M", "-U0")):
             with self.subTest(flags=flags):
                 self.assertEqual(self.staged(*flags), expected)
+
+    def test_a_file_git_treats_as_binary_is_read(self):
+        for name, (attributes, config, start) in BINARY_LOOKING.items():
+            with self.subTest(name=name):
+                self.write(".gitattributes", attributes.encode())
+                self.write("a.md", start)
+                self.commit()
+                if config:
+                    self.git("config", *config)
+                self.write("a.md", start + b"++ x\n")
+                self.assertEqual(self.staged("-U0"), [("a.md", 2, "++ x")])
+                if config:
+                    self.git("config", "--unset", config[0])
+
+    def test_a_blob_is_read_when_it_changes_and_not_when_it_moves_or_goes(self):
+        self.write("blob", BLOB * 20 + b"old\n")
+        self.commit()
+        self.write("blob", BLOB * 20 + b"new\n")
+        self.assertEqual([text for _, _, text in self.staged()], ["new"])
+        self.commit()
+        os.rename(os.path.join(self.repo, "blob"), os.path.join(self.repo, "moved"))
+        self.assertEqual(self.staged("-M"), [])
+        self.commit()
+        os.remove(os.path.join(self.repo, "moved"))
+        self.assertEqual(self.staged(), [])
+
+
+class TextLinesTest(unittest.TestCase):
+    @staticmethod
+    def file(name, *lines):
+        head = f"diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n"
+        return f"{head}@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+
+    def text(self, diff):
+        return [added.where for added in addedlines.text_lines(diff)]
+
+    def test_only_a_nul_and_undecodable_bytes_make_a_file_binary(self):
+        bad = gitrun.UNDECODABLE
+        for lines, kept in (
+            (("a", "b"), True),
+            (("\0", "b"), True),
+            ((bad, "b"), True),
+            (("\0", bad), False),
+            ((f"\0{bad}", "b"), False),
+        ):
+            with self.subTest(lines=lines):
+                expected = ["f:1", "f:2"][: len(lines)] if kept else []
+                self.assertEqual(self.text(self.file("f", *lines)), expected)
+
+    def test_a_binary_file_says_nothing_about_its_neighbours(self):
+        blob = self.file("same", f"\0{gitrun.UNDECODABLE}")
+        diff = self.file("same", "a") + blob + self.file("same", "b") + self.file("z", "\0")
+        self.assertEqual(self.text(diff), ["same:1", "same:1", "z:1"])
+
+    def test_every_added_line_is_in_one_file_group(self):
+        diff = self.file("a", "x", "y") + self.file("b", "z")
+        groups = [[line.where for line in group] for group in addedlines.added_files(diff)]
+        self.assertEqual(groups, [["a:1", "a:2"], ["b:1"]])
