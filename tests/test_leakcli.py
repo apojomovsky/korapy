@@ -1,4 +1,4 @@
-"""`korapy leakcheck` on real temporary repositories."""
+"""`korapy leakcheck` on real temporary repositories, and on a fake git that fails."""
 
 import io
 import json
@@ -268,6 +268,99 @@ class VerbTest(RepoCase):
         finally:
             os.chdir(previous)
         self.assertEqual(os.path.realpath(found), os.path.realpath(ops))
+
+
+class GitFailureTest(unittest.TestCase):
+    """The verb over a fake git: no real git and no repository."""
+
+    #: Each git read in `collect`, with the words its failure starts with.
+    READS = (
+        ("log", "cannot list main..HEAD"),
+        ("branch", "cannot read the branch name"),
+        ("diff", "cannot diff main..HEAD"),
+    )
+    RAISES = (
+        (FileNotFoundError(2, "No such file or directory", "git"), "cannot run git: No such file"),
+        (PermissionError(13, "Permission denied", "git"), "cannot run git: Permission denied"),
+        (subprocess.TimeoutExpired(["git"], 60), "git timed out after 60 seconds"),
+        (subprocess.SubprocessError("broken pipe"), "cannot run git: broken pipe"),
+    )
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-leakcheck-")
+        self.addCleanup(tmp.cleanup)
+        self.ops = os.path.join(tmp.name, "ops")
+        os.makedirs(self.ops)
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[private]\nterms = ["Acme Client"]\n')
+        for name, value in (("_hostname", "host-1.example.com"), ("_homedir", "/users/someone")):
+            seam = mock.patch.object(leakcli, name, return_value=value)
+            seam.start()
+            self.addCleanup(seam.stop)
+
+    def run_cli(self, *argv, failing=None, failure=None, message="ordinary work"):
+        """The verb with git faked; the `failing` read raises or returns `failure`."""
+        outputs = {"log": f"abc123\x00{message}\n\x1e", "branch": "work\n", "diff": ""}
+
+        def fake(cmd, **_kwargs):
+            self.assertEqual(cmd[0], "git")
+            if cmd[1] == failing:
+                if isinstance(failure, BaseException):
+                    raise failure
+                return failure
+            return subprocess.CompletedProcess(cmd, 0, outputs[cmd[1]], "")
+
+        out, err = io.StringIO(), io.StringIO()
+        # `gitrun` is the only caller: patching here keeps its contract in the test.
+        with mock.patch.object(subprocess, "run", side_effect=fake):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli.main(["leakcheck", "--ops", self.ops, "--base", "main", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def check_refusal(self, result, *words):
+        code, out, err = result
+        self.assertEqual(code, 4, err)
+        self.assertEqual(out, "")
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertTrue(err.startswith("korapy leakcheck: "), err)
+        self.assertNotIn("Traceback", err)
+        for word in words:
+            self.assertIn(word, err)
+
+    def test_a_git_that_cannot_run_is_exit_4_at_every_read(self):
+        for read, doing in self.READS:
+            for failure, reason in self.RAISES:
+                for flags in ((), ("--json",)):
+                    with self.subTest(read=read, failure=type(failure).__name__, flags=flags):
+                        result = self.run_cli(*flags, failing=read, failure=failure)
+                        self.check_refusal(result, doing, reason)
+
+    def test_a_nonzero_git_is_exit_4_at_every_read(self):
+        failure = subprocess.CompletedProcess(["git"], 127, "", "git: not found")
+        for read, doing in self.READS:
+            for flags in ((), ("--json",)):
+                with self.subTest(read=read, flags=flags):
+                    result = self.run_cli(*flags, failing=read, failure=failure)
+                    self.check_refusal(result, f"{doing}: git: not found")
+
+    def test_a_silent_git_failure_still_names_a_reason(self):
+        for status, reason in (
+            (3, "git exited with status 3"),
+            (-9, "git was killed by signal 9"),
+        ):
+            failure = subprocess.CompletedProcess(["git"], status, "", "")
+            for read, doing in self.READS:
+                with self.subTest(read=read, status=status):
+                    result = self.run_cli(failing=read, failure=failure)
+                    self.check_refusal(result, f"{doing}: {reason}\n")
+
+    def test_a_clean_range_is_exit_0(self):
+        self.assertEqual(self.run_cli(), (0, "", ""))
+
+    def test_a_finding_is_still_exit_1(self):
+        code, out, err = self.run_cli(message="land Acme Client work")
+        self.assertEqual(code, 1, err)
+        self.assertIn(TERM, out)
 
 
 class GuardTermsTest(RepoCase):
