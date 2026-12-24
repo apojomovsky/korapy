@@ -12238,23 +12238,23 @@ def _worktree_size(path):
 def _newly_opened_tickets(before, after, now):
     """Tickets with an open entry in `after` that `before` did not hold open. Pure.
 
-    Compared per entry, not per ticket, so a fresh agent on a ticket that
-    an older open entry already names still reads as new.
+    Compared per entry and ticket: a fresh agent on a ticket an older
+    open entry already names reads as new, and so does an open entry
+    whose ticket changed since `before`.
     """
 
     def opened(entries):
-        found = {}
+        found = set()
         for entry in entries:
             ticket = registry.ticket_of(entry)
             if ticket is None:
                 continue
             if registry.status(entry, now) in (registry.FINISHED, registry.GONE):
                 continue
-            found[(entry.get("id"), entry.get("started_at"))] = ticket
+            found.add((entry.get("id"), entry.get("started_at"), ticket))
         return found
 
-    known = opened(before)
-    return frozenset(ticket for key, ticket in opened(after).items() if key not in known)
+    return frozenset(ticket for _id, _at, ticket in opened(after) - opened(before))
 
 
 def sweep_worktree_rows(
@@ -12471,11 +12471,12 @@ def reclaim_sweep(
     re-listed just before `hygiene.apply` with freshly resolved live
     tags, so a reappeared worktree is kept with its fresh reason.
     `entries_fn` and `live_fn` are the optional apply-time readers for
-    the other two snapshots: when set, the sweep re-reads both after
-    planning each phase and just before that phase removes anything
+    the other two snapshots: when set, the sweep re-reads both once
+    per phase, after planning it and before its whole re-verification
     (the worktree re-check, then `hygiene.apply`), so a reopened entry
-    or a unit started since the plan is kept too, with its fresh
-    reason; without them the plan snapshot stands. A re-read that
+    or a unit started by then is kept too, with its fresh reason. A
+    unit that starts during the re-verification or the removals is
+    still missed. Without them the plan snapshot stands. A re-read that
     finds the registry unreadable (a None return or a raising reader)
     keeps every due row and worktree: nothing is proven.
     A root whose rules are unusable is skipped with a note; other
@@ -12592,7 +12593,7 @@ def reclaim_sweep(
                 + wt_roots_all
             )
             for _clone, path, _proof, size in victims:
-                if path not in fresh_paths:
+                if path in fresh_reasons or path not in fresh_paths:
                     kept.append((path, fresh_reasons.get(path, "no longer planned")))
                     continue
                 if not any(worktrees.inside(os.path.realpath(path), one) for one in ground):

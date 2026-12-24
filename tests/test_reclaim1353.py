@@ -597,6 +597,44 @@ class WorktreeSweepTest(unittest.TestCase):
         )
         self.assertEqual(removed, [second])
 
+    def test_open_entry_moving_to_a_ticket_since_the_plan_keeps_its_worktree(self):
+        moved = self.open_entry("agent-hook", NOW - 500)
+        for before in (None, {"repo": "acme", "number": 7}):
+            with self.subTest(before=before):
+                self.setUp()
+                outcome, removed, first, second = self.two_worktree_sweep(
+                    entries=[{**moved, "ticket": before}], entries_fn=lambda: [moved]
+                )
+                self.assertEqual(removed, [second])
+                self.assertIn(
+                    (first, "an agent opened ticket acme-1102 since the plan"), outcome.kept
+                )
+
+    def shared_clone_sweep(self, live):
+        """One merged worktree under two repo entries that share a clone."""
+        ops = self.write_ops('[[repo]]\nname = "other"\nclone.path = "main"\n' + OPS_TOML)
+        path = self.wt_path(ops)
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: self.merged_plan(path),
+            pr_index_fn=lambda clone: ({}, None),
+            git_run=lambda args, cwd: None,
+            live=live,
+        )
+        return outcome, removed, path
+
+    def test_live_unit_under_either_entry_of_a_shared_clone_keeps_the_worktree(self):
+        for name in ("acme", "other"):
+            with self.subTest(name=name):
+                self.setUp()
+                outcome, removed, path = self.shared_clone_sweep({(name, 1102)})
+                self.assertEqual(removed, [])
+                self.assertIn((path, f"a live unit holds ticket {name}-1102"), outcome.kept)
+
+    def test_shared_clone_worktree_removable_under_both_entries_is_removed(self):
+        _outcome, removed, path = self.shared_clone_sweep(set())
+        self.assertEqual(set(removed), {path})
+
     def test_entry_already_open_at_the_plan_changes_nothing(self):
         old = self.open_entry("agent-old", NOW - 500)
         _outcome, removed, first, second = self.two_worktree_sweep(
