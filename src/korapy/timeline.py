@@ -71,6 +71,7 @@ from korapy import (
     launch,
     needsyou,
     projects,
+    prompts,
     registry,
     repomaps,
     reviewrecord,
@@ -321,7 +322,7 @@ def _display_names(agents, records):
             _epoch(entry.get("started_at")) or 0.0,
         ),
     )
-    worker_names = [entry for entry in ordered if entry.get("role") == "worker"]
+    worker_names = [entry for entry in ordered if entry.get("role") == prompts.WORKER_ROLE]
     for position, entry in enumerate(worker_names, 1):
         agent = entry.get("agent")
         if agent and agent not in table:
@@ -692,7 +693,7 @@ def build_timeline(bundle, now):
             _epoch(entry.get("started_at")) or 0.0,
         ),
     )
-    workers = [entry for entry in ordered if entry.get("role") == "worker"]
+    workers = [entry for entry in ordered if entry.get("role") == prompts.WORKER_ROLE]
     worker_starts = []
     for entry in workers:
         at = _epoch(entry.get("started_at"))

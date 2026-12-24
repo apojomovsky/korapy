@@ -2717,7 +2717,7 @@ def released_worker(newest) -> str | None:
     finished work. A failed worker never does, exactly as while it
     held the claim, and an entry without an id names no author.
     """
-    if _finished_role(newest) != "worker":
+    if _finished_role(newest) != prompts.WORKER_ROLE:
         return None
     if worker_failed_outcome(_finished_outcome(newest)):
         return None
@@ -3495,7 +3495,7 @@ def gate(
                     "row",
                     f"{ref}: already reviewed since the last work, merge-ready, skipped",
                 )
-        elif newest is not None and _finished_role(newest) == "worker":
+        elif newest is not None and _finished_role(newest) == prompts.WORKER_ROLE:
             return _skip(
                 candidate,
                 kind,
@@ -11563,7 +11563,7 @@ def _overlay_text(root):
         raise launch.LaunchError(f"cannot read the agent overlay: {err}") from None
 
 
-def _worker_prompt(root, tgt, number, title, role="worker"):
+def _worker_prompt(root, tgt, number, title, role=prompts.WORKER_ROLE):
     """A `(workdir, branch) -> text` renderer for a worker-like role.
 
     `role` is `worker` or `research`: the research prompt answers the
@@ -11572,7 +11572,7 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
     a stray branch behind. The heartbeat lines go on in
     `launch.launch`, not here.
     """
-    if role not in ("worker", "research"):
+    if role not in (prompts.WORKER_ROLE, "research"):
         raise launch.LaunchError(f"{tgt.repo}#{number}: unknown worker-like role {role!r}")
     try:
         scratch = paths.ticket_scratch_dir(tgt.repo, number)
@@ -12063,7 +12063,7 @@ def production_launcher(
                 started_by="loop",
             )
             return unit, note
-        worker_role = "research" if kind == "research" else "worker"
+        worker_role = "research" if kind == "research" else prompts.WORKER_ROLE
         factory = _worker_prompt(entry.root, tgt, number, title, role=worker_role)
         unit, _, note = launch.launch(
             tgt,

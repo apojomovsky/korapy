@@ -468,8 +468,9 @@ class TicketsSource(unittest.TestCase):
     def test_agent_role_words_match_the_server_roles(self):
         # The ticket views read the snapshot's role wire strings
         # through named constants, never their own literals: a rename
-        # of reviewrecord.REVIEWER_ROLE fails here instead of silently
-        # resolving a reviewer-only ticket to a reviewer row. String
+        # of prompts.WORKER_ROLE or reviewrecord.REVIEWER_ROLE fails
+        # here instead of silently resolving a ticket to the wrong row
+        # or reading its worker as a plain agent. String
         # presence, not the rendered fallback; the harness is #1480.
         from korapy import prompts, reviewrecord
 
@@ -479,7 +480,7 @@ class TicketsSource(unittest.TestCase):
         self.assertIsNotNone(worker, "WORKER_ROLE names the worker wire spelling")
         self.assertIsNotNone(reviewer, "REVIEWER_ROLE names the reviewer wire spelling")
         assert worker is not None and reviewer is not None
-        self.assertEqual(worker.group(1), "worker")
+        self.assertEqual(worker.group(1), prompts.WORKER_ROLE)
         self.assertIn(worker.group(1), prompts.ROLES)
         self.assertEqual(reviewer.group(1), reviewrecord.REVIEWER_ROLE)
         self.assertIn(reviewer.group(1), prompts.ROLES)

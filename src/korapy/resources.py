@@ -101,7 +101,7 @@ class Share:
 #: per role the loop can launch: the gate, the slices and the charged
 #: sum all read this one table through ``role_charge``.
 DEFAULT_ROLE_CHARGES = {
-    "worker": Usage(cpu_m=1000, memory_mb=2048, pids=100),
+    prompts.WORKER_ROLE: Usage(cpu_m=1000, memory_mb=2048, pids=100),
     reviewrecord.REVIEWER_ROLE: Usage(cpu_m=500, memory_mb=1024, pids=50),
     "research": Usage(cpu_m=500, memory_mb=1024, pids=50),
     "triage": Usage(cpu_m=500, memory_mb=1024, pids=50),
@@ -151,7 +151,7 @@ class Request:
     """One admission question: who wants to launch, and in which role."""
 
     project: str = ""
-    role: str = "worker"
+    role: str = prompts.DEFAULT_ROLE
 
 
 @dataclass(frozen=True)

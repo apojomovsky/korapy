@@ -71,7 +71,7 @@ import shlex
 import sys
 import time
 
-from korapy import paths, reviewrecord
+from korapy import paths, prompts, reviewrecord
 from korapy.github import gh
 from korapy.reviewcli import AGENT_ID_ENV
 
@@ -110,15 +110,16 @@ SESSION_ENV = "KORAPY_SESSION"
 #: The session file holding the launch's prompt role. `launch.ROLE_FILE`
 #: is the writer; this module only reads. The copies agree by test.
 ROLE_FILE = "role"
-#: Every prompt role the shim knows (`prompts.ROLES` by test).
-AGENT_ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
+#: Every prompt role the shim knows. `prompts` owns the list.
+AGENT_ROLES = prompts.ROLES
 #: The role limited to commenting and reviewing. `reviewrecord` owns the
 #: spelling; this alias keeps the shim's call sites short, and the role
 #: test pins the two together.
 REVIEWER_ROLE = reviewrecord.REVIEWER_ROLE
-#: The role a session without a readable known role runs as
-#: (`prompts.DEFAULT_ROLE` by test).
-DEFAULT_ROLE = "worker"
+#: The role a session without a readable known role runs as. `prompts`
+#: owns the default, which is a different fact from the worker spelling
+#: (`prompts.WORKER_ROLE`).
+DEFAULT_ROLE = prompts.DEFAULT_ROLE
 #: Exit code of a refused call: a usage error, like the depth refusal.
 REFUSED_EXIT = 4
 
