@@ -238,14 +238,19 @@ on every tick (pure, over the same snapshot as section 1):
 2. `asleep`: work remains (live agents, or eligible tickets the loop
    is moving) and the check found nothing to judge. Sleep until the
    next tick. The common case costs one quiet check.
-3. `parked-empty`: no eligible tickets and no live agents. Log once
-   (`parked: nothing to watch`), then keep the timer but let each
-   check exit 1 at once: cheap, silent, still ticking.
-4. `parked-human`: everything actionable is blocked on a maintainer
+3. `parked-human`: everything actionable is blocked on a maintainer
    decision (`needs-decision` open on every trigger, or the quota
    fail-closed from section 3). Park and notify through the notifier
    design once, with the blocked list; further ticks stay parked and
    send nothing more until the list changes.
+4. `parked-empty`: no eligible tickets, no live agents and nothing
+   blocked on the maintainer. Log once (`parked: nothing to watch`),
+   then keep the timer but let each check exit 1 at once: cheap,
+   silent, still ticking.
+
+A fleet that is both empty and maintainer-blocked reads
+`parked-human`: that park is evaluated first, so the maintainer hears
+once what waits on them instead of the fleet going silent.
 
 A fresh trigger wakes again from either park state on the next tick: a
 new event row, a stage crossing its age, a decision clearing, quota

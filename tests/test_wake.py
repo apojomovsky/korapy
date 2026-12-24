@@ -10,14 +10,18 @@ import datetime
 import io
 import json
 import os
+import re
 import resource
 import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 from korapy import cli, settings
+
+WAKE_DOC = Path(__file__).resolve().parent.parent / "docs" / "29-coordinator-wake.md"
 
 T0 = datetime.datetime(2026, 10, 14, tzinfo=datetime.timezone.utc)
 
@@ -157,8 +161,12 @@ class DecideTest(unittest.TestCase):
         verdict = self.wake.decide(quiet_snapshot(events=[event()], live_agents=2))
         self.assertEqual(verdict["state"], "awake")
 
-    def test_a_maintainer_blocked_fleet_parks_human(self):
-        snap = quiet_snapshot(blocked=[{"ref": "app#11", "reason": "needs-decision open"}])
+    def test_an_empty_and_maintainer_blocked_fleet_parks_human(self):
+        snap = quiet_snapshot(
+            live_agents=0,
+            startable=0,
+            blocked=[{"ref": "app#11", "reason": "needs-decision open"}],
+        )
         verdict = self.wake.decide(snap)
         self.assertEqual(verdict["state"], "parked-human")
         self.assertIn("app#11", verdict["reason"])
@@ -166,6 +174,21 @@ class DecideTest(unittest.TestCase):
     def test_nothing_anywhere_parks_empty(self):
         verdict = self.wake.decide(quiet_snapshot())
         self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_the_verdict_order_matches_the_doc(self):
+        # Start from a snapshot every verdict could claim, then drop the
+        # winner's facts one at a time: the winners come out in order.
+        facts = {
+            "events": [event()],
+            "live_agents": 1,
+            "blocked": [{"ref": "app#11", "reason": "needs-decision open"}],
+        }
+        order = [self.wake.decide(quiet_snapshot(**facts))["state"]]
+        for key in list(facts):
+            del facts[key]
+            order.append(self.wake.decide(quiet_snapshot(**facts))["state"])
+        section = WAKE_DOC.read_text(encoding="utf-8").split("\n## 5. ")[1].split("\n## ")[0]
+        self.assertEqual(re.findall(r"(?m)^\d+\. `([a-z-]+)`", section), order)
 
     def test_a_missing_key_reads_as_no_trigger(self):
         verdict = self.wake.decide({})

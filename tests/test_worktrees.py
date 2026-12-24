@@ -4,12 +4,14 @@ Real git in temp dirs. The bare repository in a temp dir is `origin`, so
 nothing leaves the machine.
 """
 
+import ast
 import inspect
 import os
 import re
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 
 from korapy import settings, worktrees
 from korapy.worktrees import WorktreeError
@@ -18,6 +20,7 @@ from tests.test_reviewrecord import git_in
 
 TEMPLATE = "{type}/{issue}-{slug}"
 ROOT = ".worktrees"
+BATCH_DOC = Path(__file__).resolve().parent.parent / "docs" / "34-batch-related-tickets.md"
 PRE_PR_CHECK = os.path.join(os.path.dirname(__file__), "..", "scripts", "pre_pr_check.py")
 
 
@@ -46,6 +49,26 @@ class SlugifyTest(unittest.TestCase):
         for title in (None, "", "feat:", "feat: !!!"):
             with self.subTest(title=title):
                 self.assertEqual(worktrees.slugify(title), "ticket")
+
+
+class BranchNumberCheckTest(unittest.TestCase):
+    def test_the_check_runs_only_where_doc_34_says(self):
+        callers = set()
+        for path in Path(worktrees.__file__).parent.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for call in ast.walk(node):
+                    if isinstance(call, ast.Call) and "_check_branch" in (
+                        getattr(call.func, "id", ""),
+                        getattr(call.func, "attr", ""),
+                    ):
+                        callers.add(node.name)
+        text = " ".join(BATCH_DOC.read_text(encoding="utf-8").split())
+        rule = re.search(r"The branch-number check stays creation-only: [^.]*\.", text)
+        self.assertIsNotNone(rule)
+        named = set(re.findall(r"`(\w+)`", rule.group())) - {"_check_branch"}
+        self.assertEqual(named, callers)
 
 
 class BranchForTest(unittest.TestCase):

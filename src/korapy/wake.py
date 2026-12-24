@@ -128,11 +128,11 @@ SCHEMA_VERSION = 1
 #: park, then the empty park. The blocked park reads before the empty
 #: one on purpose: an empty fleet blocked on the maintainer must read
 #: `parked: waiting on you` with its notify-once, not silence.
-AWAKE, ASLEEP, PARKED_EMPTY, PARKED_HUMAN = (
+AWAKE, ASLEEP, PARKED_HUMAN, PARKED_EMPTY = (
     "awake",
     "asleep",
-    "parked-empty",
     "parked-human",
+    "parked-empty",
 )
 
 #: The seven trigger kinds (docs/29, section 2), one per verdict entry.

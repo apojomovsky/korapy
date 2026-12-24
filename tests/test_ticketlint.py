@@ -14,6 +14,7 @@ import inspect
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -107,6 +108,12 @@ def findings_for(body, **kwargs):
     kwargs.setdefault("tracker", FakeTracker())
     kwargs.setdefault("repo", REPO)
     return {finding.rule: finding for finding in ticketlint.lint(body, **kwargs)}
+
+
+def r1_section():
+    """The R1 section of `docs/ticketing.md`, as one line."""
+    text = TICKETING.read_text(encoding="utf-8")
+    return " ".join(text.split("\n## R1 ")[1].split("\n## ")[0].split())
 
 
 class RuleIds(unittest.TestCase):
@@ -289,6 +296,23 @@ class R1QuotaWindow(unittest.TestCase):
             "## Acceptance\n"
         )
         self.assertIn("R1", findings_for(mixed))
+
+    def test_the_documented_window_is_the_one_the_check_uses(self):
+        window = re.search(r"at most (\d+) characters", r1_section())
+        self.assertIsNotNone(window)
+        gap = int(window.group(1))
+        for size, fires in ((gap, True), (gap + 1, False)):
+            filler = " " + "x" * (size - 2) + " "
+            for body in (f"quota{filler}87%", f"87%{filler}quota"):
+                with self.subTest(body=body):
+                    hit = ticketlint.check_r1(body)
+                    self.assertEqual(hit is not None, fires)
+
+    def test_a_quota_percentage_in_code_still_fires(self):
+        for body in ("```\nquota at 87%\n```\n", "The log said `quota at 87%` twice.\n"):
+            with self.subTest(body=body):
+                self.assertIsNotNone(ticketlint.check_r1(body))
+        self.assertRegex(r1_section(), r"(?i)quota[^.]*fires inside fenced code")
 
 
 class R2BareRefs(unittest.TestCase):
