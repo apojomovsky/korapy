@@ -592,9 +592,16 @@ class Explain(unittest.TestCase):
         self.assertEqual(winners[0].layer, provenance.layer)
 
 
-def stored_row(directory, *, labels=(), extra=None, fetched_at):
-    """A board store holding one row for the ticket, fetched at `fetched_at`."""
+def opened_board(case, directory):
+    """A board store that `case` closes: a leaked one warns on another test's stderr."""
     store = board.open_store(os.path.join(directory, "board.db"))
+    case.addCleanup(store.close)
+    return store
+
+
+def stored_row(case, directory, *, labels=(), extra=None, fetched_at):
+    """A board store holding one row for the ticket, fetched at `fetched_at`."""
+    store = opened_board(case, directory)
     store.upsert_item(
         board.Item(
             repo=REPO,
@@ -629,7 +636,7 @@ def load(store, tracker, **kw):
 class StoreAssignment(unittest.TestCase):
     def test_a_fresh_labels_row_resolves_end_to_end(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = stored_row(directory, labels=["ready", "profile:fast"], fetched_at=T0)
+            store = stored_row(self, directory, labels=["ready", "profile:fast"], fetched_at=T0)
             fake = FakeTracker([])
             name, source, skip = load(store, fake)
         self.assertIsNone(skip)
@@ -642,7 +649,7 @@ class StoreAssignment(unittest.TestCase):
     def test_a_fresh_board_field_row_resolves_end_to_end(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
             store = stored_row(
-                directory, labels=["ready"], extra={"profile": "fast"}, fetched_at=T0
+                self, directory, labels=["ready"], extra={"profile": "fast"}, fetched_at=T0
             )
             name, source, skip = load(store, FakeTracker([]))
         self.assertIsNone(skip)
@@ -653,7 +660,7 @@ class StoreAssignment(unittest.TestCase):
 
     def test_a_row_without_assignment_reads_absent(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = stored_row(directory, labels=["ready"], fetched_at=T0)
+            store = stored_row(self, directory, labels=["ready"], fetched_at=T0)
             fake = FakeTracker([])
             name, source, skip = load(store, fake)
         self.assertIsNone(skip)
@@ -667,7 +674,7 @@ class StoreAssignment(unittest.TestCase):
 
     def test_a_missing_row_skips_as_withdrawn(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = board.open_store(os.path.join(directory, "board.db"))
+            store = opened_board(self, directory)
             fake = FakeTracker([])
             name, source, skip = load(store, fake)
         self.assertIsNone(name)
@@ -677,7 +684,7 @@ class StoreAssignment(unittest.TestCase):
 
     def test_a_stale_row_is_reread_live_not_trusted(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = stored_row(directory, labels=["ready"], fetched_at=T0 - 2 * STALE_AFTER)
+            store = stored_row(self, directory, labels=["ready"], fetched_at=T0 - 2 * STALE_AFTER)
             fake = FakeTracker([reading(repo=REPO, number=NUMBER, labels=("profile:live",))])
             name, source, skip = load(store, fake)
         self.assertIsNone(skip)
@@ -687,7 +694,7 @@ class StoreAssignment(unittest.TestCase):
 
     def test_a_fresh_row_never_touches_a_failing_tracker(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = stored_row(directory, labels=["profile:fast"], fetched_at=T0)
+            store = stored_row(self, directory, labels=["profile:fast"], fetched_at=T0)
             fake = FakeTracker([])
             fake.item_errors[(REPO, NUMBER)] = "down"
             name, _, skip = load(store, fake)
@@ -697,7 +704,7 @@ class StoreAssignment(unittest.TestCase):
 
     def test_a_stale_row_with_an_unreachable_tracker_raises_exit_3(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = stored_row(directory, labels=["ready"], fetched_at=T0 - 2 * STALE_AFTER)
+            store = stored_row(self, directory, labels=["ready"], fetched_at=T0 - 2 * STALE_AFTER)
             fake = FakeTracker([])
             fake.item_errors[(REPO, NUMBER)] = "down"
             with self.assertRaises(iface.TrackerError) as ctx:
@@ -707,6 +714,7 @@ class StoreAssignment(unittest.TestCase):
     def test_a_stale_row_without_a_tracker_uses_the_cached_row(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
             store = stored_row(
+                self,
                 directory,
                 labels=["profile:cached"],
                 fetched_at=T0 - 2 * STALE_AFTER,
@@ -718,6 +726,7 @@ class StoreAssignment(unittest.TestCase):
     def test_a_corrupt_shared_value_fails_closed_instead_of_skipping(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
             store = stored_row(
+                self,
                 directory,
                 labels=["profile:a", "profile:b"],
                 fetched_at=T0,
@@ -727,7 +736,7 @@ class StoreAssignment(unittest.TestCase):
 
     def test_a_store_pin_disagreement_names_both_sources(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as directory:
-            store = stored_row(directory, labels=["profile:fast"], fetched_at=T0)
+            store = stored_row(self, directory, labels=["profile:fast"], fetched_at=T0)
             name, source, _ = load(store, FakeTracker([]))
             selections = sel(pins={profiles.pin_key(REPO, NUMBER): "other"})
             with self.assertRaises(settings.SettingsError) as ctx:
