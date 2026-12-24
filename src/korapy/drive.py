@@ -1741,6 +1741,22 @@ def run_no_checks_repair(
     }
 
 
+def outside_pull_reason(pull, operators) -> str | None:
+    """Why `pull` is outside work the loop never reviews, else None. Pure.
+
+    The one check the gate's review routing and the clean review path
+    share, over a linked pull or a forge pull request: a fork, or an
+    author `operators` (the repo's maintainer logins) does not name.
+    """
+    author = str(getattr(pull, "author", "") or "")
+    from_fork = getattr(pull, "from_fork", False)
+    if not board.is_external(author, operators, from_fork):
+        return None
+    if from_fork:
+        return f"pull #{pull.number} is from a fork, never reviewed"
+    return f"pull #{pull.number} author `{author or 'unknown'}` is outside the maintainers"
+
+
 def clean_pr_review_holdup(row, pr, *, operators, record) -> str | None:
     """Why a read pull request gets no reviewer, or None when due. Pure.
 
@@ -1780,11 +1796,9 @@ def clean_pr_review_holdup(row, pr, *, operators, record) -> str | None:
         return "linked pull number changed under the pass"
     if getattr(pr, "state", "") != forge.OPEN:
         return f"pull #{pr_number} is not open"
-    author = str(getattr(pr, "author", "") or "")
-    if board.is_external(author, operators, getattr(pr, "from_fork", False)):
-        if getattr(pr, "from_fork", False):
-            return f"pull #{pr_number} is from a fork, never reviewed"
-        return f"pull #{pr_number} author `{author or 'unknown'}` is outside the maintainers"
+    outside = outside_pull_reason(pr, operators)
+    if outside is not None:
+        return outside
     checks = getattr(pr, "checks_state", "")
     if checks != "passing":
         return f"pull #{pr_number} checks are {checks or 'unknown'}, waiting for green"
@@ -3218,6 +3232,7 @@ def gate(
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
+    operators=None,
 ) -> Gated:
     """The section 3 gate order for one candidate, cheapest first. Pure.
 
@@ -3270,7 +3285,9 @@ def gate(
     exactly one open pull and a finished worker behind the row
     (`released_worker`: its claim was released before a reviewer took
     it), the request becomes a `review` naming that worker instead,
-    unless the latest record is already merge-ready. Research rows skip both
+    unless the latest record is already merge-ready or the pull is
+    outside work (`outside_pull_reason` against `operators`, the
+    repo's maintainer logins; none given reads every pull as outside). Research rows skip both
     linked-pull checks (unreadable and open): a research ticket
     finishes as a Findings comment, so it never waits for a pull
     request. A `review` requested on a research row is refused, and a
@@ -3512,6 +3529,11 @@ def gate(
         if len(opened) == 1:
             handoff = released_worker((finished or {}).get((row.repo, row.number)))
         if handoff is not None:
+            outside = outside_pull_reason(opened[0], operators)
+            if outside is not None:
+                return _skip(
+                    candidate, kind, "row", f"{ref}: {outside}, not a fresh start, skipped"
+                )
             record = _merge_ready_record(reviews, (row.repo, row.number), fix_threshold)
             if record is not None:
                 return _skip(
@@ -4696,6 +4718,8 @@ def pulls_index_for(tracker_factory):
                         state=item.state,
                         updated_at=getattr(item, "updated_at", 0.0),
                         merged_at=getattr(item, "merged_at", 0.0),
+                        author=item.author,
+                        from_fork=item.from_fork,
                     )
                     for item in pulls
                     if getattr(item, "kind", "pr") == "pr"
@@ -5831,6 +5855,7 @@ def _gate_all(
     worker_resume_backoff_s=None,
     sync_failed_repos=None,
     budget_skipped_repos=None,
+    operators=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -5941,6 +5966,9 @@ def _gate_all(
     genuinely failed sync) names the failed repos whose sync never ran
     because a budget ran out, so their skip markers name the spent
     budget instead of a failed sync.
+    `operators` (tracker repos to maintainer logins, or one shared
+    list) resolves per repo through the mirror helper, so the gate
+    never routes a review onto an outside pull.
     Nothing is written.
     """
     if driven is None:
@@ -6306,6 +6334,11 @@ def _gate_all(
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
+            operators=(
+                mirror._ops_for(operators, candidate.row.repo)
+                if candidate.row is not None
+                else None
+            ),
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
@@ -6478,6 +6511,7 @@ def plan_rows(
     worker_resume_backoff_s=None,
     index_for=None,
     pulls_max_calls=None,
+    operators=None,
 ):
     """The read-only plan's candidate table, without printing it.
 
@@ -6489,7 +6523,8 @@ def plan_rows(
     applies the same open-pull check instead of deciding on less;
     with none every row reads empty pulls and the summary counts zero
     pulls calls. `pulls_max_calls` caps the listing calls the same
-    way. `branch_map` is the effective default-branch gate map
+    way. `operators` names the maintainers per repo, as in the
+    claiming pass. `branch_map` is the effective default-branch gate map
     (the input `branch_green`, or the map the pass just read), so
     `_pass` can print the summary's one reading line. `out` carries the
     missing-record log lines callers discard or keep; the table
@@ -6604,6 +6639,7 @@ def plan_rows(
         worker_resume_backoff_s=worker_resume_backoff_s,
         index_for=index_for,
         pulls_max_calls=pulls_max_calls,
+        operators=operators,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -6665,6 +6701,7 @@ def _pass(
     worker_resume_backoff_s=None,
     index_for=None,
     pulls_max_calls=None,
+    operators=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -6693,7 +6730,8 @@ def _pass(
     claiming pass through `pulls_index_for`, so the plan applies the
     same open-pull check; listing is read-only, and the pass still
     syncs, claims, launches and mirrors nothing. `pulls_max_calls`
-    caps the listing calls the same way. `driven` ({project name:
+    caps the listing calls the same way, and `operators` names the
+    maintainers per repo for the gate. `driven` ({project name:
     tracker repos it drives}, through the one
     `driven_repos` resolver; required, and an empty mapping drives
     nothing) keeps each project on its own repositories, and each
@@ -6757,6 +6795,7 @@ def _pass(
         worker_resume_backoff_s=worker_resume_backoff_s,
         index_for=index_for,
         pulls_max_calls=pulls_max_calls,
+        operators=operators,
     )
     if fatal is not None:
         return fatal
@@ -6952,8 +6991,9 @@ def production_plan_inputs(*, now, git=None):
     pass cannot proceed. `inputs` carries `registered`, `resolved`,
     `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
     `agent_roles`, `review_reader`, `live_units`, `held_worktrees`,
-    `driven` and `worker_resumes` (the resume state pruned against the
-    finished entries): the same assembly the plan branch ran inline, so
+    `driven`, `worker_resumes` (the resume state pruned against the
+    finished entries) and `operators` (maintainer logins per tracker
+    repo): the same assembly the plan branch ran inline, so
     the table and the per-ticket answer gate the same rows. `note` names a
     degraded live-units or worktree-holders read the caller reports
     without failing (the plan treats finished rows as released and
@@ -6976,7 +7016,7 @@ def production_plan_inputs(*, now, git=None):
         if problem is not None:
             return None, None, problem
         resolved[project.root] = entries
-    _, problem = production_operators(registered, run, resolved=resolved)
+    operators, problem = production_operators(registered, run, resolved=resolved)
     if problem is not None:
         return None, None, problem
     problem = shared_hold_label_problem(registered, run, resolved=resolved)
@@ -7038,6 +7078,7 @@ def production_plan_inputs(*, now, git=None):
             "held_worktrees": held_worktrees,
             "driven": driven,
             "worker_resumes": worker_resumes,
+            "operators": operators,
         },
         note,
         None,
@@ -15444,6 +15485,7 @@ def _launching_pass_body(
             worker_resume_backoff_s=worker_resume_backoff_s,
             sync_failed_repos=failed_repos,
             budget_skipped_repos=budget_skipped_repos,
+            operators=operators,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
@@ -16411,6 +16453,7 @@ def run_pass(
             triage_release_today=triage_release_today,
             index_for=index_for,
             pulls_max_calls=pulls_max_calls,
+            operators=operators,
             **args,
         )
     try:

@@ -173,6 +173,58 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
                 self.assertIn("pulls #9, #11 are open, not a fresh start", out)
                 self.assertIsNone(store.claim_of(REPO, 7))
 
+    def run_released_worker_pass(self, pulls):
+        """One pass over a released finished worker with these linked pulls."""
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp.name), "board.sqlite")
+        store = stored(path, [(REPO, 7, "open")])
+        self.addCleanup(store.close)
+        fake = open_pr_tracker()
+        fake.index[REPO][7] = [reading(repo=REPO, kind="pr", **pull) for pull in pulls]
+        launcher = FakeLauncher()
+        code, out, _ = self.run_open_pr(
+            store,
+            fake,
+            launcher,
+            finished_for={(REPO, 7): (WORKER, "worker", "ok")},
+            operators={REPO: ["alice"]},
+        )
+        self.assertEqual(code, 0)
+        # The author and the fork flag ride the one listing.
+        self.assertIn("pulls calls 1", out)
+        self.assertEqual([call[0] for call in fake.calls].count("pulls_index"), 1)
+        # Only the ticket itself is ever re-read, never a pull.
+        self.assertLessEqual({call[2] for call in fake.calls if call[0] == "item"}, {7})
+        return [call[3] for call in launcher.calls], out
+
+    def test_an_outside_pull_never_routes_to_review(self):
+        cases = {
+            "is from a fork": {"author": "stranger", "from_fork": True},
+            "is from a fork, never": {"author": "alice", "from_fork": True},
+            "author `stranger` is outside the maintainers": {"author": "stranger"},
+            "author `unknown` is outside the maintainers": {"author": ""},
+        }
+        for reason, pull in cases.items():
+            with self.subTest(pull=pull):
+                kinds, out = self.run_released_worker_pass([{"number": 9, **pull}])
+                self.assertEqual(kinds, [])
+                self.assertIn(f"pull #9 {reason}", out)
+                self.assertIn("not a fresh start", out)
+
+    def test_a_maintainer_pull_still_routes_to_review(self):
+        kinds, _ = self.run_released_worker_pass([{"number": 9, "author": "Alice"}])
+        self.assertEqual(kinds, ["review"])
+
+    def test_a_mixed_list_routes_only_on_the_open_maintainer_pull(self):
+        ours = {"number": 9, "author": "alice"}
+        fork = {"number": 11, "author": "stranger", "from_fork": True}
+        kinds, out = self.run_released_worker_pass([ours, fork])
+        self.assertEqual(kinds, [])
+        self.assertIn("pulls #9, #11 are open", out)
+        kinds, _ = self.run_released_worker_pass([{**fork, "state": "closed"}, ours])
+        self.assertEqual(kinds, ["review"])
+        kinds, _ = self.run_released_worker_pass([{**ours, "state": "closed"}, fork])
+        self.assertEqual(kinds, [])
+
     def test_an_open_pull_in_another_repo_routes_nothing_to_review(self):
         # The same ticket number carries an open pull in another repo:
         # this ticket has none, so its own row gates as before.
@@ -198,18 +250,22 @@ class FinishedWorkerOpenPrTest(unittest.TestCase):
             ]
         )
         launcher = FakeLauncher()
-        launcher.errors[(REPO, 7)] = launch.CapFull("no slot")
-        code, _, _ = self.run_open_pr(
-            store,
-            open_pr_tracker(),
-            launcher,
-            finished_for={(REPO, 7): (WORKER, "worker", "ok")},
-            forge=forge,
-            operators={REPO: ["alice"]},
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(len(launcher.calls), 1)
-        self.assertIsNone(store.claim_of(REPO, 7))
+        # A slot refusal skips as `waiting`, any other failure as `launch`.
+        for problem in (launch.CapFull("no slot"), RuntimeError("broken")):
+            with self.subTest(problem=problem):
+                launcher.calls.clear()
+                launcher.errors[(REPO, 7)] = problem
+                code, _, _ = self.run_open_pr(
+                    store,
+                    open_pr_tracker(),
+                    launcher,
+                    finished_for={(REPO, 7): (WORKER, "worker", "ok")},
+                    forge=forge,
+                    operators={REPO: ["alice"]},
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(len(launcher.calls), 1)
+                self.assertIsNone(store.claim_of(REPO, 7))
 
     def test_plan_with_open_pr_refuses_never_a_fresh_start(self):
         # Ticket 2305: the plan view applies the same open-pull check

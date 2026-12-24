@@ -61,7 +61,9 @@ class LinkedPull:
     epoch seconds. `merged_at` is when the pull merged, else 0.0; the
     gate scopes a merged pull against the merge time, falling back to
     `updated_at` only when the listing carries no merge time. Both
-    default to zero for rows built without a tracker read.
+    default to zero for rows built without a tracker read. `author`
+    is the pull's login and `from_fork` whether its branch lives in a
+    fork; an unknown author reads as an outside one.
     """
 
     number: int
@@ -70,6 +72,8 @@ class LinkedPull:
     review: str = ""
     updated_at: float = 0.0
     merged_at: float = 0.0
+    author: str = ""
+    from_fork: bool = False
 
 
 @dataclass(frozen=True)

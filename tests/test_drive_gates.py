@@ -66,6 +66,11 @@ def open_pull(number):
     return LinkedPull(number=number, state="open")
 
 
+def our_pull(number):
+    """An open pull by a maintainer, from the repository itself."""
+    return LinkedPull(number=number, state="open", author="alice")
+
+
 def requests_of(items):
     """The requests of ordered candidates, asserting none is withdrawn."""
     answered = []
@@ -262,6 +267,7 @@ def gate(candidate, **fields):
         "quota_source": quota_source(),
         "ledger": {},
         "now": 2000.0,
+        "operators": ("alice",),
     }
     values.update(fields)
     return drive.gate(candidate, **values)
@@ -1264,7 +1270,7 @@ class OpenPullGateTest(unittest.TestCase):
             for outcome in ("ok", "stopped", None):
                 with self.subTest(reviews=reviews, outcome=outcome):
                     gated = gate(
-                        entry(row_=row(pulls=(open_pull(9),))),
+                        entry(row_=row(pulls=(our_pull(9),))),
                         finished={("app", 7): ("agent-7", "worker", outcome)},
                         reviews=reviews,
                     )
@@ -1275,7 +1281,7 @@ class OpenPullGateTest(unittest.TestCase):
 
     def test_a_released_finished_worker_with_two_open_pulls_is_refused(self):
         gated = gate(
-            entry(row_=row(pulls=(open_pull(9), open_pull(4)))),
+            entry(row_=row(pulls=(our_pull(9), our_pull(4)))),
             finished={("app", 7): ("agent-7", "worker", "ok")},
             reviews={},
         )
@@ -1284,7 +1290,7 @@ class OpenPullGateTest(unittest.TestCase):
 
     def test_a_released_finished_worker_with_an_approving_record_is_merge_ready(self):
         gated = gate(
-            entry(row_=row(pulls=(open_pull(9),))),
+            entry(row_=row(pulls=(our_pull(9),))),
             finished={("app", 7): ("agent-7", "worker", "ok")},
             reviews={("app", 7): lows_record()},
         )
@@ -1305,7 +1311,7 @@ class OpenPullGateTest(unittest.TestCase):
         }
         for name, finished in cases.items():
             with self.subTest(name):
-                gated = gate(entry(row_=row(pulls=(open_pull(9),))), finished=finished, reviews={})
+                gated = gate(entry(row_=row(pulls=(our_pull(9),))), finished=finished, reviews={})
                 self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
                 self.assertIn("pull #9 is open, not a fresh start", gated.reason)
 
@@ -1318,11 +1324,29 @@ class OpenPullGateTest(unittest.TestCase):
         self.assertIn("unreadable", gated.reason)
 
     def test_a_routed_review_still_waits_on_a_hold(self):
-        held = row(pulls=(open_pull(9),), labels=(iface.NEEDS_DECISION,))
+        held = row(pulls=(our_pull(9),), labels=(iface.NEEDS_DECISION,))
         gated = gate(
             entry(row_=held), finished={("app", 7): ("agent-7", "worker", "ok")}, reviews={}
         )
         self.assertEqual((gated.verdict, gated.kind, gated.code), ("skip", "review", "hold"))
+
+    def test_a_research_row_never_routes_to_a_reviewer(self):
+        # A research start ignores pulls, so a finished worker entry
+        # behind it must not turn its open pull into a review.
+        research = row(pulls=(our_pull(9),), labels=(iface.RESEARCH,))
+        gated = gate(
+            entry(row_=research), finished={("app", 7): ("agent-7", "worker", "ok")}, reviews={}
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("start", "start", ""))
+
+    def test_a_gate_with_no_operators_routes_nothing(self):
+        gated = gate(
+            entry(row_=row(pulls=(our_pull(9),))),
+            finished={("app", 7): ("agent-7", "worker", "ok")},
+            operators=None,
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("skip", "start", "row"))
+        self.assertIn("outside the maintainers", gated.reason)
 
     def test_two_merged_linked_pulls_name_the_first(self):
         pulls = (
@@ -1827,6 +1851,7 @@ class RealPullsChainTest(unittest.TestCase):
                     state="merged",
                     updated_at=self.MERGE_AT,
                     merged_at=self.MERGE_AT,
+                    author="alice",
                 ),
             ),
         )
@@ -1853,6 +1878,7 @@ class RealPullsChainTest(unittest.TestCase):
                     state="merged",
                     updated_at=self.MERGE_AT,
                     merged_at=self.MERGE_AT,
+                    author="alice",
                 ),
             ),
         )
@@ -1996,7 +2022,11 @@ class MergedScopeTest(unittest.TestCase):
             row_.pulls,
             (
                 LinkedPull(
-                    number=9, state="merged", updated_at=self.MERGE_AT, merged_at=self.MERGE_AT
+                    number=9,
+                    state="merged",
+                    updated_at=self.MERGE_AT,
+                    merged_at=self.MERGE_AT,
+                    author="alice",
                 ),
             ),
         )
@@ -2067,7 +2097,15 @@ class MergedScopeRealListingTest(unittest.TestCase):
         self.assertEqual(gh.paths(), [self.OPEN, self.CLOSED])
         self.assertEqual(
             row_.pulls,
-            (LinkedPull(number=9, state="merged", updated_at=touch_at, merged_at=merge_at),),
+            (
+                LinkedPull(
+                    number=9,
+                    state="merged",
+                    updated_at=touch_at,
+                    merged_at=merge_at,
+                    author="alice",
+                ),
+            ),
         )
         gated = gate(entry(number=7, kind="fix", row_=row_))
         self.assertEqual((gated.verdict, gated.kind, gated.code), ("fix", "fix", ""))
@@ -2080,7 +2118,15 @@ class MergedScopeRealListingTest(unittest.TestCase):
         self.assertEqual(gh.paths(), [self.OPEN, self.CLOSED])
         self.assertEqual(
             row_.pulls,
-            (LinkedPull(number=9, state="merged", updated_at=touch_at, merged_at=touch_at),),
+            (
+                LinkedPull(
+                    number=9,
+                    state="merged",
+                    updated_at=touch_at,
+                    merged_at=touch_at,
+                    author="alice",
+                ),
+            ),
         )
         gated = gate(entry(number=7, kind="fix", row_=row_))
         self.assertEqual((gated.verdict, gated.code), ("skip", "row"))

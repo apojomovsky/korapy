@@ -1508,6 +1508,7 @@ class BackfillWiringTest(unittest.TestCase):
             "live_units": frozenset(),
             "held_worktrees": {},
             "driven": driven,
+            "operators": {"owner/app": ["alice"]},
         }
 
     def test_plan_threads_the_shared_backfill_config(self):
@@ -1540,6 +1541,7 @@ class BackfillWiringTest(unittest.TestCase):
         self.assertEqual(code, 7)
         for_pass.assert_called_once_with(registered, driven, host)
         self.assertIs(run_pass.call_args.kwargs["backfill_config"], config)
+        self.assertEqual(run_pass.call_args.kwargs["operators"], {"owner/app": ["alice"]})
         self.assertEqual(run_pass.call_args.kwargs["max_unknown_passes"], 3)
         self.assertEqual(
             run_pass.call_args.kwargs["unknown_streak_path"],

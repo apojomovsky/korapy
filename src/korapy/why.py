@@ -607,6 +607,7 @@ def _production_plan_row(setup, trackers, number):
         max_unknown_passes=getattr(setup, "max_unknown_passes", None),
         worker_resumes=inputs.get("worker_resumes"),
         index_for=index_for,
+        operators=inputs.get("operators"),
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()

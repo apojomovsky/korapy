@@ -430,10 +430,17 @@ Per-candidate gate order, cheapest first:
    newest finished entry of role `worker` that did not end `failed`
    or `timed-out`, a requested `start` becomes a `review` naming that
    worker as the author. A merge-ready record still skips it as
-   merge-ready, and with several open pulls the row skips, since the
-   merge needs exactly one. The routing reads the row and the
-   registry only, so it adds no GitHub call. The linked pulls come
-   from the row, which the pass populated from one `Tracker.pulls_index` listing per
+   merge-ready, with several open pulls the row skips, since the
+   merge needs exactly one, and a pull from a fork or from outside
+   the maintainers skips, as in the clean review step. The author
+   and the fork flag ride the pulls listing, so the routing itself
+   adds no GitHub call; the hold check after it reads the pull's
+   labels, as for any review. It works only while the worker's
+   registry entry exists (`registry.RETAIN_S`, 24 hours after it
+   ended): an older row refuses as any open-pull row does, unless the
+   clean review step picks its pull up once the checks are green. The
+   linked pulls come from the row, which the pass populated from one
+   `Tracker.pulls_index` listing per
    repository; an unreadable read fails closed (skip, record
    "unreadable"), and so does a repository past the
    `drive.pulls_max_calls` setting (default in [`configuration.md`](configuration.md))
