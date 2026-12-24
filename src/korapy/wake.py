@@ -5,7 +5,7 @@ periodic check reads local state (the event queue, the agent
 registry, the board store) plus, for the project's own repositories,
 the tracker's open pull requests and the forge's default-branch
 reading, then the pure `decide` maps that snapshot onto one verdict
-(`awake`, `asleep`, `parked-empty`, `parked-human`), and the CLI verb
+(`awake`, `asleep`, `parked-human`, `parked-empty`), and the CLI verb
 records the verdict in the wake state file. No agent launch and no
 model call happens on any check path: only a firing check wakes a
 coordinator. A remote-backed signal that cannot be read (GitHub

@@ -190,6 +190,13 @@ class DecideTest(unittest.TestCase):
         section = WAKE_DOC.read_text(encoding="utf-8").split("\n## 5. ")[1].split("\n## ")[0]
         self.assertEqual(re.findall(r"(?m)^\d+\. `([a-z-]+)`", section), order)
 
+    def test_the_doc_names_the_verdict_for_an_empty_and_blocked_fleet(self):
+        section = WAKE_DOC.read_text(encoding="utf-8").split("\n## 5. ")[1].split("\n## ")[0]
+        # The first verdict named after the case itself, whatever the wording between.
+        named = re.findall(r"both empty and [^`.]*blocked[^`.]*`([a-z-]+)`", section)
+        snap = quiet_snapshot(blocked=[{"ref": "app#11", "reason": "needs-decision open"}])
+        self.assertEqual(named, [self.wake.decide(snap)["state"]])
+
     def test_a_missing_key_reads_as_no_trigger(self):
         verdict = self.wake.decide({})
         self.assertEqual(verdict["state"], "parked-empty")

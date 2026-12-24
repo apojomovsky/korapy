@@ -314,6 +314,25 @@ class R1QuotaWindow(unittest.TestCase):
                 self.assertIsNotNone(ticketlint.check_r1(body))
         self.assertRegex(r1_section(), r"(?i)quota[^.]*fires inside fenced code")
 
+    def test_every_kind_but_handles_fires_in_code(self):
+        private = {
+            "email address": PRIVATE_EMAIL,
+            "home path": PRIVATE_HOME,
+            "IPv4 address": PRIVATE_IP,
+            "IPv6 address": PRIVATE_IPV6,
+            "host name": "db.internal",
+            "quota percentage": "quota at 87%",
+        }
+        for kind, value in private.items():
+            for body in (f"```\n{value}\n```\n", f"The log said `{value}` twice.\n"):
+                with self.subTest(kind=kind, body=body):
+                    found = findings_for(body)
+                    self.assertIn("R1", found)
+                    self.assertIn(re.sub(r"IPv\d", "IP", kind), found["R1"].detail)
+        for body in ("```\n@someone-else\n```\n", "The log said `@someone-else` twice.\n"):
+            with self.subTest(kind="account handle", body=body):
+                self.assertIsNone(ticketlint.check_r1(body))
+
 
 class R2BareRefs(unittest.TestCase):
     def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):
