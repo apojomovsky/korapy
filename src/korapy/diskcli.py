@@ -21,6 +21,7 @@ from korapy import (
     gc,
     gccli,
     gitenv,
+    gitrun,
     hygiene,
     paths,
     projects,
@@ -188,8 +189,12 @@ def ticket_worktrees(root, worktrees_setting, *, run=None):
             notes.append(f"repo {name}: worktree listing failed ({detail})")
             failed = True
             continue
-        for path in worktrees.parse_worktree_list(proc.stdout or ""):
-            pairs.append((path, name))
+        listed = list(worktrees.parse_worktree_list(proc.stdout or ""))
+        if not all(gitrun.is_exact(path) for path in listed):
+            notes.append(f"repo {name}: worktree listing failed (a path is not valid UTF-8)")
+            failed = True
+            continue
+        pairs.extend((path, name) for path in listed)
     return WorktreeListing(tuple(pairs), tuple(mains), tuple(notes), failed)
 
 

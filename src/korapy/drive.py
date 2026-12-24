@@ -11662,7 +11662,10 @@ def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=No
             tgt = launch.target(project.root, short)
         except (launch.LaunchError, settings.SettingsError):
             continue
-        proc = git_runner(["worktree", "list", "--porcelain"], tgt.clone)
+        try:
+            proc = git_runner(["worktree", "list", "--porcelain"], tgt.clone)
+        except worktrees.WorktreeError:
+            continue
         if proc.returncode != 0:
             continue
         for path, branch in worktrees.parse_worktree_list(proc.stdout).items():

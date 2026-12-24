@@ -384,6 +384,22 @@ class EnsureWorktreeTest(unittest.TestCase):
         with self.assertRaisesRegex(WorktreeError, "no .git file"):
             self.ensure(7, title="feat: broken")
 
+    def test_refused_when_the_registered_path_did_not_decode(self):
+        path = os.path.join(os.fsencode(self.main), b".worktrees", b"caf\xe9")
+        proc = worktrees.git(["worktree", "add", "-b", "feat/7-odd", path], self.main)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # The replaced name exists too: it must not be taken for the worktree.
+        decoy = os.path.join(self.main, ROOT, "caf\ufffd")
+        os.makedirs(os.path.join(decoy, ".git"))
+        with self.assertRaisesRegex(WorktreeError, "not valid UTF-8"):
+            self.ensure(7, title="feat: odd")
+
+    def test_a_listed_path_is_read_exactly(self):
+        for path in ("/w/7-a\u2028b", "/w/7-a\u00a0"):
+            with self.subTest(path=ascii(path)):
+                text = f"worktree {path}\nHEAD 1\nbranch refs/heads/feat/7-a\n\n"
+                self.assertEqual(worktrees.parse_worktree_list(text), {path: "feat/7-a"})
+
     def test_the_git_seam_is_the_only_way_git_runs(self):
         calls = []
 

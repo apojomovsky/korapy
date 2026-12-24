@@ -1,4 +1,5 @@
 import io
+import os
 import subprocess
 import unittest
 import unittest.mock
@@ -97,6 +98,12 @@ def _push(git, **kwargs):
 
 
 class VerifiedPushTest(unittest.TestCase):
+    def test_an_undecodable_branch_name_is_refused_not_pushed(self):
+        git = FakeGit(branch="fix/caf\ufffd")
+        code, out = _push(git)
+        self.assertEqual((code, git.pushes), (4, 0))
+        self.assertIn("not valid UTF-8", out)
+
     def test_first_push_verifies(self):
         git = FakeGit()
         code, out = _push(git)
@@ -305,7 +312,7 @@ class PushEnvTest(unittest.TestCase):
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(["git", "status"])
-        self.assertIsNone(seen["env"])
+        self.assertEqual(seen["env"], dict(os.environ))
 
 
 class StampTest(unittest.TestCase):

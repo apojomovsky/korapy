@@ -25,7 +25,7 @@ import os
 import subprocess
 import time
 
-from korapy import checkstamp
+from korapy import checkstamp, gitrun
 
 OK, FAILED, API, CONFIG = 0, 1, 3, 4
 
@@ -56,11 +56,13 @@ PUSH_TIMEOUT_S = 3600
 
 
 def default_run(argv, timeout=None, env=None):
+    """The git seam: `argv` starts with `git`. A git that cannot run reads as exit 127."""
     if timeout is None:
         timeout = PUSH_TIMEOUT_S if "push" in argv[3:4] else GIT_TIMEOUT_S
     try:
-        merged = {**os.environ, **env} if env is not None else None
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=merged)
+        # The whole process environment, GIT_* included: a push honours the
+        # user's GIT_SSH_COMMAND, and `env` carries GIT_CONFIG_* entries.
+        return gitrun.run(argv[1:], timeout=timeout, env={**os.environ, **(env or {})})
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
@@ -218,6 +220,9 @@ def verified_push(cwd, remote="origin", branch=None, run=None, out=None, env=Non
     branch = branch or current_branch(cwd, run, env)
     if not branch:
         emit("korapy push: no current branch (detached HEAD); pass a branch name")
+        return CONFIG
+    if not gitrun.is_exact(branch):
+        emit(f"korapy push: branch name {gitrun.shown(branch)} is not valid UTF-8")
         return CONFIG
     head = local_head(cwd, run, env)
     if not head:

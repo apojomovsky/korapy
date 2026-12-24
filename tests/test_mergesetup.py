@@ -327,6 +327,17 @@ class RealGitRepo(unittest.TestCase):
         with self.assertRaises(mergesetup.SetupError):
             mergesetup.setup_repo(self.tmp.name, git=self.fake_git(), available_fn=lambda: True)
 
+    def test_an_undecodable_clone_path_is_refused(self):
+        calls = []
+
+        def git(args, cwd):
+            calls.append(args[0])
+            return subprocess.CompletedProcess(args, 0, "/w/caf\ufffd\n", "")
+
+        with self.assertRaisesRegex(mergesetup.SetupError, "not valid UTF-8"):
+            mergesetup.setup_repo("/w", git=git, available_fn=lambda: True)
+        self.assertEqual(calls, ["rev-parse"])
+
     def test_the_setup_shares_config_across_worktrees(self):
         self.assertEqual(self.git("commit", "-q", "--allow-empty", "-m", "base").returncode, 0)
         proc = self.git("worktree", "add", "--detach", "wt")

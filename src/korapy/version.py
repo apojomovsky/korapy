@@ -18,7 +18,6 @@ import importlib
 import importlib.metadata
 import os
 import re
-import subprocess
 
 #: `version = "X.Y.Z"` in `[project]`: the only version literal in the tree.
 VERSION_PATTERN = re.compile(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"\s*$', re.MULTILINE)
@@ -137,24 +136,13 @@ def run_git_head(top, run=None):
     runs `git rev-parse HEAD` in `top` with a clean environment, so a
     checkout answers with its own commit whatever the caller's cwd is.
     """
-    from korapy import gitenv
-
-    if run is None:
-
-        def run(args, cwd):
-            return subprocess.run(
-                ["git", *args],
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                env=gitenv.clean_env(),
-            )
+    from korapy import gitrun
 
     try:
-        proc = run(("rev-parse", "HEAD"), top)
+        proc = (run or gitrun.run_or_none)(("rev-parse", "HEAD"), top)
     except OSError:
         return None
-    if proc.returncode != 0:
+    if proc is None or proc.returncode != 0:
         return None
     head = (proc.stdout or "").strip()
     return head or None

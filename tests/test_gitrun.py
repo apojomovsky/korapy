@@ -4,13 +4,29 @@ Every seam that delegates here is pinned to the exact ``subprocess.run``
 call it made with its own runner, so sharing the body changes nothing.
 """
 
+import ast
 import inspect
 import os
 import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from korapy import budget, gitrun, leakcli, prose, syncli
+from korapy import (
+    budget,
+    doctor,
+    gc,
+    gitrun,
+    leakcli,
+    mergesetup,
+    mergeup,
+    prose,
+    push,
+    syncli,
+    takeoff,
+    version,
+    worktrees,
+)
 
 ENV = {"PATH": "/bin", "GIT_DIR": "/outer/.git", "GIT_CONFIG_NOSYSTEM": "1"}
 CANNOT_RUN = (
@@ -20,13 +36,25 @@ CANNOT_RUN = (
 )
 SCRUBBED = {"PATH": "/bin", "GIT_CONFIG_NOSYSTEM": "1"}
 
-RAISING = {
+RAISING: dict = {
     "gitrun.run": gitrun.run,
     "budget": budget._git,
     "prose": prose._git,
     "leakcli": inspect.signature(leakcli.collect).parameters["git"].default,
 }
-LOOKUPS = {"gitrun.run_or_none": gitrun.run_or_none, "syncli": syncli.git}
+LOOKUPS: dict = {
+    "gitrun.run_or_none": gitrun.run_or_none,
+    "syncli": syncli.git,
+    "doctor": doctor.production_git,
+    "mergeup": mergeup._git,
+    "mergesetup": mergesetup.production_git,
+}
+#: Seams that turn a git that cannot run into their module's own error.
+TRANSLATING = {
+    "gc": (gc.git, gc.GcError),
+    "worktrees": (worktrees.git, worktrees.WorktreeError),
+    "takeoff": (takeoff._git, takeoff.TakeoffError),
+}
 
 FAILURES = (
     FileNotFoundError("git"),
@@ -72,7 +100,8 @@ class GitRunTest(unittest.TestCase):
         )
 
     def test_each_seam_makes_its_pinned_call(self):
-        for seams, timeout in ((RAISING, 60), (LOOKUPS, 30)):
+        translating = {name: seam for name, (seam, _) in TRANSLATING.items()}
+        for seams, timeout in ((RAISING, 60), (LOOKUPS, 30), (translating, 300)):
             for name, seam in seams.items():
                 with self.subTest(seam=name):
                     self.check_call(seam, timeout)
@@ -92,6 +121,15 @@ class GitRunTest(unittest.TestCase):
                     with mock.patch.object(subprocess, "run", side_effect=failure):
                         self.assertIsNone(seam(["log"], "/work"))
 
+    def test_translating_seams_raise_their_own_one_line_error(self):
+        for name, (seam, error) in TRANSLATING.items():
+            for failure, reason in CANNOT_RUN:
+                with self.subTest(seam=name, failure=type(failure).__name__):
+                    with mock.patch.object(subprocess, "run", side_effect=failure):
+                        with self.assertRaisesRegex(error, f"^git log in /work: {reason}") as got:
+                            seam(["log"], "/work")
+                    self.assertNotIn("\n", str(got.exception))
+
     def test_an_unrelated_error_propagates_from_every_seam(self):
         for name, seam in (RAISING | LOOKUPS).items():
             with self.subTest(seam=name):
@@ -100,11 +138,70 @@ class GitRunTest(unittest.TestCase):
                         seam(["log"], "/work")
 
     def test_no_seam_raises_on_undecodable_output(self):
-        for name, seam in (RAISING | LOOKUPS).items():
+        translating = {name: seam for name, (seam, _) in TRANSLATING.items()}
+        for name, seam in (translating | RAISING | LOOKUPS).items():
             with self.subTest(seam=name):
                 with stub_git(lambda args: (1, b"caf\xe9 ok\n", b"b\xe9d\n")):
                     proc = seam(["log"], "/work")
                 self.assertEqual((proc.stdout, proc.stderr), ("caf\ufffd ok\n", "b\ufffdd\n"))
+
+    def test_push_decodes_by_the_one_rule_and_reports_a_git_that_cannot_run(self):
+        with stub_git(lambda args: (1, b"caf\xe9\n", b"hook: b\xe9d\n")):
+            proc = push.default_run(["git", "-C", "/work", "push"])
+        self.assertEqual((proc.stdout, proc.stderr), ("caf\ufffd\n", "hook: b\ufffdd\n"))
+        for failure in FAILURES:
+            with mock.patch.object(subprocess, "run", side_effect=failure):
+                self.assertEqual(push.default_run(["git", "status"]).returncode, 127)
+
+    def test_the_build_commit_is_unknown_when_git_cannot_answer(self):
+        for failure in FAILURES:
+            with mock.patch.object(subprocess, "run", side_effect=failure):
+                self.assertIsNone(version.run_git_head("/work"))
+        with stub_git(lambda args: (128, b"", b"fatal: caf\xe9")):
+            self.assertIsNone(version.run_git_head("/work"))
+
+    def test_the_remote_base_read_never_tracebacks(self):
+        with stub_git(lambda args: (128, b"", b"fatal: caf\xe9")):
+            with self.assertRaisesRegex(takeoff.LsRemoteError, "caf\ufffd"):
+                takeoff.production_ls_remote("main", "/work")
+        for failure, reason in CANNOT_RUN:
+            with mock.patch.object(subprocess, "run", side_effect=failure):
+                with self.assertRaisesRegex(takeoff.LsRemoteError, reason):
+                    takeoff.production_ls_remote("main", "/work")
+
+
+class OneRunnerTest(unittest.TestCase):
+    def test_only_gitrun_starts_git(self):
+        """The packaged commit-msg hook has no `.py` name: it runs without korapy."""
+        found = []
+        root = Path(gitrun.__file__).parent
+        for path in root.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                owner = getattr(node.func, "value", None)
+                argv = node.args[0]
+                if getattr(owner, "id", "") != "subprocess" or not isinstance(argv, ast.List):
+                    continue
+                if argv.elts and getattr(argv.elts[0], "value", None) == "git":
+                    found.append(path.relative_to(root).as_posix())
+        self.assertEqual(found, ["gitrun.py"])
+
+
+class ExactNameTest(unittest.TestCase):
+    def test_a_name_that_lost_bytes_is_not_exact(self):
+        for name, exact in (
+            ("feat/5-caf\u00e9", True),
+            ("/w/plain", True),
+            ("caf\ufffd", False),
+            (os.fsdecode(b"caf\xe9"), False),
+        ):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(gitrun.is_exact(name), exact)
+
+    def test_a_shown_name_always_encodes(self):
+        self.assertEqual(gitrun.shown(os.fsdecode(b"/w/caf\xe9")), "/w/caf\ufffd")
+        self.assertEqual(gitrun.shown("/w/caf\u00e9"), "/w/caf\u00e9")
 
 
 class ReadTest(unittest.TestCase):

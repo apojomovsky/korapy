@@ -40,15 +40,17 @@ Everything that deletes runs behind the required `remove` seam of
 injectable `run` seam. The forge index is a required argument: the
 caller passes `{branch: "merged" | "open" | "closed"}`. This module
 never calls `gh` itself.
+
+A branch name or a path that is not UTF-8 is kept and reported with
+U+FFFD in it, never acted on: the text git's output decodes to may be
+the name of something else (`gitrun.is_exact`).
 """
 
 import os
 import shlex
-import subprocess
 from dataclasses import dataclass, field
 
-from korapy import diffscope, disk, paths, worktrees
-from korapy.gitenv import clean_env
+from korapy import diffscope, disk, gitrun, paths, worktrees
 
 #: Branch verdicts, ordered from "provably resolved" to "do not touch".
 LANDED = "landed"
@@ -67,13 +69,27 @@ class GcError(RuntimeError):
 
 
 def git(args, cwd):
-    """The one git seam: a CompletedProcess, never raised. Tests inject fakes."""
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=clean_env())
+    """The one git seam: a CompletedProcess whatever git's exit code.
+
+    A git that cannot start or hangs raises `GcError`, so no caller can read
+    it as an answer. Tests inject fakes.
+    """
+    return gitrun.run_or_raise(args, cwd, GcError, timeout=worktrees.GIT_TIMEOUT_S)
 
 
 def _tail(proc):
     lines = (proc.stderr or "").strip().splitlines()
     return lines[-1] if lines else "git failed"
+
+
+def clone_root(repo, run):
+    """The real path of the clone holding `repo`."""
+    proc = run(["rev-parse", "--show-toplevel"], cwd=repo)
+    if proc.returncode != 0:
+        raise GcError(f"not a git clone: {repo}")
+    if not gitrun.is_exact(proc.stdout):
+        raise GcError(f"the clone path of {gitrun.shown(repo)} is not valid UTF-8")
+    return os.path.realpath(proc.stdout.strip())
 
 
 @dataclass
@@ -166,11 +182,15 @@ def local_branches(repo, run=git):
     """Every local branch except the current one, with tracking info."""
     fmt = "%(refname:short)\t%(objectname)\t%(subject)\t%(upstream:short)\t%(upstream:track)"
     out = []
-    current = run(["branch", "--show-current"], cwd=repo).stdout.strip()
+    head = run(["branch", "--show-current"], cwd=repo)
+    if head.returncode != 0:
+        raise GcError(f"cannot read the current branch in {repo}: {_tail(head)}")
+    current = head.stdout.strip()
     proc = run(["branch", "--format", fmt], cwd=repo)
     if proc.returncode != 0:
         raise GcError(f"cannot list branches in {repo}: {_tail(proc)}")
-    for line in proc.stdout.splitlines():
+    # Not splitlines(): it also splits on characters a name may hold.
+    for line in proc.stdout.split("\n"):
         parts = (line.split("\t") + ["", "", "", "", ""])[:5]
         name, tip, subject, upstream, track = parts
         if not name or name == current:
@@ -192,7 +212,7 @@ def _base_subjects(repo, base, run):
     proc = run(["log", base, "--format=%s"], cwd=repo)
     if proc.returncode != 0:
         return set()
-    return {line for line in proc.stdout.splitlines() if line}
+    return {line for line in proc.stdout.split("\n") if line}
 
 
 def _is_ancestor(repo, tip, base, run):
@@ -219,7 +239,13 @@ def audit_branches(repo, base, *, pr_index, run=git):
     subjects = _base_subjects(repo, base, run) if base_ok else set()
     audits = []
     for branch in local_branches(repo, run):
-        subject_hit = bool(branch.subject) and branch.subject in subjects
+        if not gitrun.is_exact(branch.name):
+            audits.append(Audit(branch, UNKNOWN, "the branch name is not valid UTF-8"))
+            continue
+        # Two different subjects can read alike once bytes are replaced.
+        subject_hit = (
+            bool(branch.subject) and gitrun.is_exact(branch.subject) and branch.subject in subjects
+        )
         category, evidence = classify(
             ancestor=base_ok and _is_ancestor(repo, branch.tip, base, run),
             subject_hit=subject_hit,
@@ -238,7 +264,7 @@ def registered_worktrees(repo, run=git):
         raise GcError(f"cannot list worktrees in {repo}: {_tail(proc)}")
     out = []
     path = None
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\n"):
         if line.startswith("worktree "):
             path = line.split(" ", 1)[1]
         elif line.startswith("branch ") and path is not None:
@@ -315,7 +341,7 @@ def _scan_root(root_real, known):
             continue
         real = os.path.realpath(full)
         if not worktrees.inside(real, root_real):
-            refused.append(full)
+            refused.append(gitrun.shown(full))
             continue
         if real in known or any(k.startswith(real + os.sep) for k in known):
             continue
@@ -335,8 +361,12 @@ def prune_needed(repo, run=git):
 def _registered_row(repo, base, path, branch, categories, run):
     """The plan row for one registered worktree (read-only)."""
     category = categories.get(branch)
+    if not (gitrun.is_exact(path) and gitrun.is_exact(branch)):
+        return RegisteredRow(path, branch, category, False, "its path or branch is not valid UTF-8")
     if category not in (LANDED, MERGED_PR):
         return RegisteredRow(path, branch, category, False, f"branch is {category or 'unknown'}")
+    if not os.path.isdir(path):
+        return RegisteredRow(path, branch, category, False, "its directory is gone")
     clean = _status_clean(path, run)
     if clean is None:
         return RegisteredRow(path, branch, category, False, "cannot read tree state")
@@ -361,8 +391,11 @@ def _dangling_row(repo, base, path, run):
     `.git` pointer with nothing beside it, or a still-valid checkout
     that is clean, holds no commit outside the base on any ref, and
     holds no stash entries. Anything else is kept: untracked content
-    or hidden refs git cannot account for.
+    or hidden refs git cannot account for. A path that is not UTF-8 is
+    kept too: git's worktree list cannot say it is unregistered.
     """
+    if not (gitrun.is_exact(path) and gitrun.is_exact(os.path.realpath(path))):
+        return DanglingRow(gitrun.shown(path), False, "its path is not valid UTF-8")
     try:
         entries = sorted(os.listdir(path))
     except OSError:
@@ -537,10 +570,7 @@ def plan(
     fakes at every seam.
     """
     base = base or diffscope.default_base()
-    main_proc = run(["rev-parse", "--show-toplevel"], cwd=repo)
-    if main_proc.returncode != 0:
-        raise GcError(f"not a git clone: {repo}")
-    main = os.path.realpath(main_proc.stdout.strip())
+    main = clone_root(repo, run)
     real_root = worktrees.root(main, root)
     managed_roots = tuple(managed)
     audits = audit_branches(main, base, pr_index=pr_index, run=run)
@@ -575,7 +605,8 @@ def plan(
     dangling = []
     for path in dangling_paths:
         if _managed(os.path.realpath(path), managed_roots):
-            dangling.append(DanglingRow(path, False, "hygiene-managed: see korapy disk"))
+            shown = gitrun.shown(path)
+            dangling.append(DanglingRow(shown, False, "hygiene-managed: see korapy disk"))
         else:
             dangling.append(_dangling_row(main, base, path, run))
     caches = []
@@ -760,8 +791,8 @@ def apply(
     given (a callable returning the current `(repo, number)` live
     set, or None when unreadable, which keeps everything). Without
     `live_source` the live proof is the single plan-time snapshot.
-    A removal that fails is kept with its reason; nothing is
-    escalated. Returns `(plan, result)`.
+    A re-check git cannot answer, or a removal that fails, keeps the
+    path with its reason; nothing is escalated. Returns `(plan, result)`.
     """
     managed_roots = tuple(managed)
     checked = plan(
@@ -780,11 +811,13 @@ def apply(
     )
     result = ApplyResult()
     if checked.prune:
-        proc = run(["worktree", "prune"], cwd=checked.repo)
-        if proc.returncode == 0:
-            result.pruned = True
+        try:
+            proc = run(["worktree", "prune"], cwd=checked.repo)
+        except GcError as err:
+            result.prune_error = str(err)
         else:
-            result.prune_error = _tail(proc)
+            result.pruned = proc.returncode == 0
+            result.prune_error = None if result.pruned else _tail(proc)
     for row in checked.registered:
         if not row.planned:
             continue
@@ -794,14 +827,14 @@ def apply(
         if _managed(os.path.realpath(row.path), managed_roots):
             result.kept.append((row.path, "hygiene-managed: see korapy disk"))
             continue
-        fresh = _registered_row(
-            checked.repo,
-            checked.base,
-            row.path,
-            row.branch,
-            {a.branch.name: a.category for a in checked.audits},
-            run,
-        )
+        categories = {a.branch.name: a.category for a in checked.audits}
+        try:
+            fresh = _registered_row(
+                checked.repo, checked.base, row.path, row.branch, categories, run
+            )
+        except GcError as err:
+            result.kept.append((row.path, str(err)))
+            continue
         if not fresh.planned:
             result.kept.append((row.path, fresh.reason))
             continue
@@ -820,7 +853,11 @@ def apply(
         if _managed(os.path.realpath(row.path), managed_roots):
             result.kept.append((row.path, "hygiene-managed: see korapy disk"))
             continue
-        fresh = _dangling_row(checked.repo, checked.base, row.path, run)
+        try:
+            fresh = _dangling_row(checked.repo, checked.base, row.path, run)
+        except GcError as err:
+            result.kept.append((row.path, str(err)))
+            continue
         if not fresh.planned:
             result.kept.append((row.path, fresh.reason))
             continue

@@ -831,7 +831,7 @@ def run(opts, git=gc.git):
             clone_path="." if not split else os.path.realpath(clone_root),
         )
         return apply(ops_root, clone_root, inputs, opts, git, split, ops_created, ops_fresh)
-    except InitError as err:
+    except (InitError, gc.GcError) as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
 
@@ -1635,7 +1635,7 @@ def run_un(opts, remove, git=gc.git):
     no default; tests inject a fake. Returns the exit code."""
     try:
         return _unapply(opts, remove, git)
-    except InitError as err:
+    except (InitError, gc.GcError) as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
 
@@ -1808,7 +1808,7 @@ def cmd_uninit(args):
             ops_root = resolve_existing_ops_root(candidate, gc.git)
             if os.path.realpath(ops_root) != os.path.realpath(clone_root):
                 roots.append(os.path.realpath(ops_root))
-    except InitError as err:
+    except (InitError, gc.GcError) as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
     remove = production_remove(*roots)
