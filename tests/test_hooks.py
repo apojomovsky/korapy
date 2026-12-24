@@ -134,6 +134,13 @@ class PreCommit(Repo):
         self.assertEqual(r.returncode, 1)
         self.assertIn("em-dash", r.stderr)
 
+    def test_a_staged_em_dash_after_a_carriage_return_is_refused(self):
+        (self.repo / "notes.md").write_bytes("one\r\u2014 two\n".encode())
+        git(self.repo, "add", "notes.md", env=self.env)
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("em-dash", r.stderr)
+
     def test_a_staged_foreign_email_is_refused(self):
         content = 'CONTACT = "USER_AT_HOST"\n'.replace("USER_AT_HOST", "jane@" + "private.example")
         self.stage("a.py", content)

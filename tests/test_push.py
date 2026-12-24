@@ -296,7 +296,7 @@ class PushEnvTest(unittest.TestCase):
 
         def fake_run(argv, **kwargs):
             seen.update(kwargs)
-            return push.subprocess.CompletedProcess(argv, 0, "", "")
+            return push.subprocess.CompletedProcess(argv, 0, b"", b"")
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(["git", "status"], env={"GIT_TERMINAL_PROMPT": "0"})
@@ -308,7 +308,7 @@ class PushEnvTest(unittest.TestCase):
 
         def fake_run(argv, **kwargs):
             seen.update(kwargs)
-            return push.subprocess.CompletedProcess(argv, 0, "", "")
+            return push.subprocess.CompletedProcess(argv, 0, b"", b"")
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(["git", "status"])
@@ -373,7 +373,7 @@ class DefaultRunTimeoutTest(unittest.TestCase):
 
         def fake_run(args, **kwargs):
             seen.update(kwargs)
-            return push.subprocess.CompletedProcess(args, 0, "", "")
+            return push.subprocess.CompletedProcess(args, 0, b"", b"")
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(argv)

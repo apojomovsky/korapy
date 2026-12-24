@@ -141,6 +141,17 @@ class ParseWorktreeListTest(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(WorktreeError, "listing"):
                 worktrees.parse_worktree_list(text)
 
+    def test_a_path_holding_a_carriage_return_is_refused(self):
+        rest = "HEAD 1\nbranch refs/heads/feat/7-a\n\n"
+        for path in ("/w/7-a\rb", "/w/7-a\r", "/w/7-a\rdetached"):
+            for text in (
+                f"worktree {path}\n{rest}",
+                f"worktree /w/main\n{rest}worktree {path}\n{rest}",
+            ):
+                with self.subTest(text=text):
+                    with self.assertRaisesRegex(WorktreeError, "carriage return"):
+                        worktrees.worktree_records(text)
+
     def test_every_line_git_prints_is_known(self):
         text = (
             "worktree /w/main.git\nbare\n\n"

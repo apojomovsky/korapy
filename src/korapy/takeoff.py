@@ -422,7 +422,7 @@ def _added_lines_with(base, toplevel, needle):
         raise TakeoffError(f"cannot diff {base}...HEAD: {(diff.stderr or '').strip()}")
     return [
         line[1:80].strip()
-        for line in diff.stdout.splitlines()
+        for line in gitrun.lines(diff.stdout)
         if line.startswith("+") and not line.startswith("+++") and needle in line
     ]
 

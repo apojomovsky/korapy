@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 
 from korapy import prose
@@ -482,7 +484,7 @@ import io
 from contextlib import redirect_stdout, redirect_stderr
 
 from korapy import cli
-from tests.test_gitrun import CANNOT_RUN, stub_git
+from tests.test_gitrun import CANNOT_RUN, NOT_NEWLINES, stub_git
 
 
 class RenderTest(unittest.TestCase):
@@ -583,6 +585,23 @@ class ProseGitTest(unittest.TestCase):
         self.assertIn("narrative", out)
         code, out, err = self.run_cli("--verify", diff=b"@@ -0,0 +1,1 @@\n+# caf\xe9\n")
         self.assertEqual((code, err), (0, ""))
+
+    def test_a_comment_is_linted_to_its_newline(self):
+        for char in NOT_NEWLINES:
+            diff = f"@@ -0,0 +1,2 @@\n+# a{char}b\n+# a{char}\u2014 b\n".encode()
+            with self.subTest(char=ascii(char)):
+                code, out, err = self.run_cli("--verify", diff=diff)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn("em-dash", out)
+                self.assertIn("a.py:1", out)
+
+    def test_file_lines_are_counted_like_git_counts_them(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:
+            for char in NOT_NEWLINES:
+                with open(os.path.join(tmp, "a.c"), "wb") as handle:
+                    handle.write(f"x{char}y\r\nz\n".encode())
+                with self.subTest(char=ascii(char)):
+                    self.assertEqual(prose._read_lines("a.c", cwd=tmp), [f"x{char}y", "z"])
 
     def test_an_undecodable_path_is_exit_4_not_skipped(self):
         self.check_refusals("not UTF-8", listing=b"A\0caf\xe9.py\0", lines=None)

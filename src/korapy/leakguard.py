@@ -129,8 +129,11 @@ def _with_builtins(configured, ops_root, *, host, home, ops_name):
 
 
 def _excerpt(line):
-    """The matching line, stripped and cut to EXCERPT_LEN characters."""
-    return line.strip()[:EXCERPT_LEN]
+    """The matching line, stripped and cut to EXCERPT_LEN characters.
+
+    A line separator inside it prints as a space: a report line stays whole.
+    """
+    return " ".join(line.splitlines()).strip()[:EXCERPT_LEN]
 
 
 def _undecodable_spelling(lowered):
@@ -175,7 +178,7 @@ def _compile(terms):
     for term in terms:
         if term.kind == "pattern":
             regex = re.compile(term.text, re.IGNORECASE)
-            compiled.append((term, lambda line, regex=regex: _span(regex.search(line))))
+            compiled.append((term, lambda line, regex=regex: _pattern_span(line, regex)))
         elif not term.text.isascii():
             regex = re.compile(_undecodable_spelling(term.text.lower()))
             compiled.append((term, lambda line, regex=regex: _span(regex.search(line.lower()))))
@@ -200,10 +203,28 @@ def scan(text, terms):
     """The first hit of each term on each line of `text` (pure)."""
     compiled = _compile(terms)
     found = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(gitrun.lines(text), 1):
         for term, start in _line_matches(line, compiled):
             found.append(Match(term, number, start + 1, _excerpt(line)))
     return found
+
+
+def _pattern_span(line, regex):
+    """The first hit of `regex` on the line, else on a piece of it.
+
+    An anchor also matches beside a form feed, a CR or another separator that
+    git keeps inside the line: a reader sees a line edge there.
+    """
+    hit = regex.search(line)
+    if hit is not None:
+        return hit.span()
+    offset = 0
+    for piece, whole in zip(line.splitlines(), line.splitlines(keepends=True), strict=True):
+        hit = regex.search(piece)
+        if hit is not None:
+            return offset + hit.start(), offset + hit.end()
+        offset += len(whole)
+    return None
 
 
 def _span(match):
@@ -263,7 +284,7 @@ def _added_lines(unified):
     path = None
     lineno = 0
     in_hunk = False
-    for raw in unified.splitlines():
+    for raw in gitrun.lines(unified):
         if raw.startswith("diff --git "):
             in_hunk = False
             path = None

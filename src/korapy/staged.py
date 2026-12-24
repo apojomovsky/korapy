@@ -20,6 +20,8 @@ git, the network, or the tree.
 import re
 from typing import NamedTuple
 
+from korapy import gitrun
+
 #: The project's format check, kept in step with the Makefile `lint`
 #: target (`uv format --check ...`). The hook runs it; named here so the
 #: agreement test pins the two together.
@@ -215,7 +217,7 @@ def scan_diff(diff):
     stray = False
     path = None
     lineno = 0
-    for line in (diff or "").splitlines():
+    for line in gitrun.lines(diff or ""):
         if line.startswith("+++ "):
             name = line[4:].strip()
             if name.startswith('"') and name.endswith('"'):

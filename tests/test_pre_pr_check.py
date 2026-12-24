@@ -13,6 +13,7 @@ from unittest import mock
 
 from korapy import checkstamp
 
+from .test_gitrun import NOT_NEWLINES
 from .test_hooks import clean_env
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "pre_pr_check.py"
@@ -158,6 +159,43 @@ class Tree(TicketWorktree):
         code, err = self.takeoff()
         self.assertEqual(code, 1)
         self.assertIn("em-dash in an added line", err)
+
+    def test_an_em_dash_after_any_line_separator_is_refused(self):
+        for number, char in enumerate(NOT_NEWLINES):
+            text = f"one{char}\u2014 two\n"
+            self.commit(self.tree, "docs: add a line", name=f"g{number}", text=text)
+        _, err = self.takeoff()
+        self.assertEqual(err.count("em-dash in an added line"), len(NOT_NEWLINES), err)
+
+    def test_a_failed_git_read_is_exit_4_not_clean(self):
+        real = check.gitrun.run
+        for read in ("log", "diff"):
+
+            def broken(args, cwd=None, *, failing=read, **kwargs):
+                if args[0] == failing:
+                    return subprocess.CompletedProcess(args, 128, "", "fatal: broken\nhint: x\n")
+                return real(args, cwd, **kwargs)
+
+            with self.subTest(read=read), mock.patch.object(check.gitrun, "run", broken):
+                code, err = self.takeoff()
+                self.assertEqual(code, 4, err)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertIn("fatal: broken hint: x", err)
+
+    def test_a_failed_git_read_is_listed_beside_a_tree_problem(self):
+        (self.tree / "loose").write_text("x")
+        failure = check.gitrun.GitError("cannot diff: fatal: broken")
+        with mock.patch.object(check, "check_commits", side_effect=failure):
+            code, err = self.takeoff()
+        self.assertEqual(code, 1, err)
+        self.assertIn("uncommitted changes", err)
+        self.assertIn("pre-pr-check: cannot diff: fatal: broken\n", err)
+
+    def test_an_unresolved_base_still_names_its_fix(self):
+        with mock.patch.object(check, "BASE", "origin/none"):
+            code, err = self.takeoff()
+        self.assertEqual(code, 1, err)
+        self.assertIn("origin/none does not resolve: git fetch origin", err)
 
     def test_a_missing_body_is_a_usage_error(self):
         self.body.unlink()
