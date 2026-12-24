@@ -392,7 +392,20 @@ def _scan_offenders(root):
     return list(dict.fromkeys(offenders))
 
 
+#: What a scan reports for a one-line snippet it flags, and one it passes.
+FLAGGED = ["snippet:1"]
+CLEAN = []
+
+
 class ResolverGuard(unittest.TestCase):
+    def check_snippets(self, rows, expected):
+        """Each `(case, source)` row reads as `expected` maps each scan to its report."""
+        for case, source in rows:
+            with self.subTest(case=case):
+                tree = ast.parse(source)
+                for scan, report in expected.items():
+                    self.assertEqual(scan(tree, "snippet"), report, scan.__name__)
+
     def test_no_tracker_repo_or_fallback_outside_the_helper(self):
         root = pathlib.Path(__file__).resolve().parents[1] / "src" / "korapy"
         self.assertEqual(_scan_offenders(root), [])
@@ -407,201 +420,180 @@ class ResolverGuard(unittest.TestCase):
             handle.write('repo = resolved["tracker.repo"]\n')
         self.assertEqual(_scan_offenders(tmp.name), ["sub/mod.py:1"])
 
-    def test_or_with_subscript_fallback_is_flagged(self):
-        tree = ast.parse('repo = resolved["tracker.repo"] or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_an_or_fallback_is_flagged(self):
+        self.check_snippets(
+            (
+                ("subscript", 'repo = resolved["tracker.repo"] or name\n'),
+                ("get call", 'repo = resolved.get("tracker.repo") or name\n'),
+                ("getitem call", 'repo = resolved.__getitem__("tracker.repo") or name\n'),
+                (
+                    "nested getitem call",
+                    'repo = label(resolved.__getitem__("tracker.repo")) or name\n',
+                ),
+                ("nested subscript", 'repo = label(resolved["tracker.repo"]) or name\n'),
+                ("nested get call", 'repo = label(resolved.get("tracker.repo")) or name\n'),
+                ("nested keyword get", 'repo = label(resolved.get(key="tracker.repo")) or name\n'),
+                ("binop nested", 'repo = (resolved["tracker.repo"] + "!") or name\n'),
+                (
+                    "single-quoted nested subscript",
+                    "repo = label(resolved['tracker.repo']) or name\n",
+                ),
+            ),
+            {_or_offenders: FLAGGED},
+        )
 
-    def test_or_with_get_call_fallback_is_flagged(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo") or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_a_get_with_a_default_is_flagged_without_an_or(self):
+        self.check_snippets(
+            (
+                ("default argument", 'repo = resolved.get("tracker.repo", name)\n'),
+                (
+                    "keyword key and default",
+                    'repo = resolved.get(key="tracker.repo", default=name)\n',
+                ),
+                (
+                    "positional key, keyword default",
+                    'repo = resolved.get("tracker.repo", default=name)\n',
+                ),
+            ),
+            {_default_offenders: FLAGGED, _or_offenders: CLEAN},
+        )
 
-    def test_or_with_getitem_call_fallback_is_flagged(self):
-        tree = ast.parse('repo = resolved.__getitem__("tracker.repo") or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_a_read_without_a_tracker_repo_fallback_passes(self):
+        self.check_snippets(
+            (
+                ("get, keyword key, no default", 'repo = resolved.get(key="tracker.repo")\n'),
+                ("get, positional non-key default", 'repo = resolved.get("other", name)\n'),
+                (
+                    "get, keyword non-key default",
+                    'repo = resolved.get(key="other", default=name)\n',
+                ),
+                (
+                    "get, keyword non-key literal default",
+                    'repo = resolved.get(key="other", default="tracker.repo")\n',
+                ),
+                (
+                    "get, default-only keyword literal",
+                    'repo = resolved.get(default="tracker.repo")\n',
+                ),
+                ("or, unrelated keyword literal", 'repo = label(mode="tracker.repo") or name\n'),
+                (
+                    "or, literal only in default slot",
+                    'repo = resolved.get("other", "tracker.repo") or name\n',
+                ),
+                (
+                    "or, keyword default literal",
+                    'repo = resolved.get(key="other", default="tracker.repo") or name\n',
+                ),
+                (
+                    "or, default-only keyword literal",
+                    'repo = label(resolved.get(default="tracker.repo")) or name\n',
+                ),
+                (
+                    "plain reads",
+                    'explicit = resolved["tracker.repo"]\nmaybe = resolved.get("tracker.repo")\n',
+                ),
+            ),
+            {_default_offenders: CLEAN, _or_offenders: CLEAN},
+        )
 
-    def test_or_with_nested_getitem_call_fallback_is_flagged(self):
-        tree = ast.parse('repo = label(resolved.__getitem__("tracker.repo")) or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_a_get_with_a_none_default_passes(self):
+        self.check_snippets(
+            (
+                ("positional none", 'repo = resolved.get("tracker.repo", None)\n'),
+                (
+                    "positional key, keyword none",
+                    'repo = resolved.get("tracker.repo", default=None)\n',
+                ),
+                ("keyword key and none", 'repo = resolved.get(key="tracker.repo", default=None)\n'),
+            ),
+            {_default_offenders: CLEAN},
+        )
 
-    def test_or_with_nested_subscript_fallback_is_flagged(self):
-        tree = ast.parse('repo = label(resolved["tracker.repo"]) or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_a_get_with_a_literal_default_is_flagged(self):
+        self.check_snippets(
+            (
+                ("positional literal", 'repo = resolved.get("tracker.repo", "tracker.repo")\n'),
+                (
+                    "keyword key and literal",
+                    'repo = resolved.get(key="tracker.repo", default="tracker.repo")\n',
+                ),
+            ),
+            {_default_offenders: FLAGGED},
+        )
 
-    def test_or_with_nested_get_call_fallback_is_flagged(self):
-        tree = ast.parse('repo = label(resolved.get("tracker.repo")) or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_only_the_ternary_scan_flags_a_ternary_fallback(self):
+        self.check_snippets(
+            (
+                ("subscript", 'repo = resolved["tracker.repo"] if cond else fallback\n'),
+                ("get", 'repo = resolved.get("tracker.repo") if cond else fallback\n'),
+                ("read in condition", 'repo = x if resolved.get("tracker.repo") else fallback\n'),
+            ),
+            {_ternary_offenders: FLAGGED, _or_offenders: CLEAN, _default_offenders: CLEAN},
+        )
 
-    def test_or_with_nested_keyword_get_fallback_is_flagged(self):
-        tree = ast.parse('repo = label(resolved.get(key="tracker.repo")) or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
+    def test_a_ternary_fallback_is_flagged(self):
+        self.check_snippets(
+            (
+                (
+                    "nested keyword get",
+                    'repo = label(resolved.get(key="tracker.repo")) if cond else fallback\n',
+                ),
+                ("read in else branch", 'repo = fallback if cond else resolved["tracker.repo"]\n'),
+            ),
+            {_ternary_offenders: FLAGGED},
+        )
 
-    def test_or_with_binop_nested_fallback_is_flagged(self):
-        tree = ast.parse('repo = (resolved["tracker.repo"] + "!") or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_or_with_single_quoted_nested_subscript_is_flagged(self):
-        tree = ast.parse("repo = label(resolved['tracker.repo']) or name\n")
-        self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_get_with_default_argument_is_flagged(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo", name)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_keyword_key_and_default_is_flagged(self):
-        tree = ast.parse('repo = resolved.get(key="tracker.repo", default=name)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_keyword_key_and_no_default_passes(self):
-        tree = ast.parse('repo = resolved.get(key="tracker.repo")\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_positional_non_key_default_passes(self):
-        tree = ast.parse('repo = resolved.get("other", name)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_keyword_non_key_default_passes(self):
-        tree = ast.parse('repo = resolved.get(key="other", default=name)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_positional_none_default_passes(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo", None)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_get_with_positional_key_and_keyword_default_is_flagged(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo", default=name)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_positional_key_and_keyword_none_default_passes(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo", default=None)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_get_with_keyword_key_and_none_default_passes(self):
-        tree = ast.parse('repo = resolved.get(key="tracker.repo", default=None)\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_get_with_positional_literal_default_is_flagged(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo", "tracker.repo")\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_get_with_keyword_key_and_literal_default_is_flagged(self):
-        tree = ast.parse('repo = resolved.get(key="tracker.repo", default="tracker.repo")\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_ternary_with_subscript_fallback_is_flagged(self):
-        tree = ast.parse('repo = resolved["tracker.repo"] if cond else fallback\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_ternary_with_get_fallback_is_flagged(self):
-        tree = ast.parse('repo = resolved.get("tracker.repo") if cond else fallback\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_ternary_with_nested_keyword_get_is_flagged(self):
-        tree = ast.parse('repo = label(resolved.get(key="tracker.repo")) if cond else fallback\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_ternary_with_read_in_else_branch_is_flagged(self):
-        tree = ast.parse('repo = fallback if cond else resolved["tracker.repo"]\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_ternary_with_read_in_condition_is_flagged(self):
-        tree = ast.parse('repo = x if resolved.get("tracker.repo") else fallback\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), ["snippet:1"])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_ternary_with_unrelated_call_in_condition_passes(self):
-        tree = ast.parse('repo = x if label(mode="tracker.repo") else fallback\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
+    def test_a_ternary_naming_the_key_without_reading_it_passes(self):
+        self.check_snippets(
+            (
+                (
+                    "unrelated call in condition",
+                    'repo = x if label(mode="tracker.repo") else fallback\n',
+                ),
+                (
+                    "unrelated keyword literal",
+                    'repo = label(mode="tracker.repo") if cond else other\n',
+                ),
+            ),
+            {_ternary_offenders: CLEAN, _or_offenders: CLEAN, _default_offenders: CLEAN},
+        )
 
     def test_ternary_without_a_read_passes(self):
         tree = ast.parse("repo = one if cond else other\n")
         self.assertEqual(_ternary_offenders(tree, "snippet"), [])
 
-    def test_ternary_with_unrelated_keyword_literal_passes(self):
-        tree = ast.parse('repo = label(mode="tracker.repo") if cond else other\n')
-        self.assertEqual(_ternary_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_scan_flags_ternary_fallback(self):
-        tmp = support.tmp_dir(self, "korapy-tracker-ternary-")
-        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
-            handle.write('repo = resolved["tracker.repo"] if cond else name\n')
-        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
-
-    def test_scan_reports_ternary_overlapping_get_default_once(self):
-        tmp = support.tmp_dir(self, "korapy-tracker-ternary-dedupe-")
-        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
-            handle.write('repo = resolved.get("tracker.repo", fb) if c else other\n')
-        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
-
-    def test_scan_reports_or_overlapping_get_default_once(self):
-        tmp = support.tmp_dir(self, "korapy-tracker-or-dedupe-")
-        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
-            handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
-        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
-
-    def test_scan_keeps_distinct_offenders(self):
-        tmp = support.tmp_dir(self, "korapy-tracker-dedupe-keep-")
-        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
-            handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
-            handle.write('repo = resolved["tracker.repo"] if c else other\n')
-        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1", "mod.py:2"])
-
-    def test_scan_reports_two_fallbacks_on_one_line_once(self):
-        tmp = support.tmp_dir(self, "korapy-tracker-dedupe-line-")
-        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
-            handle.write(
-                'a = resolved.get("tracker.repo", x); b = resolved.get("tracker.repo", y)\n'
-            )
-        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
-
-    def test_or_with_unrelated_keyword_literal_passes(self):
-        tree = ast.parse('repo = label(mode="tracker.repo") or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_or_with_literal_only_in_default_slot_passes(self):
-        tree = ast.parse('repo = resolved.get("other", "tracker.repo") or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_or_with_keyword_default_literal_passes(self):
-        tree = ast.parse('repo = resolved.get(key="other", default="tracker.repo") or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-
-    def test_or_with_default_only_keyword_literal_passes(self):
-        tree = ast.parse('repo = label(resolved.get(default="tracker.repo")) or name\n')
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
+    def test_scan_reports_each_offending_line_once(self):
+        ternary = 'repo = resolved["tracker.repo"] if c else other\n'
+        overlap = 'repo = resolved.get("tracker.repo", fb) or other\n'
+        for case, source, offenders in (
+            (
+                "a ternary fallback",
+                'repo = resolved["tracker.repo"] if cond else name\n',
+                ["mod.py:1"],
+            ),
+            (
+                "a ternary overlapping a get default",
+                'repo = resolved.get("tracker.repo", fb) if c else other\n',
+                ["mod.py:1"],
+            ),
+            ("an or overlapping a get default", overlap, ["mod.py:1"]),
+            ("distinct offenders", overlap + ternary, ["mod.py:1", "mod.py:2"]),
+            (
+                "two fallbacks on one line",
+                'a = resolved.get("tracker.repo", x); b = resolved.get("tracker.repo", y)\n',
+                ["mod.py:1"],
+            ),
+        ):
+            with self.subTest(case=case):
+                tmp = support.tmp_dir(self, "korapy-tracker-scan-")
+                with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                self.assertEqual(_scan_offenders(tmp.name), offenders)
 
     def test_or_with_keyword_key_and_default_is_flagged(self):
         tree = ast.parse('repo = resolved.get(key="tracker.repo", default=name) or other\n')
         self.assertEqual(_or_offenders(tree, "snippet"), ["snippet:1"])
         self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
-
-    def test_get_with_keyword_non_key_literal_default_passes(self):
-        tree = ast.parse('repo = resolved.get(key="other", default="tracker.repo")\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-
-    def test_get_with_default_only_keyword_literal_passes(self):
-        tree = ast.parse('repo = resolved.get(default="tracker.repo")\n')
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
 
     def test_or_with_mutating_read_is_flagged(self):
         for method in ("pop", "setdefault"):
@@ -646,13 +638,6 @@ class ResolverGuard(unittest.TestCase):
                     self.assertEqual(_or_offenders(tree, "snippet"), [])
                     self.assertEqual(_default_offenders(tree, "snippet"), [])
                     self.assertEqual(_ternary_offenders(tree, "snippet"), [])
-
-    def test_plain_reads_without_a_fallback_pass(self):
-        tree = ast.parse(
-            'explicit = resolved["tracker.repo"]\nmaybe = resolved.get("tracker.repo")\n'
-        )
-        self.assertEqual(_or_offenders(tree, "snippet"), [])
-        self.assertEqual(_default_offenders(tree, "snippet"), [])
 
 
 if __name__ == "__main__":

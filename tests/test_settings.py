@@ -724,64 +724,58 @@ class SettingReaderWalk(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-readers-") as tmp:
             return find_unread_keys(set(keys), self.write_tree(tmp, files))
 
-    def test_a_key_with_no_reader_is_unread(self):
-        files = {"a.py": 'settings.register("a.key", str, "", "help")\n'}
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+    #: The declaration the reader rows below sit beside.
+    DECLARED = 'settings.register("a.key", str, "", "help")\n'
 
-    def test_a_direct_subscript_read_counts(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'value = resolved["a.key"]\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
-
-    def test_the_register_call_itself_never_counts(self):
-        files = {
-            "a.py": (
+    def test_a_register_call_alone_never_counts(self):
+        for case, declaration in (
+            ("no reader", self.DECLARED),
+            (
+                "a multi-line call",
                 "settings.register(\n"
                 '    "a.key",\n'
                 "    int,\n"
                 "    3,\n"
                 '    "cap (0 means none; use (1) for one)",\n'
-                ")\n"
+                ")\n",
             ),
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+            ("a bare call", 'register(\n    "a.key",\n    str,\n    "",\n    "help",\n)\n'),
+            ("a keyword call", 'register(key="a.key", type=str, default="", help="help")\n'),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(self.find({"a.py": declaration}, ["a.key"]), {"a.key"})
 
-    def test_an_alias_constant_counts(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'A_KEY = "a.key"\nvalue = resolved[A_KEY]\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
+    def test_a_read_beside_the_declaration_counts(self):
+        for case, reader in (
+            ("a direct subscript", 'value = resolved["a.key"]\n'),
+            ("an alias constant", 'A_KEY = "a.key"\nvalue = resolved[A_KEY]\n'),
+            (
+                "an alias with a read and a non-read load",
+                'A_KEY = "a.key"\nKNOWN = (A_KEY,)\nvalue = resolved[A_KEY]\n',
+            ),
+            (
+                "an unrelated bare register call hides nothing",
+                'register("other", str, "", "help")\nvalue = resolved["a.key"]\n',
+            ),
+            ("a returned literal", 'def key():\n    return "a.key"\n'),
+        ):
+            with self.subTest(case=case):
+                files = {"a.py": self.DECLARED, "b.py": reader}
+                self.assertEqual(self.find(files, ["a.key"]), set())
 
-    def test_a_dead_alias_constant_does_not_count(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'A_KEY = "a.key"\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_an_alias_in_an_equality_check_is_unread(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'A_KEY = "a.key"\nif key == A_KEY:\n    pass\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_an_alias_in_a_tuple_container_is_unread(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_an_alias_with_a_read_and_a_non_read_load_counts(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\nvalue = resolved[A_KEY]\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
+    def test_a_mention_beside_the_declaration_is_unread(self):
+        for case, mention in (
+            ("a dead alias constant", 'A_KEY = "a.key"\n'),
+            ("an alias in an equality check", 'A_KEY = "a.key"\nif key == A_KEY:\n    pass\n'),
+            ("an alias in a tuple container", 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\n'),
+            ("a key in a tuple container", 'KNOWN_KEYS = ("a.key",)\n'),
+            ("a key in a dict container", 'KNOWN_DEFAULTS = {"a.key": 1}\n'),
+            ("a key in an equality check", 'if key == "a.key":\n    pass\n'),
+            ("a key in a membership check", 'if "a.key" in resolved:\n    pass\n'),
+        ):
+            with self.subTest(case=case):
+                files = {"a.py": self.DECLARED, "b.py": mention}
+                self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
 
     def test_a_dynamic_namespace_read_covers_its_keys(self):
         files = {
@@ -796,53 +790,6 @@ class SettingReaderWalk(unittest.TestCase):
             "b.py": 'if f"a.{key}" in REGISTRY:\n    pass\n',
         }
         self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_a_key_in_a_tuple_container_is_unread(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'KNOWN_KEYS = ("a.key",)\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_a_key_in_a_dict_container_is_unread(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'KNOWN_DEFAULTS = {"a.key": 1}\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_a_key_in_an_equality_check_is_unread(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'if key == "a.key":\n    pass\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_a_key_in_a_membership_check_is_unread(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'if "a.key" in resolved:\n    pass\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_a_bare_register_call_never_counts(self):
-        files = {
-            "a.py": ('register(\n    "a.key",\n    str,\n    "",\n    "help",\n)\n'),
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_a_keyword_register_call_never_counts(self):
-        files = {
-            "a.py": ('register(key="a.key", type=str, default="", help="help")\n'),
-        }
-        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
-
-    def test_an_unrelated_bare_register_call_hides_nothing(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'register("other", str, "", "help")\nvalue = resolved["a.key"]\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
 
     def reads(self, line):
         """Whether `line` alone counts as a reader of `a.key`."""
@@ -898,13 +845,6 @@ class SettingReaderWalk(unittest.TestCase):
         self.assertTrue(self.reads(bind + "    return resolved[key]"))
         self.assertTrue(self.reads(bind + "    return lambda: resolved[key]"))
         self.assertTrue(self.reads('KEY = "a.key"\ndef read():\n    return resolved[KEY]'))
-
-    def test_a_returned_literal_counts(self):
-        files = {
-            "a.py": 'settings.register("a.key", str, "", "help")\n',
-            "b.py": 'def key():\n    return "a.key"\n',
-        }
-        self.assertEqual(self.find(files, ["a.key"]), set())
 
 
 #: The path facts with one resolver each: the host config file and the
@@ -992,67 +932,30 @@ class PathFactWalk(unittest.TestCase):
                 target.write_text(text, encoding="utf-8")
             return path_fact_offenders(root)
 
-    def test_a_helper_definition_is_owned(self):
-        files = {
-            "settings.py": (
-                "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+    def test_only_a_join_outside_the_helpers_is_an_offender(self):
+        join = "where = os.path.join(root, settings.PROJECT_FILE)\n"
+        host_join = "where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)\n"
+        helper = "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+        bare = (
+            'project_name = settings.PROJECT_FILE\nprint(f"no {settings.PROJECT_FILE} in --root")\n'
+        )
+        for case, files, offenders in (
+            ("a helper definition is owned", {"settings.py": helper}, {}),
+            ("an inline project join", {"a.py": join}, {"a.py": [1]}),
+            ("an inline host join", {"a.py": host_join}, {"a.py": [1]}),
+            ("a bare constant is not a join", {"a.py": bare}, {}),
+            ("a nested subpackage join", {"pkg/a.py": join}, {"pkg/a.py": [1]}),
+            ("a nested helper definition is owned", {"pkg/settings.py": helper}, {}),
+            ("a templates fixture join is skipped", {"templates/scaffold/a.py": join}, {}),
+            ("a nested templates join", {"pkg/templates/a.py": join}, {"pkg/templates/a.py": [1]}),
+            (
+                "the same basename in two dirs",
+                {"a.py": join, "pkg/a.py": join},
+                {"a.py": [1], "pkg/a.py": [1]},
             ),
-        }
-        self.assertEqual(self.find(files), {})
-
-    def test_an_inline_project_join_is_an_offender(self):
-        files = {
-            "a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
-        }
-        self.assertEqual(self.find(files), {"a.py": [1]})
-
-    def test_an_inline_host_join_is_an_offender(self):
-        files = {
-            "a.py": ("where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)\n"),
-        }
-        self.assertEqual(self.find(files), {"a.py": [1]})
-
-    def test_a_bare_constant_is_not_a_join(self):
-        files = {
-            "a.py": (
-                "project_name = settings.PROJECT_FILE\n"
-                'print(f"no {settings.PROJECT_FILE} in --root")\n'
-            ),
-        }
-        self.assertEqual(self.find(files), {})
-
-    def test_a_nested_subpackage_join_is_an_offender(self):
-        files = {
-            "pkg/a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
-        }
-        self.assertEqual(self.find(files), {"pkg/a.py": [1]})
-
-    def test_a_nested_helper_definition_is_owned(self):
-        files = {
-            "pkg/settings.py": (
-                "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
-            ),
-        }
-        self.assertEqual(self.find(files), {})
-
-    def test_a_templates_fixture_join_is_not_an_offender(self):
-        files = {
-            "templates/scaffold/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
-        }
-        self.assertEqual(self.find(files), {})
-
-    def test_a_nested_templates_join_is_an_offender(self):
-        files = {
-            "pkg/templates/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
-        }
-        self.assertEqual(self.find(files), {"pkg/templates/a.py": [1]})
-
-    def test_same_basename_offenders_in_two_dirs_both_count(self):
-        files = {
-            "a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
-            "pkg/a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
-        }
-        self.assertEqual(self.find(files), {"a.py": [1], "pkg/a.py": [1]})
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(self.find(files), offenders)
 
 
 class ResolveRoot(unittest.TestCase):
