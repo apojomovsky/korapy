@@ -96,8 +96,8 @@ class CommitMsg(Repo):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
-class PreCommit(Repo):
-    """The pre-commit hook gates format and staged lines, never the suite."""
+class PreCommitRepo(Repo):
+    """A scratch repository whose commits go through the pre-commit hook."""
 
     hooks = ("pre-commit",)
 
@@ -115,6 +115,10 @@ class PreCommit(Repo):
 
     def commit_staged(self, message="chore: x"):
         return git(self.repo, "commit", "-q", "-m", message, env=self.env)
+
+
+class PreCommit(PreCommitRepo):
+    """The pre-commit hook gates format and staged lines, never the suite."""
 
     def test_a_clean_python_commit_passes(self):
         self.stage("a.py", "VALUE = 1\n")
@@ -170,6 +174,204 @@ class PreCommit(Repo):
         r = self.commit_staged()
         self.assertEqual(r.returncode, 1)
         self.assertIn("personal-data", r.stderr)
+
+
+class CommitForms(PreCommitRepo):
+    """Every form of `git commit` is scanned on the content it commits.
+
+    Git builds `commit -a` and `commit PATH` in a temporary index, so the
+    repository's own index says nothing about what those two commit.
+    """
+
+    DASH = "one \u2014 two\n"
+    CLEAN = "one, two\n"
+    MARKER = "<" * 7 + " ours\n"
+    EMAIL = "write to jane@" + "private.example\n"
+
+    def setUp(self):
+        super().setUp()
+        for name in ("a.md", "b.md"):
+            self.stage(name, "base\n")
+        self.stage("a.py", "VALUE = 1\n")
+        self.assert_passes(self.commit_staged())
+
+    def write(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8")
+
+    def run_commit(self, *args, cwd=None):
+        return git(cwd or self.repo, "commit", "-q", "-m", "chore: x", *args, env=self.env)
+
+    def head(self):
+        return git(self.repo, "rev-parse", "HEAD", env=self.env).stdout
+
+    def assert_passes(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def assert_refused(self, result, reason):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(reason, result.stderr)
+
+    def test_each_form_refuses_an_em_dash_and_passes_a_clean_change(self):
+        forms = {
+            "plain": (True, ()),
+            "all": (False, ("-a",)),
+            "path": (False, ("a.md",)),
+            "separated path": (False, ("--", "a.md")),
+            "include": (False, ("-i", "a.md")),
+            "only": (False, ("-o", "a.md")),
+            "amend staged": (True, ("--amend",)),
+            "amend all": (False, ("--amend", "-a")),
+            "amend path": (False, ("--amend", "a.md")),
+        }
+        for name, (add, args) in forms.items():
+            with self.subTest(form=name):
+                before = self.head()
+                for text, refused in ((self.DASH, True), (f"{name}: {self.CLEAN}", False)):
+                    self.write("a.md", text)
+                    if add:
+                        git(self.repo, "add", "a.md", env=self.env)
+                    result = self.run_commit(*args)
+                    if refused:
+                        self.assert_refused(result, "pre-commit: a.md:1: em-dash")
+                        self.assertEqual(self.head(), before)
+                    else:
+                        self.assert_passes(result)
+                        self.assertNotEqual(self.head(), before)
+
+    def test_a_marker_and_personal_data_are_refused_in_an_unstaged_change(self):
+        cases = ((self.MARKER, "conflict-marker"), (self.EMAIL, "personal-data"))
+        for text, rule in cases:
+            for args in (("-a",), ("a.md",)):
+                with self.subTest(rule=rule, args=args):
+                    self.write("a.md", text)
+                    self.assert_refused(self.run_commit(*args), rule)
+
+    def test_the_python_checks_run_on_an_unstaged_change(self):
+        cases = (("VALUE   =   1\n", "format check"), ("import os\n", "ruff check"))
+        for text, reason in cases:
+            for args in (("-a",), ("a.py",)):
+                with self.subTest(reason=reason, args=args):
+                    self.write("a.py", text)
+                    self.assert_refused(self.run_commit(*args), reason)
+
+    def test_an_unstaged_em_dash_outside_the_commit_does_not_block(self):
+        self.write("b.md", self.DASH)
+        self.write("a.md", "first\n")
+        self.assert_passes(self.run_commit("a.md"))
+        self.write("a.md", "second\n")
+        self.assert_passes(self.run_commit("-i", "a.md"))
+        self.stage("a.md", "third\n")
+        self.assert_passes(self.commit_staged())
+
+    def test_a_staged_em_dash_blocks_only_a_form_that_commits_it(self):
+        self.stage("b.md", self.DASH)
+        self.write("a.md", self.CLEAN)
+        self.assert_refused(self.run_commit("-i", "a.md"), "pre-commit: b.md:1: em-dash")
+        self.assert_passes(self.run_commit("a.md"))
+        self.write("a.md", "again\n")
+        self.assert_passes(self.run_commit("-o", "a.md"))
+        self.assert_refused(self.commit_staged(), "pre-commit: b.md:1: em-dash")
+
+    def test_a_commit_with_no_change_passes(self):
+        self.write("b.md", self.DASH)
+        self.assert_passes(self.run_commit("--allow-empty"))
+        self.assert_passes(self.run_commit("--amend", "--allow-empty"))
+
+    def test_an_empty_first_commit_passes(self):
+        fresh = Path(self.tmp.name) / "fresh"
+        subprocess.run(["git", "init", "-q", str(fresh)], check=True, env=self.env)
+        hooks = str(Path(self.tmp.name) / "hooks")
+        git(fresh, "config", "core.hooksPath", hooks, env=self.env)
+        self.assert_passes(self.run_commit("--allow-empty", cwd=fresh))
+
+    def test_a_path_commit_from_a_subdirectory_is_scanned(self):
+        (self.repo / "sub").mkdir()
+        self.stage("sub/c.md", "base\n")
+        self.assert_passes(self.commit_staged())
+        self.write("sub/c.md", self.DASH)
+        result = self.run_commit("c.md", cwd=self.repo / "sub")
+        self.assert_refused(result, "pre-commit: sub/c.md:1: em-dash")
+
+    def linked_worktree(self):
+        linked = Path(self.tmp.name) / "linked"
+        added = git(self.repo, "worktree", "add", "-q", str(linked), env=self.env)
+        self.assert_passes(added)
+        return linked
+
+    def test_a_linked_worktree_is_scanned(self):
+        linked = self.linked_worktree()
+        (linked / "a.md").write_text(self.DASH, encoding="utf-8")
+        for args in (("-a",), ("a.md",)):
+            with self.subTest(args=args):
+                self.assert_refused(self.run_commit(*args, cwd=linked), "a.md:1: em-dash")
+
+    def conflicted_merge(self):
+        git(self.repo, "checkout", "-q", "-b", "side", env=self.env)
+        self.write("a.md", "side\n")
+        self.assert_passes(self.run_commit("-a"))
+        git(self.repo, "checkout", "-q", "master", env=self.env)
+        self.write("a.md", "main\n")
+        self.assert_passes(self.run_commit("-a"))
+        merge = git(self.repo, "merge", "-q", "side", env=self.env)
+        self.assertNotEqual(merge.returncode, 0)
+
+    def test_a_merge_resolution_is_scanned(self):
+        self.conflicted_merge()
+        self.assert_refused(self.run_commit("-a"), "conflict-marker")
+        self.stage("a.md", self.DASH)
+        self.assert_refused(self.commit_staged(), "em-dash")
+        self.stage("a.md", "both\n")
+        self.assert_passes(self.commit_staged())
+        parents = git(self.repo, "rev-parse", "HEAD^@", env=self.env).stdout.split()
+        self.assertEqual(len(parents), 2)
+
+    def test_an_index_the_hook_cannot_read_refuses_the_commit(self):
+        corrupt = Path(self.tmp.name) / "corrupt"
+        corrupt.write_text("not an index")
+        # Git still lists names from an index cut inside an entry, so only
+        # the second diff, the scanned one, fails on it.
+        cut = Path(self.tmp.name) / "cut"
+        self.stage("a.md", self.DASH)
+        cut.write_bytes((self.repo / ".git" / "index").read_bytes()[:60])
+        unread = "pre-commit: cannot read the index"
+        cases = {
+            "unset": ({}, unread),
+            "empty": ({"GIT_INDEX_FILE": ""}, unread),
+            "missing": ({"GIT_INDEX_FILE": str(Path(self.tmp.name) / "missing")}, unread),
+            "corrupt": ({"GIT_INDEX_FILE": str(corrupt)}, unread),
+            "cut": ({"GIT_INDEX_FILE": str(cut)}, "pre-commit: staged scan refused"),
+        }
+        for name, (extra, reason) in cases.items():
+            with self.subTest(index=name):
+                result = subprocess.run(
+                    [str(HOOKS / "pre-commit")],
+                    cwd=self.repo,
+                    capture_output=True,
+                    text=True,
+                    env=dict(self.env, **extra),
+                )
+                self.assert_refused(result, reason)
+
+    def test_the_checks_inherit_no_repository_variable(self):
+        # The index is for the hook's own two reads: a check that inherited
+        # it, or GIT_DIR, would act on the repository being committed.
+        tools = Path(self.tmp.name) / "tools"
+        tools.mkdir()
+        log = Path(self.tmp.name) / "calls"
+        (tools / "uv").write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$1 ${{GIT_INDEX_FILE+index}}${{GIT_DIR+dir}}" >>"{log}"\n'
+            'case "$*" in *python*) cat >/dev/null ;; esac\n'
+        )
+        (tools / "uv").chmod(0o755)
+        linked = self.linked_worktree()
+        (linked / "a.py").write_text("VALUE = 2\n")
+        self.env["PATH"] = f"{tools}{os.pathsep}{self.env['PATH']}"
+        self.assert_passes(self.run_commit("-a", cwd=linked))
+        self.assertEqual(log.read_text().splitlines(), ["format ", "run ", "run "])
+
+    def test_the_hook_is_executable(self):
+        self.assertTrue(os.access(HOOKS / "pre-commit", os.X_OK))
 
 
 class PrePush(Repo):
