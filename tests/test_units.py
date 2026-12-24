@@ -1470,11 +1470,24 @@ class TreeTableTest(unittest.TestCase):
         table = units.tree_table(
             [self.UNIT],
             now=self.NOW,
-            run=self.show_run(self.show(load="not-found", main=0)),
+            run=self.show_run(self.show(active="inactive", load="not-found", main=0)),
             read=read,
             listdir=listdir,
         )
         self.assertEqual(table[self.UNIT], {"alive": False, "procs": []})
+
+    def test_an_active_unit_reads_alive_whatever_its_load_state(self):
+        read, listdir = self.no_proc()
+        for load in ("not-found", "error", "masked"):
+            with self.subTest(load=load):
+                table = units.tree_table(
+                    [self.UNIT],
+                    now=self.NOW,
+                    run=self.show_run(self.show(load=load, main=0)),
+                    read=read,
+                    listdir=listdir,
+                )
+                self.assertEqual(table, {self.UNIT: {"alive": True, "procs": []}})
 
     def test_inactive_unit_reads_dead(self):
         read, listdir = self.no_proc()

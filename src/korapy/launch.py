@@ -48,7 +48,7 @@ from korapy.runtimes import muse
 from korapy.runtimes import tail as runtime_tail
 
 #: Appended to an admission error when the live agent is a registered one.
-REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
+REGISTERED_NOTE = "(registered agent, counts until it reads stale)"
 
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
@@ -365,16 +365,17 @@ def _check_model(model):
     return model
 
 
-def _ticket_owners(counted, names, cfg):
+def _ticket_owners(counted, names, cfg, trees):
     """``{(repo, number): project}`` for counted tickets naming a registered project.
 
     Only live entries of this host attribute a ticket, the same entries
     `registry.counted_tickets` counts: a stale or finished holder of the
-    same ticket cannot steal its attribution.
+    same ticket cannot steal its attribution. `trees` is the reading
+    `counted` was judged with, so the two never disagree.
     """
     owners = {}
     host = socket.gethostname()
-    for entry, state in registry.visible(time.time(), cfg, host=host):
+    for entry, state in registry.visible(time.time(), cfg, host=host, trees=trees):
         held = registry.ticket_of(entry)
         if state != registry.LIVE or entry.get("host") != host:
             continue
@@ -386,22 +387,24 @@ def _ticket_owners(counted, names, cfg):
     return owners
 
 
-def admission_state(registered, list_fn, cfg, key, own=()):
+def admission_state(registered, list_fn, cfg, key, own=(), *, trees):
     """``{(project, repo, number)}`` live triples across every project.
 
     Units count for the project whose prefix names them; registry tickets
     count for the registered project their ticket names, else for `key`,
     the project asking. `own` is the launching prefix's unit and registry
     tickets: with no registration every live ticket counts for `key`,
-    today's single-project behaviour.
+    today's single-project behaviour. `trees` is the
+    `registry.host_trees` reading the registry tickets are judged with
+    (None when the unit manager is unreadable: the heartbeat decides).
     """
     names = {project.name for project in registered}
     live = {(key, repo, number) for repo, number in own}
     for project in registered:
         for repo, number in units.live_tickets(project.unit_prefix, list_fn(project.unit_prefix)):
             live.add((project.name, repo, number))
-    counted = registry.counted_tickets(cfg=cfg)
-    owners = _ticket_owners(counted, names, cfg) if counted else {}
+    counted = registry.counted_tickets(cfg=cfg, trees=trees)
+    owners = _ticket_owners(counted, names, cfg, trees) if counted else {}
     for repo, number in counted:
         live.add((owners.get((repo, number)) or key, repo, number))
     return live
@@ -409,7 +412,8 @@ def admission_state(registered, list_fn, cfg, key, own=()):
 
 def project_live_counts(registered, list_fn, cfg):
     """``{name: live}`` per registered project, from the admission state."""
-    state = admission_state(registered, list_fn, cfg, "")
+    trees = registry.host_trees(registered=registered)
+    state = admission_state(registered, list_fn, cfg, "", trees=trees)
     counts = {project.name: 0 for project in registered}
     for project, _repo, _number in state:
         if project in counts:
@@ -579,7 +583,8 @@ def admit(
     key = project.name if project is not None else tgt.prefix
     own_prefix = tgt.prefix
     from_units = set(units.live_tickets(own_prefix, list_fn(own_prefix)))
-    from_registry = registry.counted_tickets(cfg=cfg) - from_units
+    trees = registry.host_trees(tgt.resolved["agents.unit_prefix"], registered=registered)
+    from_registry = registry.counted_tickets(cfg=cfg, trees=trees) - from_units
     if (tgt.repo, number) in from_units:
         raise units.UnitExists(f"#{number} of {tgt.repo} already has a live agent")
     if (tgt.repo, number) in from_registry:
@@ -616,7 +621,7 @@ def admit(
     verdict = admission.admit(
         admission.Request(project=key, repo=tgt.repo, ticket=number, kind=kind),
         admission.State(
-            live=sorted(admission_state(registered, list_fn, cfg, key, own=from_units))
+            live=sorted(admission_state(registered, list_fn, cfg, key, own=from_units, trees=trees))
         ),
         decided,
     )

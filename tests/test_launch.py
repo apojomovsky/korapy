@@ -81,6 +81,9 @@ class FakeSystem:
     def __init__(self):
         self.units = {}
         self.workdirs = {}
+        #: `{unit: [proc]}` below each unit's main process.
+        self.procs = {}
+        self.manager_down = False
         self.started = []
         self.stopped = []
         self.fail = None
@@ -89,6 +92,18 @@ class FakeSystem:
 
     def list_fn(self, prefix):
         return [(name, state, "running") for name, state in self.units.items()]
+
+    def tree_table(self, names):
+        """`units.tree_table` over this manager's units: None when it is down."""
+        if self.manager_down and names:
+            return None
+        return {
+            name: {
+                "alive": self.units.get(name) in units.LIVE_STATES,
+                "procs": self.procs.get(name, []),
+            }
+            for name in names
+        }
 
     def run(self, argv, timeout=None):
         if argv[:3] == ["systemctl", "--user", "list-units"]:
@@ -206,6 +221,7 @@ class OpsCase(unittest.TestCase):
         self.enterContext(mock.patch.object(omp, "binary", return_value="/fake/omp"))
         self.enterContext(mock.patch.object(muse, "binary", return_value="/fake/muse"))
         self.system = FakeSystem()
+        self.enterContext(mock.patch.object(units, "tree_table", self.system.tree_table))
 
     def target(self, repo="lib"):
         return launch.target(self.root, repo)
@@ -3482,7 +3498,7 @@ class RegistryCapTest(OpsCase):
             )
         self.assertEqual(
             str(ctx.exception),
-            "#5 of lib already has a live agent (registered agent, counts until its heartbeat goes stale)",
+            "#5 of lib already has a live agent (registered agent, counts until it reads stale)",
         )
 
     def test_a_full_host_held_by_registered_agents_is_refused(self):
