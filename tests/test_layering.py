@@ -142,13 +142,15 @@ ALLOWED = {
     # The loader seam runs through accounts; the policy view reads
     # board items through the one priority-class resolver in the
     # shared tracker vocabulary, so bare-low labels resolve there.
-    "eligibility": {"accounts", "board", "tracker"},
+    # The dispatch kinds are the one tuple in admission, a pure core.
+    "eligibility": {"accounts", "admission", "board", "tracker"},
     # Request types come from eligibility; ranks and labels follow the
     # shared tracker vocabulary.
     "policies": {"eligibility", "tracker"},
     # Priority ranks follow the shared tracker vocabulary; the
-    # candidate shape is only named under TYPE_CHECKING.
-    "ordering": {"tracker"},
+    # candidate shape is only named under TYPE_CHECKING. The dispatch
+    # kinds are the one tuple in admission, a pure core.
+    "ordering": {"admission", "tracker"},
 }
 
 
