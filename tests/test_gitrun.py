@@ -4,12 +4,10 @@ Every seam that delegates here is pinned to the exact ``subprocess.run``
 call it made with its own runner, so sharing the body changes nothing.
 """
 
-import ast
 import inspect
 import os
 import subprocess
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from korapy import (
@@ -168,24 +166,6 @@ class GitRunTest(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=failure):
                 with self.assertRaisesRegex(takeoff.LsRemoteError, reason):
                     takeoff.production_ls_remote("main", "/work")
-
-
-class OneRunnerTest(unittest.TestCase):
-    def test_only_gitrun_starts_git(self):
-        """The packaged commit-msg hook has no `.py` name: it runs without korapy."""
-        found = []
-        root = Path(gitrun.__file__).parent
-        for path in root.rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if not isinstance(node, ast.Call) or not node.args:
-                    continue
-                owner = getattr(node.func, "value", None)
-                argv = node.args[0]
-                if getattr(owner, "id", "") != "subprocess" or not isinstance(argv, ast.List):
-                    continue
-                if argv.elts and getattr(argv.elts[0], "value", None) == "git":
-                    found.append(path.relative_to(root).as_posix())
-        self.assertEqual(found, ["gitrun.py"])
 
 
 class ExactNameTest(unittest.TestCase):

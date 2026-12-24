@@ -2764,10 +2764,6 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "korapy.units",
                 "subprocess",
             ): "unit control seam other verbs call; reads never reach it",
-            (
-                "korapy.worktrees",
-                "subprocess",
-            ): "git worktree seam other verbs call; reads never reach it",
         }
         for reason in allowlist.values():
             self.assertTrue(reason and "\n" not in reason, reason)
