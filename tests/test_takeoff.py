@@ -17,9 +17,10 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import heavy, leakcli, mergeup, reviewrecord, settings, takeoff
+from korapy import heavy, leakcli, leakguard, mergeup, reviewrecord, settings, takeoff
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge
+from tests.test_gitrun import stub_git
 from tests.test_reviewrecord import prove_reviewer
 
 REPO = "myrepo"
@@ -1244,6 +1245,18 @@ class TakeoffCase(unittest.TestCase):
                 with mock.patch.object(subprocess, "run", side_effect=failure):
                     with self.assertRaisesRegex(takeoff.TakeoffError, "cannot list main..HEAD"):
                         takeoff._check_leak(self.work, "main", None, [])
+
+    def test_a_term_undecodable_bytes_may_hide_is_a_usage_error(self):
+        term = leakguard.Term("term", "\u9867\u5ba2", "korapy.toml")
+        diff = b"diff --git a/a b/a\n+++ b/a\n@@ -0,0 +1,1 @@\n+" + term.text.encode("euc_jp")
+        answers = {"log": b"", "branch": b"work\n", "diff": diff}
+        with stub_git(lambda args: answers[args[0]]):
+            with self.assertRaisesRegex(takeoff.TakeoffError, "^cannot scan: undecodable bytes"):
+                takeoff._check_leak(self.work, "main", None, [term])
+            ascii_term = leakguard.Term("term", "Acme", "korapy.toml")
+            self.assertEqual(
+                takeoff._check_leak(self.work, "main", None, [ascii_term]).status, "ok"
+            )
 
     def test_production_run_cmd_kills_a_hanging_command(self):
         with self.assertRaises(subprocess.TimeoutExpired):

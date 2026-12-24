@@ -17,6 +17,7 @@ import re
 
 from typing import NamedTuple, Optional
 
+from korapy import gitrun
 
 #: The base a branch diffs against when nobody names one.
 DEFAULT_BASE = "origin/master"
@@ -69,10 +70,7 @@ def changes(base, git, cwd=None, pathspec=()):
     ]
     if pathspec:
         args += ["--", *pathspec]
-    proc = git(args, cwd=cwd)
-    if proc.returncode != 0:
-        raise DiffError(f"git {' '.join(args)} failed: {(proc.stderr or '').strip()[:300]}")
-    out = proc.stdout
+    out = gitrun.read(git, args, cwd, f"cannot list the changes in {base}...HEAD", DiffError)
     fields = [f for f in out.split("\0") if f]
     result = []
     i = 0

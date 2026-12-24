@@ -277,15 +277,13 @@ def cmd_push(args: argparse.Namespace) -> int:
 
 
 def cmd_budget(args: argparse.Namespace) -> int:
-    from korapy import budget
-
-    from korapy import diffscope
+    from korapy import budget, diffscope, gitrun
 
     try:
         root, repo = budget.resolve_root_repo(args.root, args.repo)
         cfg = budget.load_numbers(root=root, repo=repo)
         text = budget.dispatch_block(diffscope.default_base(args.base), cfg=cfg)
-    except settings.SettingsError as err:
+    except (settings.SettingsError, gitrun.GitError) as err:
         print(f"korapy: {err}", file=sys.stderr)
         return USAGE
     print(text)

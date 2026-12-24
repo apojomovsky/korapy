@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import socket
-import subprocess
 import sys
 
 from korapy import diffscope, gitenv, gitrun, leakguard, projects, settings
@@ -22,28 +21,7 @@ SCHEMA_VERSION = 1
 
 
 class CollectError(Exception):
-    """The range, the branch, the diff or the body file could not be read."""
-
-
-def _read_git(git, args, cwd, failing):
-    """stdout of one git read, or `CollectError` starting with `failing`.
-
-    The one translation of every way the read can fail: git cannot start,
-    git hangs, or git answers with a nonzero exit.
-    """
-    try:
-        proc = git(args, cwd)
-    except subprocess.TimeoutExpired as err:
-        raise CollectError(f"{failing}: git timed out after {err.timeout:g} seconds") from None
-    except (OSError, subprocess.SubprocessError) as err:
-        reason = getattr(err, "strerror", None) or str(err)
-        raise CollectError(f"{failing}: cannot run git: {reason}") from None
-    if proc.returncode != 0:
-        reason = (proc.stderr or "").strip()
-        if not reason and proc.returncode < 0:
-            reason = f"git was killed by signal {-proc.returncode}"
-        raise CollectError(f"{failing}: {reason or f'git exited with status {proc.returncode}'}")
-    return proc.stdout
+    """The range, the branch, the diff or the body file could not be read or scanned."""
 
 
 def collect(base, cwd, *, git=gitrun.run, body_file=None):
@@ -53,11 +31,12 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
     branch name (empty when detached), `diff` the unified diff of the range,
     and `body` the body file text (None when no file was given).
     """
-    log = _read_git(
+    log = gitrun.read(
         git,
         ["log", "--format=format:%H%x00%B%x1e", f"{base}..HEAD"],
         cwd,
         f"cannot list {base}..HEAD",
+        CollectError,
     )
     messages = []
     for record in log.split("\x1e"):
@@ -66,14 +45,15 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
             continue
         sha, _, message = record.partition("\x00")
         messages.append((sha, message.strip("\n")))
-    branch = _read_git(
-        git, ["branch", "--show-current"], cwd, "cannot read the branch name"
+    branch = gitrun.read(
+        git, ["branch", "--show-current"], cwd, "cannot read the branch name", CollectError
     ).strip()
-    diff = _read_git(
+    diff = gitrun.read(
         git,
         ["diff", "--no-color", "--no-ext-diff", f"{base}..HEAD", "--"],
         cwd,
         f"cannot diff {base}..HEAD",
+        CollectError,
     )
     body = None
     if body_file is not None:
@@ -84,6 +64,25 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
             reason = getattr(err, "strerror", None) or str(err)
             raise CollectError(f"cannot read body file {body_file}: {reason}") from None
     return messages, branch, diff, body
+
+
+def scan_range(messages, branch, diff, body, terms):
+    """Every finding in what `collect` read: the one scan of both leak gates.
+
+    With no finding, `CollectError` when undecodable bytes could hide a term:
+    the range is not proven clean. The message names no term and no path.
+    """
+    findings = leakguard.check_messages(messages, terms)
+    if branch:
+        findings.extend(leakguard.check_branch(branch, terms))
+    findings.extend(leakguard.check_diff(diff, terms))
+    if body is not None:
+        findings.extend(leakguard.check_body(body, terms))
+    if not findings and leakguard.may_hide(messages, branch, diff, terms):
+        raise CollectError(
+            "cannot scan: undecodable bytes in the range and a private term is non-ASCII"
+        )
+    return findings
 
 
 def _checkout_root(cwd):
@@ -211,7 +210,12 @@ def _as_json(findings):
 
 def cmd_leakcheck(args):
     """Run the verb. Finding lines name the matched term: ops side only."""
-    cwd = os.getcwd()
+    try:
+        cwd = os.getcwd()
+    except OSError as err:
+        reason = err.strerror or err
+        print(f"korapy leakcheck: cannot read the working directory: {reason}", file=sys.stderr)
+        return USAGE
     base = diffscope.default_base(args.base)
     try:
         ops_root = find_ops_root(cwd, args.ops)
@@ -224,16 +228,10 @@ def cmd_leakcheck(args):
         print(f"korapy leakcheck: {err}", file=sys.stderr)
         return USAGE
     try:
-        messages, branch, diff, body = collect(base, cwd, body_file=args.body)
+        findings = scan_range(*collect(base, cwd, body_file=args.body), found_terms)
     except CollectError as err:
         print(f"korapy leakcheck: {err}", file=sys.stderr)
         return USAGE
-    findings = leakguard.check_messages(messages, found_terms)
-    if branch:
-        findings.extend(leakguard.check_branch(branch, found_terms))
-    findings.extend(leakguard.check_diff(diff, found_terms))
-    if body is not None:
-        findings.extend(leakguard.check_body(body, found_terms))
     if ops_root is None:
         print(
             "korapy leakcheck: no ops root found; only the clone-independent built-ins apply",
@@ -258,7 +256,8 @@ def add_parser(sub) -> None:
         description="Scan <base>..HEAD (commit messages, added diff lines), "
         "the current branch name, and a PR body file when given, against "
         "the ops root's private terms. Exit 1 names each finding; "
-        "exit 4 means the range cannot be read. Finding "
+        "exit 4 means the range cannot be read, or undecodable bytes "
+        "could hide a non-ASCII term. Finding "
         "lines name the matched term, so keep this output on the ops side: "
         "never paste it into the shared side.",
     )
