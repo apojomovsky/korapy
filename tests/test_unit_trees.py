@@ -30,6 +30,7 @@ from korapy import (
     units,
     why,
 )
+from tests.test_drive import stored
 from tests.test_launch import OpsCase, roomy
 
 #: The agents' units run under the default prefix while the ops root is
@@ -626,15 +627,33 @@ class EarlierPrefix(TreesCase):
         self.drop_entry(unit)
         self.assert_left_running(unit)
 
-    def test_stop_without_an_entry_trusts_the_log_only_with_no_other_project(self):
+    def test_stop_without_an_entry_leaves_a_unit_under_an_earlier_prefix(self):
+        # No other project is registered, and the log still does not say
+        # whose unit it is: an unregistered root may have started it.
         unit = self.moved()
         self.drop_entry(unit)
-        web = os.path.join(projects.projects_dir(), "web.toml")
-        self.register("web-agent-", name="web", root=os.path.join(self.tmp, "web"))
         self.assert_left_running(unit)
-        os.unlink(web)
+
+    def test_stop_without_an_entry_ends_a_unit_under_the_current_prefix(self):
+        self.register("ops-agent-")
+        unit = self.start()
+        self.drop_entry(unit)
         self.assertEqual(self.stop()[0], 0)
         self.assertEqual(self.system.stopped, [unit])
+
+    def test_stop_leaves_an_unregistered_roots_worker_whose_entry_is_gone(self):
+        unit = self.start_from(self.side_root())
+        self.drop_entry(unit)
+        self.assert_left_running(unit)
+
+    def test_stop_from_an_unregistered_root_leaves_another_ones_worker(self):
+        os.unlink(os.path.join(projects.projects_dir(), "ops.toml"))
+        self.assertEqual(projects.load_all(), [])
+        unit = self.start_from(self.side_root())
+        self.assertEqual(self.target().prefix, PREFIX)
+        self.assert_left_running(unit)
+        self.drop_entry(unit)
+        self.assert_left_running(unit)
 
     def test_stop_leaves_a_unit_under_the_current_prefix_another_project_started(self):
         self.moved()
@@ -649,44 +668,36 @@ class EarlierPrefix(TreesCase):
             return {"ticket": {"project": project, "repo": repo, "number": number}}
 
         old, now, web = "old-agent-lib-5", "ops-agent-lib-5", "web-agent-lib-5"
-        for unit, project, entry, others, own in (
+        for unit, project, entry, own in (
             # Under the current prefix: ours unless the entry says otherwise.
-            (now, "ops", None, ["web-agent-"], True),
-            (now, "ops", held("ops"), ["web-agent-"], True),
-            (now, "ops", held(""), ["web-agent-"], True),
-            (now, "", held(""), [], True),
-            (now, "ops", held("web"), [], False),
-            (now, "ops", held("ops", number=6), [], False),
+            (now, "ops", None, True),
+            (now, "ops", {"ticket": None}, True),
+            (now, "ops", held("ops"), True),
+            (now, "ops", held(""), True),
+            (now, "", held(""), True),
+            (now, "ops", held("web"), False),
+            (now, "", held("web"), False),
+            (now, "ops", held("ops", number=6), False),
             # Under another prefix: the entry must name this project.
-            (old, "ops", held("ops"), ["web-agent-"], True),
-            (web, "ops", held("ops"), ["web-agent-"], True),
-            (old, "ops", held("web"), [], False),
-            (old, "ops", held(""), [], False),
-            (old, "", held("web"), [], False),
-            (old, "ops", held("ops", repo="my-lib"), [], False),
-            (old, "ops", held("ops", number=6), [], False),
-            # No project on either side: the prefix is what is left.
-            (old, "", held(""), ["web-agent-"], True),
-            (web, "", held(""), ["web-agent-"], False),
-            # No ticket recorded: the log decides with no other project.
-            (old, "ops", None, [], True),
-            (old, "ops", {"ticket": None}, [], True),
-            (old, "", None, [], True),
-            (old, "ops", None, ["web-agent-"], False),
-            (old, "ops", {"ticket": None}, ["web-agent-"], False),
+            (old, "ops", held("ops"), True),
+            (web, "ops", held("ops"), True),
+            (old, "ops", held("web"), False),
+            (old, "ops", held(""), False),
+            (old, "", held("web"), False),
+            (old, "", held(""), False),
+            (old, "ops", None, False),
+            (old, "ops", {"ticket": None}, False),
+            (old, "", None, False),
+            (old, "ops", held("ops", repo="my-lib"), False),
+            (old, "ops", held("ops", number=6), False),
             # Another ticket's name is never ours.
-            ("ops-agent-lib-55", "ops", held("ops"), [], False),
-            ("ops-agent-my-5", "ops", held("ops"), [], False),
+            ("ops-agent-lib-55", "ops", held("ops"), False),
+            ("ops-agent-my-5", "ops", held("ops"), False),
+            ("side-agent-my-lib-5", "ops", None, False),
         ):
-            with self.subTest(unit=unit, project=project, entry=entry, others=others):
+            with self.subTest(unit=unit, project=project, entry=entry):
                 found = launch._is_own(
-                    unit,
-                    "lib",
-                    5,
-                    prefix="ops-agent-",
-                    project=project,
-                    entry=entry,
-                    others=others,
+                    unit, "lib", 5, prefix="ops-agent-", project=project, entry=entry
                 )
                 self.assertIs(found, own)
 
@@ -733,6 +744,52 @@ class EarlierPrefix(TreesCase):
         with mock.patch.object(units, "tree_table", table):
             self.assertEqual(self.stop(), (0, f"stopped {unit}\n", ""))
         self.assertEqual(self.system.stopped, [unit])
+
+    def test_admission_ignores_a_malformed_log_line_too(self):
+        unit = self.moved()
+        self.log(f"{unit}.service")
+        for verb in (self.start, self.resume):
+            with self.assertRaises(units.UnitExists):
+                verb()
+        self.system.finish(unit)
+
+        def table(names):
+            # One name the manager refuses fails the whole batched read.
+            if not all(units.well_formed(name) for name in names):
+                return None
+            return self.system.tree_table(names)
+
+        with mock.patch.object(units, "tree_table", table):
+            self.assertEqual(self.start(), "ops-agent-lib-5-r1")
+        self.assertTrue(self.ended(unit))
+
+    def loop_stop(self):
+        """The dispatch loop's own stop seam for lib, over the fake manager."""
+        self.enterContext(mock.patch.object(units, "default_run", self.system.run))
+        self.enterContext(mock.patch.object(drive, "production_stuck_project", return_value="ops"))
+        self.enterContext(mock.patch.object(drive, "_local_repo", return_value="lib"))
+        return drive.production_stopper(projects.load_all(), mapping={}, git=None)
+
+    def test_the_loop_keeps_a_stale_claim_while_a_disowned_unit_runs(self):
+        unit = self.start_from(self.side_root())
+        store = stored(os.path.join(self.tmp, "board.sqlite"), [("lib", 5, "open")])
+        self.addCleanup(store.close)
+        store.claim("lib", 5, "agent-1", "host-1", now=1.0)
+        stop = self.loop_stop()
+
+        def drop():
+            out = io.StringIO()
+            done = drive.drop_stale_claim(store, "lib", 5, stop_unit=stop, out=out, now=2.0)
+            return done, out.getvalue()
+
+        done, said = drop()
+        self.assertFalse(done)
+        self.assertIn(f"not stopped: {unit}", said)
+        self.assertIsNotNone(store.claim_of("lib", 5))
+        self.assertEqual(self.system.units[unit], "active")
+        self.system.finish(unit)
+        self.assertTrue(drop()[0])
+        self.assertIsNone(store.claim_of("lib", 5))
 
     def test_stop_names_what_it_stopped_when_the_next_read_fails(self):
         unit = self.moved()

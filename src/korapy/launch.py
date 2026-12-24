@@ -717,11 +717,12 @@ def _logged_from_leaves(leaves):
 
     The one log-aggregation behind `unproven` and `_logged_units`:
     both read the same proof-of-ownership set from already-fetched
-    leaves, so a future log-layout fix lands in one place.
+    leaves, so a future log-layout fix lands in one place. A line that
+    is no unit name is ignored: the manager could never answer for it.
     """
     logged = set()
     for session in leaves:
-        logged.update(units.started_units(session.path))
+        logged.update(filter(units.well_formed, units.started_units(session.path)))
     return logged
 
 
@@ -751,19 +752,16 @@ def _unit_alive(trees, unit):
     return ((trees or {}).get(unit) or {}).get("alive")
 
 
-def _is_own(unit, repo, number, *, prefix, project, entry, others):
+def _is_own(unit, repo, number, *, prefix, project, entry):
     """Whether a unit the ticket's session logs name is this target's to stop (pure).
 
     The logs prove korapy started it, but projects that share a
     repository name share the ticket's session dir. A registry `entry`
     for another ticket or another project makes the unit theirs under
     any prefix; else a unit under the current `prefix` is ours. Under
-    any other prefix the entry must record `project` (ours, "" when the
-    root is unregistered): one that records none is no proof for a
-    registered project. With no entry the log alone cannot tell projects
-    apart, so the unit is ours only when `others`, the other registered
-    projects' prefixes, is empty. A unit under one of `others` is theirs
-    when no project is recorded on either side.
+    any other prefix only an entry that records `project` (ours, ""
+    when the root is unregistered) proves it: with no entry, or one
+    that records no project, another root may have started the unit.
     """
     if not units.names_ticket(unit, repo, number):
         return False
@@ -773,11 +771,7 @@ def _is_own(unit, repo, number, *, prefix, project, entry, others):
         return False
     if (units.parse_unit(prefix, unit) or ())[:2] == (repo, number):
         return True
-    if held is None:
-        return not others
-    if recorded or project:
-        return recorded == project
-    return not any(units.parse_unit(other, unit) for other in others)
+    return bool(recorded)  # A different recorded project already returned False.
 
 
 def _live_logged(tgt, number, logged):
@@ -785,17 +779,14 @@ def _live_logged(tgt, number, logged):
 
     Liveness is the reading admission refuses with (`_unit_trees`), so
     `stop` finds every own unit a refusal names. Raises Unreachable
-    (exit 3) when the manager does not answer for one of them. A log line
-    that is no unit name is ignored: nothing could ever answer for it.
+    (exit 3) when the manager does not answer for one of them.
     """
-    logged = {unit for unit in logged if units.well_formed(unit)}
     registered = projects.load_all()
     trees = _unit_trees(tgt, logged, registered=registered)
     unread = sorted(unit for unit in logged if _unit_alive(trees, unit) is None)
     if unread:
         raise units.Unreachable(f"cannot read whether {', '.join(unread)} is live")
     ours = projects.for_root(tgt.root, registered)
-    others = [project.unit_prefix for project in registered if project is not ours]
     own, foreign = [], []
     for unit in sorted(logged):
         if not _unit_alive(trees, unit):
@@ -807,7 +798,6 @@ def _live_logged(tgt, number, logged):
             prefix=tgt.prefix,
             project=ours.name if ours is not None else "",
             entry=registry.entry(unit),
-            others=others,
         )
         (own if mine else foreign).append(unit)
     return own, foreign
@@ -1064,7 +1054,7 @@ def _close_previous(tgt, number, now_fn=None):
     roles = {}
     for session in _leaves(tgt, number):
         for unit in units.started_units(session.path):
-            if unit not in logged:
+            if units.well_formed(unit) and unit not in logged:
                 logged.append(unit)
                 roles[unit] = session.role
     if not logged:

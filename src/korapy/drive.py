@@ -9913,8 +9913,10 @@ def production_stopper(registered, *, mapping=None, git=None):
     """The stuck step's stop seam over `launch.stop` with production I/O.
 
     Resolves the owning project per ticket over the pass map, then
-    stops the ticket's logged live units. Every argument the stop path
-    needs is fixed here; tests inject a fake instead. `mapping` is the
+    stops the ticket's logged live units. Raises UnitsError when a live
+    unit of the ticket is left running (`launch.unproven`): the callers
+    read a return as "nothing runs any more" and drop the claim or start
+    a second worker. Every argument the stop path needs is fixed here; tests inject a fake instead. `mapping` is the
     pass's one per-project short-to-tracker map; with none, each stop
     resolves its own. `git` names the origin-lookup seam; None is the
     real runner.
@@ -9928,7 +9930,16 @@ def production_stopper(registered, *, mapping=None, git=None):
         entry = next(item for item in registered if item.name == name)
         local = _local_repo(entry.root, repo, git=runner)
         tgt = launch.target(entry.root, local)
-        return launch.stop(tgt, number, stop_fn=units.systemctl_stop)
+        stopped = launch.stop(tgt, number, stop_fn=units.systemctl_stop)
+        left = launch.unproven(
+            tgt, number, list_fn=lambda prefix: units.list_units(prefix, run=units.default_run)
+        )
+        if left:
+            raise units.UnitsError(
+                f"stopped {', '.join(stopped) or 'none'};"
+                f" live but not proven ours, not stopped: {', '.join(left)}"
+            )
+        return stopped
 
     return stop_unit
 

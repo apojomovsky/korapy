@@ -583,6 +583,41 @@ class RestartPassTest(unittest.TestCase):
         self.policies = os.path.join(self.tmp.name, "policies")
         os.makedirs(self.policies)
 
+    def test_a_live_unit_the_stop_leaves_running_is_never_restarted_over(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        blue = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.tmp.name)
+        stop, launcher = drive.production_stopper([blue], mapping={}, git=dead_git), FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(drive, "production_stuck_project", return_value="blue"),
+            mock.patch.object(drive, "_local_repo", return_value="app"),
+            mock.patch.object(drive.launch, "target", return_value="tgt"),
+            mock.patch.object(drive.launch, "stop", return_value=[]),
+            mock.patch.object(drive.launch, "unproven", return_value=["side-agent-app-7"]),
+        ):
+            code = stuck_pass(
+                store,
+                self.lock,
+                out,
+                err,
+                **wants(self.policies, ("app", 7)),
+                agent_states=live_holder(),
+                live_units=frozenset(),
+                stop_unit=stop,
+                restarter=launcher,
+                restarts_path=self.budget,
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("restart stop failed", out.getvalue())
+        self.assertIn("not stopped: side-agent-app-7", out.getvalue())
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(drive.load_restarts(self.budget).get("app#7", []), [])
+        found = store.claim_of("app", 7)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
     def test_a_gone_agent_with_a_dead_unit_restarts_reusing_its_agent_id(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -1547,6 +1582,7 @@ class StopPathAgreementTest(unittest.TestCase):
             stop = drive.production_stopper(self.registered, mapping=mapping, git=dead_git)
             with (
                 mock.patch.object(drive.launch, "target", return_value="tgt"),
+                mock.patch.object(drive.launch, "unproven", return_value=[]),
                 mock.patch.object(drive.launch, "stop", return_value=["u"]) as stop_fn,
             ):
                 self.assertEqual(stop(self.TRACKER, 7), ["u"])
@@ -1561,6 +1597,7 @@ class StopPathAgreementTest(unittest.TestCase):
 
         with (
             mock.patch.object(drive.launch, "target", side_effect=fake_target),
+            mock.patch.object(drive.launch, "unproven", return_value=[]),
             mock.patch.object(drive.launch, "stop", return_value=["u"]) as stop_fn,
         ):
             stop = drive.production_stopper(self.registered, mapping=self.pass_map(), git=dead_git)
@@ -1633,6 +1670,7 @@ class StopPathAgreementTest(unittest.TestCase):
                 side_effect=AssertionError("the stop path must use the injected seam"),
             ),
             mock.patch.object(drive.launch, "target", return_value="tgt"),
+            mock.patch.object(drive.launch, "unproven", return_value=[]),
             mock.patch.object(drive.launch, "stop", return_value=["u"]),
         ):
             self.assertEqual(stop(self.TRACKER, 7), ["u"])
