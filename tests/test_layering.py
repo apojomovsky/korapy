@@ -72,8 +72,6 @@ SEAMS = frozenset(
         "src/korapy/heavycli.py",
         # One subprocess seam per operation, tests inject.
         "src/korapy/heavy.py",
-        # Grandfathered function-level hub call.
-        "src/korapy/hubcli.py",
         # One seam for every hub network call.
         "src/korapy/hub.py",
         # run_in_lane takes run; tests inject fakes.
