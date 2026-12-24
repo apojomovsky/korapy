@@ -18,9 +18,9 @@ A launch or resume writes nothing into the ticket's session until its
 second admission has passed, under the same spawn lock as the start. A
 launch that loses the race leaves the live agent's session as it was.
 
-Stop ends only the ticket's live units its session log proves it started,
-whatever prefix their names carry.
-A live unit the log does not prove ours is left running and named (see
+Stop ends only the ticket's live units its session log proves it started;
+under an earlier prefix the registry entry must name this project too.
+A live unit not proven ours is left running and named (see
 `unproven`); the CLI exits 2 for it, and 1 when no unit of the ticket
 is live at all.
 """
