@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tempfile
 import unittest
 
@@ -494,8 +495,9 @@ class VerifyTest(unittest.TestCase):
 import io
 from contextlib import redirect_stdout, redirect_stderr
 
-from korapy import cli
+from korapy import addedlines, cli
 from tests.test_gitrun import CANNOT_RUN, NOT_NEWLINES, stub_git
+from tests.test_hooks import clean_env
 
 
 class RenderTest(unittest.TestCase):
@@ -589,6 +591,48 @@ class ProseGitTest(unittest.TestCase):
             with redirect_stdout(out):
                 code = cli.main(["prose", "--base", "main", "--verify"])
         self.assertEqual((code, out.getvalue()), (0, "prose lint clean\n"))
+
+    def test_every_file_diff_uses_the_shared_options(self):
+        calls = []
+
+        def answer(args):
+            calls.append(tuple(args))
+            if "--name-status" in args:
+                return b"R090\0b.py\0a.py\0"
+            return (128, b"", b"fatal: no such blob\n") if "main:b.py" in args else b""
+
+        with stub_git(answer), mock.patch.object(prose, "_read_lines", return_value=("x = 1",)):
+            prose.extract("main")
+        self.assertEqual(
+            calls[1:],
+            [
+                (*addedlines.DIFF_ARGV, "-U0", "main:b.py", "HEAD:a.py"),
+                (*addedlines.DIFF_ARGV, "-M", "-U0", "main...HEAD", "--", "b.py", "a.py"),
+            ],
+        )
+
+    def test_a_textconv_driver_hides_no_comment(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:
+
+            def git(*args):
+                proc = subprocess.run(["git", *args], cwd=tmp, capture_output=True, env=clean_env())
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            def commit():
+                git("add", "-A")
+                git("commit", "-q", "-m", "chore: x")
+
+            git("init", "-q", "-b", "main")
+            git("config", "diff.conv.textconv", "true")
+            with open(os.path.join(tmp, ".gitattributes"), "w") as handle:
+                handle.write("*.py diff=conv\n")
+            commit()
+            git("checkout", "-q", "-b", "work")
+            with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as handle:
+                handle.write("x = 1\n# a \u2014 b\n")
+            commit()
+            (found,) = prose.verify("main", cwd=tmp)
+        self.assertEqual((found.path, found.start), ("a.py", 2))
 
     def test_undecodable_output_is_still_linted(self):
         code, out, err = self.run_cli("--verify")

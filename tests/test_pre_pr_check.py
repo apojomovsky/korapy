@@ -176,6 +176,14 @@ class Tree(TicketWorktree):
                 self.assertEqual(code, 1)
                 self.assertIn("em-dash in an added line at g h:2: '++ ", err)
 
+    def test_a_textconv_driver_hides_no_em_dash(self):
+        self.run_git(self.tree, "config", "diff.conv.textconv", "true")
+        self.commit(self.tree, "docs: mark it", name=".gitattributes", text="*.md diff=conv\n")
+        self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertIn("em-dash in an added line at g.md:1: ", err)
+
     def test_a_diff_from_git_is_read_at_the_seam(self):
         real = check.gitrun.run
 

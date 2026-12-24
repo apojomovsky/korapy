@@ -12,8 +12,16 @@ from typing import NamedTuple, Optional
 from korapy import gitrun
 
 #: The start of every git call whose output `added_lines` reads. The options
-#: undo the user's config that would change the prefixes or colour the lines.
-DIFF_ARGV = ("diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
+#: undo the user's config that would hide, convert, colour or rename lines.
+DIFF_ARGV = (
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+)
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _ESCAPE = re.compile(rb"\\(?:([0-3][0-7]{2})|(.))")

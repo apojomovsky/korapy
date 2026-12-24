@@ -150,9 +150,19 @@ class PreCommit(Repo):
         self.assertEqual(r.returncode, 1)
         self.assertIn("pre-commit: a b.md:2: em-dash", r.stderr)
 
+    def test_a_textconv_driver_hides_no_staged_em_dash(self):
+        git(self.repo, "config", "diff.conv.textconv", "true", env=self.env)
+        self.stage(".gitattributes", "*.md diff=conv\n")
+        self.stage("a.md", "one " + "\u2014" + "\n")
+        r = self.commit_staged()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pre-commit: a.md:1: em-dash", r.stderr)
+
     def test_the_hook_diffs_with_the_shared_options(self):
         hook = (HOOKS / "pre-commit").read_text()
         self.assertIn(f"git {' '.join(addedlines.DIFF_ARGV)} --cached -U0 ", hook)
+        for option in ("--no-textconv", "--no-relative"):
+            self.assertIn(option, addedlines.DIFF_ARGV)
 
     def test_a_staged_foreign_email_is_refused(self):
         content = 'CONTACT = "USER_AT_HOST"\n'.replace("USER_AT_HOST", "jane@" + "private.example")

@@ -159,6 +159,22 @@ class RealGitTest(unittest.TestCase):
                 self.assertEqual(self.staged(), [("a.txt", 3, "++ x")])
             self.git("config", "--unset", key)
 
+    def test_a_textconv_driver_hides_nothing(self):
+        self.git("config", "diff.conv.textconv", "true")
+        self.write(".gitattributes", b"*.txt diff=conv\n")
+        self.commit()
+        self.write("a.txt", b"++ x\n")
+        self.assertEqual(self.staged(), [("a.txt", 1, "++ x")])
+
+    def test_a_subdirectory_with_relative_diffs_sees_the_whole_tree(self):
+        self.git("config", "diff.relative", "true")
+        self.write("a.txt", b"++ x\n")
+        self.git("add", "-A")
+        os.mkdir(os.path.join(self.repo, "sub"))
+        args = [*addedlines.DIFF_ARGV, "--cached"]
+        proc = gitrun.run(args, os.path.join(self.repo, "sub"))
+        self.assertEqual(rows(proc.stdout), [("a.txt", 1, "++ x")])
+
     def test_changes_without_added_lines_do_not_disturb_the_next_file(self):
         self.write("bin", b"\x00one\n")
         self.write("gone", b"-- x\n++ x\n")
