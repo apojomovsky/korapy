@@ -346,7 +346,7 @@ _OPEN_HANDLE = re.compile(r"unclosed|Implicitly cleaning up <_TemporaryFileWrapp
 
 def _open_fds():
     """The descriptors this process holds open."""
-    return set(os.listdir("/proc/self/fd"))
+    return set(os.listdir("/dev/fd"))
 
 
 def _run_closing(real_run, case, result):
@@ -357,8 +357,12 @@ def _run_closing(real_run, case, result):
     warnings are recorded, and the handles are freed before the next test
     starts: the attributes the test set on its case go, then the collector
     takes the cycles. It runs only when a new descriptor is open, because a
-    collection after every test slows the suite. Named temp files
-    warn on Python 3.12 and later, databases on 3.13 and later.
+    collection after every test slows the suite.
+
+    Limits: databases warn from Python 3.13; named temp files warn on 3.14,
+    not on 3.13 and older. A handle that outlives its test, in a module global
+    or a running thread, fails the later test in which it is freed. A cycle
+    whose handle reuses the number of a descriptor the test closed is missed.
     """
     global _frozen
     if not _frozen:
@@ -392,7 +396,11 @@ def _run_closing(real_run, case, result):
         try:
             raise AssertionError(f"the test left {len(leaks)} handle(s) open:\n{shown}")
         except AssertionError:
+            # The case has stopped, so a buffering result has already put the
+            # real stdout back and would fail reading its buffer.
+            buffered, outcome.buffer = outcome.buffer, False
             outcome.addFailure(case, sys.exc_info())
+            outcome.buffer = buffered
     return returned
 
 

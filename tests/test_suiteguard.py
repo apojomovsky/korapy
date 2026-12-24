@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 
 from tests import suiteguard
 
@@ -217,7 +218,7 @@ class LeakTest(unittest.TestCase):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-guard-"))
         self.path = os.path.join(self.tmp, "handle")
 
-    def failures_of(self, body):
+    def failures_of(self, body, buffer=False):
         """The `(test id, message)` failures of one inner test running `body`."""
 
         class Inner(unittest.TestCase):
@@ -225,12 +226,13 @@ class LeakTest(unittest.TestCase):
                 body(self)
 
         result = unittest.TestResult()
+        result.buffer = buffer
         Inner("test_inner").run(result)
         self.assertEqual(result.errors, [])
         return [(case.id(), text) for case, text in result.failures]
 
-    def assert_leak(self, body, what):
-        failures = self.failures_of(body)
+    def assert_leak(self, body, what, buffer=False):
+        failures = self.failures_of(body, buffer)
         self.assertEqual(len(failures), 1)
         name, text = failures[0]
         self.assertTrue(name.endswith("Inner.test_inner"), name)
@@ -255,7 +257,30 @@ class LeakTest(unittest.TestCase):
 
         self.assert_leak(body, "unclosed file")
 
-    @unittest.skipIf(sys.version_info < (3, 12), "tempfile warns from Python 3.12")
+    def test_a_leak_under_buffered_output_fails_the_test(self):
+        def body(case):
+            open(self.path, "w", encoding="utf-8")
+
+        self.assert_leak(body, "unclosed file", buffer=True)
+
+    def test_a_leak_counts_when_the_runner_ignores_warnings(self):
+        def body(case):
+            open(self.path, "w", encoding="utf-8")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assert_leak(body, "unclosed file")
+
+    def test_other_warnings_still_reach_the_runner(self):
+        def body(case):
+            warnings.warn("not a leak", UserWarning, stacklevel=1)
+
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            self.assertEqual(self.failures_of(body), [])
+        self.assertEqual([str(entry.message) for entry in seen], ["not a leak"])
+
+    @unittest.skipIf(sys.version_info < (3, 14), "tempfile does not warn on 3.13 and older")
     def test_a_dropped_temp_file_fails_the_test(self):
         def body(case):
             tempfile.NamedTemporaryFile(dir=self.tmp)

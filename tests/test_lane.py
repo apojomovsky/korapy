@@ -409,6 +409,17 @@ class LaneDirModes(unittest.TestCase):
             with self.subTest(part=part):
                 self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
 
+    def test_live_flock_refuses_a_second_holder_until_release(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-lane-flock-") as tmp:
+            path = os.path.join(tmp, "slot.lock")
+            first = lane.live_flock(path)
+            self.assertIsNotNone(first)
+            self.assertIsNone(lane.live_flock(path))
+            lane.live_release(first)
+            again = lane.live_flock(path)
+            self.assertIsNotNone(again)
+            lane.live_release(again)
+
     def test_live_flock_closes_the_handle_when_locking_fails(self):
         # The suite guard fails this test when the file stays open.
         with tempfile.TemporaryDirectory(prefix="korapy-lane-flock-") as tmp:
