@@ -5382,6 +5382,21 @@ def load_lane_readiness(resolved, registry_rows, *, env=None, now=None):
     )
 
 
+def load_registry_rows(prefix, registry_cfg):
+    """`(rows, error)`: the registry entries with their liveness.
+
+    Judged with the unit trees (`registry.host_trees`), the reading the
+    dashboard and the cap count use, so an agent busy past
+    `registry.stale_s` reads live here too. An unreadable registry is
+    `((), error)`, never a traceback.
+    """
+    try:
+        rows = registry.visible(time.time(), cfg=registry_cfg, trees=registry.host_trees(prefix))
+    except (paths.PathError, settings.SettingsError, registry.RegistryError) as err:
+        return (), str(err)
+    return rows, None
+
+
 def production_env() -> Env:
     """The live environment. Only the CLI calls this; tests never call this.
 
@@ -5423,12 +5438,7 @@ def production_env() -> Env:
         user = getpass.getuser()
     except (OSError, KeyError):
         user = "unknown"
-    try:
-        registry_rows = registry.visible(time.time(), cfg=registry_cfg)
-        registry_error = None
-    except (paths.PathError, settings.SettingsError, registry.RegistryError) as err:
-        registry_rows = ()
-        registry_error = str(err)
+    registry_rows, registry_error = load_registry_rows(prefix, registry_cfg)
     dep_results, deps_error = load_dep_results()
     prompts_invalid, prompts_stale, prompts_error = load_prompts_state()
     disk_pressure = load_disk_pressure(resolved)

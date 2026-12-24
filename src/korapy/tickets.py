@@ -469,6 +469,7 @@ def gather(
     record_lists=None,
     sessions_root=None,
     live_workers=None,
+    registry_view=None,
 ):
     """The `build_section` inputs from the host's local readers.
 
@@ -486,7 +487,10 @@ def gather(
     worker agent (None reads it from the host registry through
     `live_worker_tickets`, so a stored claim with no live worker
     never reads as work in progress; an unreadable registry reads no
-    live workers, never fatal). `drive_view` is the collected drive
+    live workers, never fatal). `registry_view` is the
+    `registry.visible` rows that set derives from: the snapshot passes
+    its own, so a ticket and its agent row never disagree on who is
+    live (None reads them here, with the same unit trees). `drive_view` is the collected drive
     section (an unreadable drive reads no waits, never an error). A
     tracker repo two projects drive reads as the first project by
     name, so the section never double-counts it. Raises the store,
@@ -507,6 +511,7 @@ def gather(
                 record_lists=record_lists,
                 sessions_root=sessions_root,
                 live_workers=live_workers,
+                registry_view=registry_view,
             )
     rows = store.poll_snapshot()
     issues = [row for row in rows if getattr(row, "kind", "issue") == "issue"]
@@ -577,7 +582,9 @@ def gather(
         try:
             from korapy import registry
 
-            seen = registry.visible(now, registry.config())
+            seen = registry_view
+            if seen is None:
+                seen = registry.visible(now, registry.config(), trees=registry.host_trees())
         except Exception:  # noqa: BLE001 - an unreadable registry reads no live workers
             live_workers = set()
         else:

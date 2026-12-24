@@ -643,7 +643,7 @@ def _production_agents(setup, repo, number, trackers, local):
     want = {repo, local, *trackers}
     moment = time.time()
     rows = []
-    for entry, state in registry.visible(moment):
+    for entry, state in registry.visible(moment, trees=registry.host_trees()):
         held = registry.ticket_of(entry)
         if held is None:
             continue

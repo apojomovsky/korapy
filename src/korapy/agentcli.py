@@ -59,7 +59,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
             entry = registry.done(args.agent_id, outcome=args.outcome, pr=args.pr)
             print(f"{entry['id']} done ({entry['outcome']})")
             return OK
-        rows = registry.visible(time.time(), cfg=registry.config())
+        rows = registry.visible(time.time(), cfg=registry.config(), trees=registry.host_trees())
     except (registry.RegistryError, settings.SettingsError) as err:
         _err(str(err))
         return USAGE

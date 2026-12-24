@@ -2568,38 +2568,30 @@ class DefaultUnitTrees(unittest.TestCase):
     UNIT = "korapy-agent-lib-5"
 
     def test_unit_ids_under_known_prefixes_are_read(self):
-        from korapy import snapshot as snap
-
         entries = [{"id": self.UNIT, "host": HOST}]
         with mock.patch("korapy.units.tree_table", return_value="TABLE") as table:
-            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), "TABLE")
+            self.assertEqual(registry.default_unit_trees(entries, ["korapy-agent-"], HOST), "TABLE")
         table.assert_called_once_with([self.UNIT])
 
     def test_foreign_and_other_host_ids_are_never_read(self):
-        from korapy import snapshot as snap
-
         entries = [
             {"id": "codex-abc", "host": HOST},
             {"id": self.UNIT, "host": "host-2"},
         ]
         with mock.patch("korapy.units.tree_table", return_value={}) as table:
-            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+            self.assertEqual(registry.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
         table.assert_called_once_with([])
 
     def test_hostless_ids_are_never_read(self):
-        from korapy import snapshot as snap
-
         entries = [{"id": self.UNIT}]
         with mock.patch("korapy.units.tree_table", return_value={}) as table:
-            self.assertEqual(snap.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
+            self.assertEqual(registry.default_unit_trees(entries, ["korapy-agent-"], HOST), {})
         table.assert_called_once_with([])
 
     def test_an_unreadable_table_reads_as_no_table(self):
-        from korapy import snapshot as snap
-
         entries = [{"id": self.UNIT, "host": HOST}]
         with mock.patch("korapy.units.tree_table", side_effect=OSError("no bus")):
-            self.assertIsNone(snap.default_unit_trees(entries, ["korapy-agent-"], HOST))
+            self.assertIsNone(registry.default_unit_trees(entries, ["korapy-agent-"], HOST))
 
     def test_collect_kwargs_forwards_the_table_to_visible(self):
         seen = {}

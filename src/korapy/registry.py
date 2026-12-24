@@ -20,7 +20,11 @@ child younger than the heartbeat, or tree CPU time advanced since a
 recent previous sample (the ``unit_cpu_s``/``unit_cpu_at`` watermark the
 snapshot stamps after each read, within ``registry.stale_s``):
 lifetime CPU alone never counts, and neither does a sample older than
-the stale window.
+the stale window. ``host_trees`` is the one reading of those trees: the
+dashboard snapshot, the cap count, ``korapy doctor``, ``korapy agent
+list`` and ``korapy why`` all pass its answer to ``visible``, so they
+agree on who is live. When the unit manager cannot be read, it answers
+None and the heartbeat alone decides.
 
 A ticket is plain data (``project``, ``repo``, ``number``), never a
 tracker's reference syntax. Cap accounting: a live agent on this host
@@ -695,6 +699,63 @@ def done(agent_id, *, outcome="ok", pr=None, now=None, path=None):
     return _update(agent_id, path, change)
 
 
+def default_unit_trees(entries, prefixes, host):
+    """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
+
+    `units.tree_table` is the seam (tests inject fakes at that name):
+    entries are the registry entries as `load_all` returns. An entry
+    without a recorded host is never queried: the judge (`status`)
+    treats a hostless entry as foreign, so querying it would only spend
+    a manager read on a table the judge ignores. None when the manager
+    cannot be asked, so the caller reads heartbeat-only liveness, never
+    worse; {} when no entry names a unit, without touching the manager
+    at all.
+    """
+    from korapy import units
+
+    try:
+        ids = [
+            entry.get("id")
+            for entry in entries or ()
+            if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
+        ]
+        wanted = units.agent_units(ids, prefixes or ())
+        return units.tree_table(sorted(wanted))
+    except Exception:  # noqa: BLE001 - an unreadable table reads as no table
+        return None
+
+
+def host_trees(own_prefix=None, *, registered=None, entries=None, host=None):
+    """This host's unit trees for `visible` and `counted_tickets`, or None.
+
+    The one liveness reading every judge of a live agent goes through,
+    so the cap, the doctor, the agent list and the dashboard agree.
+    Units are the ids under a registered project's prefix or
+    `own_prefix` (None reads `agents.unit_prefix` from the settings).
+    `registered` and `entries` reuse a listing the caller already
+    holds; None loads it here, and an unreadable project registry
+    leaves the own prefix alone. Never raises: whatever cannot be read
+    answers None, and the caller falls back to the heartbeat, never to
+    live and never to dead.
+    """
+    from korapy import projects
+
+    try:
+        if own_prefix is None:
+            own_prefix = settings.load()["agents.unit_prefix"]
+        if registered is None:
+            try:
+                registered = projects.load_all()
+            except projects.ProjectsError:
+                registered = ()
+        prefixes = {project.unit_prefix for project in registered} | {own_prefix}
+        return default_unit_trees(
+            load_all() if entries is None else entries, prefixes, host or socket.gethostname()
+        )
+    except Exception:  # noqa: BLE001 - without trees liveness reads heartbeat-only
+        return None
+
+
 def visible(now, cfg=None, path=None, alive=pid_alive, host=None, trees=None):
     """``[(entry, status)]`` for entries that are not gone.
 
@@ -713,12 +774,14 @@ def visible(now, cfg=None, path=None, alive=pid_alive, host=None, trees=None):
     return out
 
 
-def counted_tickets(now=None, cfg=None, path=None, alive=pid_alive, host=None):
+def counted_tickets(now=None, cfg=None, path=None, alive=pid_alive, host=None, trees=None):
     """``{(repo, number)}`` of live registered workers that count toward the cap.
 
     Only a live entry holding a ticket counts: stale, finished and gone
     ones free the slot, and agents without a ticket never take one. Only
-    this host's entries count: the cap is a host's.
+    this host's entries count: the cap is a host's. ``trees`` is the
+    `host_trees` reading: a unit busy past ``stale_s`` keeps its slot
+    and a dead one frees it at once; None reads the heartbeat alone.
     """
     host = host or socket.gethostname()
     cfg = cfg or config()
@@ -726,7 +789,7 @@ def counted_tickets(now=None, cfg=None, path=None, alive=pid_alive, host=None):
         return set()
     moment = time.time() if now is None else now
     out = set()
-    for entry, state in visible(moment, cfg, path, alive, host):
+    for entry, state in visible(moment, cfg, path, alive, host, trees):
         held = ticket_of(entry)
         if state == LIVE and held and entry.get("host") == host:
             out.add(held)
