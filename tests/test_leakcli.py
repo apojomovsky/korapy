@@ -343,6 +343,17 @@ class GitFailureTest(unittest.TestCase):
                     result = self.run_cli(*flags, failing=read, failure=failure)
                     self.check_refusal(result, f"{doing}: git: not found")
 
+    def test_a_silent_git_failure_still_names_a_reason(self):
+        for status, reason in (
+            (3, "git exited with status 3"),
+            (-9, "git was killed by signal 9"),
+        ):
+            failure = subprocess.CompletedProcess(["git"], status, "", "")
+            for read, doing in self.READS:
+                with self.subTest(read=read, status=status):
+                    result = self.run_cli(failing=read, failure=failure)
+                    self.check_refusal(result, f"{doing}: {reason}\n")
+
     def test_a_clean_range_is_exit_0(self):
         self.assertEqual(self.run_cli(), (0, "", ""))
 

@@ -39,7 +39,10 @@ def _read_git(git, args, cwd, failing):
         reason = getattr(err, "strerror", None) or str(err)
         raise CollectError(f"{failing}: cannot run git: {reason}") from None
     if proc.returncode != 0:
-        raise CollectError(f"{failing}: {(proc.stderr or '').strip()}")
+        reason = (proc.stderr or "").strip()
+        if not reason and proc.returncode < 0:
+            reason = f"git was killed by signal {-proc.returncode}"
+        raise CollectError(f"{failing}: {reason or f'git exited with status {proc.returncode}'}")
     return proc.stdout
 
 
@@ -254,7 +257,8 @@ def add_parser(sub) -> None:
         help="scan messages, branch, body and added diff lines for private terms",
         description="Scan <base>..HEAD (commit messages, added diff lines), "
         "the current branch name, and a PR body file when given, against "
-        "the ops root's private terms. Exit 1 names each finding. Finding "
+        "the ops root's private terms. Exit 1 names each finding; "
+        "exit 4 means the range cannot be read. Finding "
         "lines name the matched term, so keep this output on the ops side: "
         "never paste it into the shared side.",
     )
