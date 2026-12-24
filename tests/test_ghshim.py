@@ -1979,6 +1979,7 @@ class RoleConstantsAgreeTest(unittest.TestCase):
         self.assertEqual(ghshim.REVIEWER_ROLE, reviewrecord.REVIEWER_ROLE)
         self.assertIn(ghshim.REVIEWER_ROLE, prompts.ROLES)
         self.assertEqual(ghshim.DEFAULT_ROLE, prompts.DEFAULT_ROLE)
+        self.assertIn(prompts.WORKER_ROLE, ghshim.AGENT_ROLES)
         self.assertEqual(set(ghshim.AGENT_ROLES), set(prompts.ROLES))
 
     def test_allow_table_keeps_the_flows_agents_need(self):

@@ -25,13 +25,22 @@ from typing import NamedTuple
 
 from korapy import paths, settings
 
+#: The role that writes a ticket's change, as launches record it and every
+#: reader compares it. This is the one owner of the spelling, as
+#: `reviewrecord.REVIEWER_ROLE` is for the reviewer: a reader asking "is
+#: this a worker?" uses this name, never its own literal and never
+#: `DEFAULT_ROLE`.
+WORKER_ROLE = "worker"
+
 #: The roles with a built-in template. Anything else is a PromptsError.
-ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
+ROLES = (WORKER_ROLE, "reviewer", "triage", "research", "coordinator")
 
 #: The role a launch without `--role` runs as, and the role resume and
 #: tail assume unless told otherwise. One name, one place: session
-#: resolution, launch allocation and the CLI default all read this.
-DEFAULT_ROLE = "worker"
+#: resolution, launch allocation and the CLI default all read this. It
+#: answers "which role when none is named?"; that this is the worker is
+#: a choice, so the two names stay apart even while the values agree.
+DEFAULT_ROLE = WORKER_ROLE
 
 #: The only placeholders a template may use.
 ALLOWED = frozenset(
