@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
 WORDS_RS = ROOT / "tui" / "src" / "words.rs"
+AGENTS_VIEW_RS = ROOT / "tui" / "src" / "agents_view.rs"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 #: Boxed-ledger lines start with one of these; title, verdict, chip,
@@ -395,6 +396,89 @@ class LedgerDocContent(unittest.TestCase):
         self.assertIn("merged", joined)
         self.assertIn("starts today", joined)
         self.assertIn("in review", joined)
+
+    def test_the_starts_count_reads_as_the_formatter_prints_it(self):
+        """#1865: prose and mockup spell the count the way `starts_line` does.
+
+        The wording comes from the `starts_line` format string in
+        `tui/src/words.rs`, so a reword there fails here until the
+        doc follows, and a slash form cannot come back.
+        """
+        source = WORDS_RS.read_text(encoding="utf-8")
+        match = re.search(
+            r'pub fn starts_line\([^)]*\) -> String \{\s*format!\("([^"]+)"\)', source
+        )
+        self.assertIsNotNone(match)
+        assert match is not None
+        wording = match.group(1)
+        self.assertIn(f"`{wording.format(today='N', max='M')}`", self.flat)
+        self.assertIn(wording.format(today="4", max="50"), self.text)
+        self.assertNotRegex(self.flat, r"\w+/\w+ starts today")
+
+    def test_the_agents_header_names_its_one_counting_exception(self):
+        """#1913: the counts-nothing claim carries its backstop.
+
+        `header_line` is the source: without a server tally it counts
+        the rows the server marks running-long. The doc claim must
+        speak of that one line and carry the exception, whatever the
+        exact words; an absolute claim would send a client author
+        past the fallback.
+        """
+        source = AGENTS_VIEW_RS.read_text(encoding="utf-8")
+        start = source.index("pub fn header_line(")
+        body = " ".join(source[start : source.index("\n}\n", start)].split())
+        self.assertRegex(
+            body,
+            r"match summary_longs\(snapshot\) \{[^}]*None => build_lines\(snapshot\)"
+            r"[^}]*is_running_long\(line\)[^}]*\.count\(\)",
+        )
+        start = self.text.index("### 1.3 The Agents screen")
+        header = " ".join(self.text[start : self.text.index("- **Columns.**", start)].split())
+        claim = r"[^.:;]*\bcounts? nothing\b[^.:;]*"
+        claims = re.findall(claim, header)
+        self.assertTrue(claims, "the header section makes no counts-nothing claim")
+        self.assertEqual(len(re.findall(claim, self.flat)), len(claims))
+        for sentence in claims:
+            with self.subTest(claim=sentence):
+                self.assertRegex(sentence, r"\bline\b")
+                self.assertRegex(
+                    sentence,
+                    r"nothing\b.*\b(?:except|but|besides|apart from|other than)\b.*\brunning-long\b",
+                )
+        self.assertRegex(header, r"without the tally[^.:;]*\bcount[^.:;]*\brunning-long\b")
+
+    def test_the_agent_view_footer_reads_the_same_in_bullet_and_sketches(self):
+        """#2247: the footer bullet and both sketches draw one bar."""
+        section = self.text[self.text.index("### 1.2 ") : self.text.index("### 1.3 ")]
+        match = re.search(r"- \*\*Footer\.\*\*[^`]*`([^`]+)`", section)
+        self.assertIsNotNone(match)
+        assert match is not None
+        footer = match.group(1)
+        self.assertTrue(footer.startswith("q back  Esc home  "), footer)
+        sketches = [
+            lines for _info, lines in fenced_blocks(section) if lines[0].startswith("Agent ")
+        ]
+        self.assertEqual([display_width(lines[-1]) for lines in sketches], [80, 120])
+        for lines in sketches:
+            self.assertEqual(lines[-1].rstrip(), footer)
+
+    def test_the_frame_test_states_use_no_banned_word(self):
+        """#2247: the state list names no word the screen bans.
+
+        The banned words come from `BANNED` in `tui/src/words.rs`,
+        and the section 2.5 ban list must name the same ones.
+        """
+        source = WORDS_RS.read_text(encoding="utf-8")
+        table = re.search(r"pub const BANNED: [^=]*= \[(.*?)\];", source, re.DOTALL)
+        ban = re.search(r"Ban on screen: (.*?)\. ", self.flat)
+        states = re.search(r"the five state sentences \(([^)]*)\)", self.flat)
+        assert table is not None and ban is not None and states is not None
+        banned = re.findall(r'"([^"]+)"', table.group(1))
+        self.assertTrue(banned)
+        self.assertEqual(re.findall(r"`([^`]+)`", ban.group(1)), banned)
+        names = states.group(1).split(", ")
+        self.assertEqual(len(names), 5)
+        self.assertEqual([name for name in names if name in banned], [])
 
     def assert_down_state_shape(self, text):
         """The down-state pin the down-state tests share.
