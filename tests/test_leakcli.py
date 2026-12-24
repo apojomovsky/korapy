@@ -566,6 +566,7 @@ class BehindTest(TermRepo):
         self.git("checkout", "-q", "master")
         self.git("rm", "-q", "example-term/a.txt")
         self.land("b.txt", b"one\n")
+        self.commit_empty("remove example-term")
         self.git("checkout", "-q", "feature")
 
     def test_what_the_base_removed_later_is_clean(self):
