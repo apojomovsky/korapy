@@ -89,7 +89,13 @@ class ScanTest(unittest.TestCase):
                 self.assertEqual(len(leakguard.scan("Andrew cafes \\u0301", rule)), 1)
 
     def test_a_pattern_with_a_mark_apart_from_its_letter_matches_either_form(self):
-        for text in ("caf(?:e)\u0301", r"cafe[\u0300-\u036f]", "cafe[\u0301]|\u00fc"):
+        for text in (
+            "caf(?:e)\u0301",
+            r"cafe[\u0300-\u036f]",
+            "cafe[\u0301]|\u00fc",
+            r"cafe\N{COMBINING ACUTE ACCENT}",
+            r"caf\351|e\u0301y",
+        ):
             rule = terms(leakguard.Term("pattern", text, "korapy.toml"))
             for line in ("caf\u00e9", "cafe\u0301"):
                 with self.subTest(rule=ascii(text), line=ascii(line)):
