@@ -353,9 +353,7 @@ class MaxTimeTest(OpsCase):
         self.assertEqual(self.entry(unit)["max_time_s"], 30 * 60)
         self.system.finish(unit)
         self.retime('max_time = "30m"', 'max_time = "4h"')
-        closed = launch._close_previous(
-            self.target("lib"), 5, self.system.list_fn, now_fn=lambda: time.time() + 31 * 60
-        )
+        closed = launch._close_previous(self.target("lib"), 5, now_fn=lambda: time.time() + 31 * 60)
         self.assertEqual(closed, [unit])
         self.assertEqual(self.entry(unit)["outcome"], "timed-out")
 
@@ -365,9 +363,7 @@ class MaxTimeTest(OpsCase):
         self.assertEqual(self.entry(unit)["max_time_s"], 4 * 3600)
         self.system.finish(unit)
         self.retime('max_time = "4h"', 'max_time = "30m"')
-        closed = launch._close_previous(
-            self.target("lib"), 5, self.system.list_fn, now_fn=lambda: time.time() + 3600
-        )
+        closed = launch._close_previous(self.target("lib"), 5, now_fn=lambda: time.time() + 3600)
         self.assertEqual(closed, [unit])
         self.assertEqual(self.entry(unit)["outcome"], "ok")
 
@@ -411,7 +407,7 @@ class MaxTimeTest(OpsCase):
     def test_close_previous_marks_a_fresh_dead_unit_ok(self):
         unit, _ = self.start()
         self.system.finish(unit)
-        closed = launch._close_previous(self.target("lib"), 5, self.system.list_fn)
+        closed = launch._close_previous(self.target("lib"), 5)
         self.assertEqual(closed, [unit])
         self.assertEqual(self.entry(unit)["outcome"], "ok")
 
@@ -419,7 +415,7 @@ class MaxTimeTest(OpsCase):
         unit, _ = self.start()
         self.system.finish(unit)
         closed = launch._close_previous(
-            self.target("lib"), 5, self.system.list_fn, now_fn=lambda: time.time() + 4 * 3600
+            self.target("lib"), 5, now_fn=lambda: time.time() + 4 * 3600
         )
         self.assertEqual(closed, [unit])
         self.assertEqual(self.entry(unit)["outcome"], "timed-out")
@@ -3437,14 +3433,18 @@ class WorktreeHolderTest(OpsCase):
         self.assertIn("other-launcher-lib-5", str(caught.exception))
         self.assertEqual(len(self.system.started), started)
 
-    def test_resume_allowed_when_the_holder_is_the_ticket_own_live_unit(self):
+    def test_the_ticket_own_live_unit_is_refused_by_admission_not_the_holder_gate(self):
         unit, workdir = self.start()
         registry.done(unit)
         self.assertEqual(self.system.workdirs.get(unit), workdir)
         self.assertEqual(units.live_holder(workdir, run=self.system.run), unit)
-        blind = lambda prefix: []
-        resumed, _ = self.resume(list_fn=blind)
-        self.assertEqual(resumed, "korapy-agent-lib-5-r1")
+        held = launch._foreign_holder(self.target("lib"), 5, workdir, run=self.system.run)
+        self.assertIsNone(held)
+        started = len(self.system.started)
+        with self.assertRaises(units.UnitExists) as caught:
+            self.resume(list_fn=lambda prefix: [])
+        self.assertIn("already has a live agent", str(caught.exception))
+        self.assertEqual(len(self.system.started), started)
 
     def test_resume_allowed_when_the_holder_is_inactive(self):
         unit, _ = self.start()

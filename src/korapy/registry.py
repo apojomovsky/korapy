@@ -699,8 +699,12 @@ def done(agent_id, *, outcome="ok", pr=None, now=None, path=None):
     return _update(agent_id, path, change)
 
 
-def default_unit_trees(entries, prefixes, host):
+def default_unit_trees(entries, prefixes, host, logged=()):
     """`{unit: tree_table reading}` for the same-host unit ids in `entries`.
+
+    `logged` are unit names a session log proves korapy started: they
+    are read too, whatever prefix they carry and whether or not an
+    entry names them.
 
     `units.tree_table` is the seam (tests inject fakes at that name):
     entries are the registry entries as `load_all` returns. An entry
@@ -720,12 +724,12 @@ def default_unit_trees(entries, prefixes, host):
             if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
         ]
         wanted = units.agent_units(ids, prefixes or ())
-        return units.tree_table(sorted(wanted))
+        return units.tree_table(sorted({*wanted, *logged}))
     except Exception:  # noqa: BLE001 - an unreadable table reads as no table
         return None
 
 
-def host_trees(own_prefix=None, *, registered=None, entries=None, host=None):
+def host_trees(own_prefix=None, *, registered=None, entries=None, host=None, logged=()):
     """This host's unit trees for `visible` and `counted_tickets`, or None.
 
     The one liveness reading every judge of a live agent goes through,
@@ -735,9 +739,11 @@ def host_trees(own_prefix=None, *, registered=None, entries=None, host=None):
     from the ops root above the working directory, else the host).
     `registered` and `entries` reuse a listing the caller already
     holds; None loads it here, and an unreadable project registry
-    leaves the own prefix alone. Never raises: whatever cannot be read
-    answers None, and the caller falls back to the heartbeat, never to
-    live and never to dead.
+    leaves the own prefix alone. `logged` names units a ticket's session
+    logs prove it started, read whatever their prefix: a project can
+    change its prefix while an agent runs. Never raises: whatever cannot
+    be read answers None, and the caller falls back to the heartbeat,
+    never to live and never to dead.
     """
     from korapy import projects
 
@@ -751,7 +757,10 @@ def host_trees(own_prefix=None, *, registered=None, entries=None, host=None):
                 registered = ()
         prefixes = {project.unit_prefix for project in registered} | {own_prefix}
         return default_unit_trees(
-            load_all() if entries is None else entries, prefixes, host or socket.gethostname()
+            load_all() if entries is None else entries,
+            prefixes,
+            host or socket.gethostname(),
+            logged,
         )
     except Exception:  # noqa: BLE001 - without trees liveness reads heartbeat-only
         return None

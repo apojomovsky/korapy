@@ -282,6 +282,163 @@ class HostTrees(TreesCase):
             self.assertIsNone(registry.host_trees())
 
 
+class EarlierPrefix(TreesCase):
+    """Ticket 2438: a prefix change never hides a ticket's running unit.
+
+    The project's first agent starts under one prefix, then the project
+    registers `ops-agent-`. The listing answers one prefix at a time, as
+    the manager does, so only the ticket's own session logs name the
+    earlier unit.
+    """
+
+    #: Registered before the change and named by no setting afterwards.
+    OLD = "old-agent-"
+
+    def register(self, prefix, name="ops", root=None):
+        path = os.path.join(projects.projects_dir(), f"{name}.toml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                f'name = "{name}"\nunit_prefix = "{prefix}"\n'
+                f'root = "{root or self.root}"\nceiling = 3\n'
+            )
+
+    def seams(self):
+        return {
+            "list_fn": self.listed,
+            "run": self.system.run,
+            "usage": roomy,
+            "host_ledger_fn": self.system.host_ledger_fn,
+        }
+
+    def start(self, number=5, repo="lib"):
+        """Launch and leave a resumable session behind."""
+        unit, _workdir, _note = launch.launch(
+            self.target(repo), number, "do the thing", title="feat: add the thing", **self.seams()
+        )
+        with open(os.path.join(self.leaf(repo, number), "chat.jsonl"), "w", encoding="utf-8"):
+            pass
+        return unit
+
+    def resume(self, number=5):
+        unit, _workdir, _note = launch.resume(
+            self.target(),
+            number,
+            "keep going",
+            hold_reason_fn=lambda tgt, number: None,
+            **self.seams(),
+        )
+        return unit
+
+    def moved(self, old=OLD):
+        """The earlier unit of lib#5, once the project has moved to `ops-agent-`."""
+        self.register(old)
+        unit = self.start()
+        self.register("ops-agent-")
+        self.assertEqual(self.target().prefix, "ops-agent-")
+        return unit
+
+    def silence(self, unit, age):
+        """The agent's last heartbeat was `age` seconds ago."""
+        registry.heartbeat(unit, now=time.time() - age)
+
+    def ended(self, unit):
+        found = registry.entry(unit)
+        assert found is not None
+        return found["ended_at"] is not None
+
+    def live_units(self):
+        return sorted(
+            unit
+            for unit, state in self.system.units.items()
+            if state in units.LIVE_STATES and "agent-" in unit
+        )
+
+    def assert_refused(self, *running):
+        for verb in (self.start, self.resume):
+            with self.subTest(verb=verb.__name__):
+                with self.assertRaises(units.UnitExists) as caught:
+                    verb()
+                self.assertEqual(caught.exception.exit_code, 2)
+                self.assertEqual(self.live_units(), sorted(running))
+                self.assertEqual([self.ended(unit) for unit in running], [False] * len(running))
+        return str(caught.exception)
+
+    def test_a_running_unit_under_an_earlier_prefix_refuses_the_ticket(self):
+        for old in (self.OLD, PREFIX):
+            with self.subTest(old=old):
+                unit = self.moved(old)
+                self.assertIn(unit, self.assert_refused(unit))
+                self.system.finish(unit)
+                registry.done(unit)
+
+    def test_a_silent_running_unit_refuses_the_ticket_too(self):
+        # Idle past stale_s, then past gone_s: the registry no longer
+        # counts it, the manager still says it runs.
+        unit = self.moved()
+        for age in (900, 7200):
+            with self.subTest(age=age):
+                self.silence(unit, age)
+                self.assert_refused(unit)
+
+    def test_a_running_unit_refuses_when_the_registry_takes_no_slots(self):
+        unit = self.moved()
+        with open(os.path.join(self.root, settings.PROJECT_FILE), "a", encoding="utf-8") as h:
+            h.write("\n[registry]\ncount_toward_cap = false\n")
+        self.assert_refused(unit)
+
+    def test_a_dead_unit_under_an_earlier_prefix_is_closed_and_relaunched(self):
+        for verb in (self.start, self.resume):
+            with self.subTest(verb=verb.__name__):
+                unit = self.moved()
+                self.system.finish(unit)
+                started = verb()
+                self.assertTrue(started.startswith("ops-agent-lib-5-r"))
+                self.assertTrue(self.ended(unit))
+                self.assertEqual(self.live_units(), [started])
+                self.system.finish(started)
+
+    def test_the_same_prefix_behaves_as_before(self):
+        self.register("ops-agent-")
+        unit = self.start()
+        self.assertEqual(self.assert_refused(unit), "#5 of lib already has a live agent")
+        self.system.finish(unit)
+        self.assertEqual(self.resume(), "ops-agent-lib-5-r1")
+        self.assertTrue(self.ended(unit))
+
+    def test_an_unreadable_manager_never_closes_the_entry(self):
+        unit = self.moved()
+        self.system.manager_down = True
+        self.assert_refused(unit)
+
+    def test_a_unit_the_manager_does_not_answer_for_is_never_closed(self):
+        unit = self.moved()
+        with mock.patch.object(units, "tree_table", return_value={}):
+            self.assert_refused(unit)
+
+    def test_only_the_dead_one_of_two_earlier_units_is_closed(self):
+        self.register(self.OLD)
+        dead = self.start()
+        self.system.finish(dead)
+        live = self.start()
+        self.assertEqual(live, "old-agent-lib-5-r1")
+        self.register("ops-agent-")
+        self.assert_refused(live)
+        self.assertTrue(self.ended(dead))
+
+    def test_the_same_number_in_another_repo_neither_blocks_nor_closes(self):
+        unit = self.moved()
+        self.register("web-agent-", name="web", root=os.path.join(self.tmp, "web"))
+        other = "web-agent-my-repo-5"
+        registry.register(other, "omp", ticket=registry.make_ticket("my-repo", 5, "web"))
+        self.system.units[other] = "active"
+        self.assertNotIn(other, self.assert_refused(unit, other))
+        self.system.finish(unit)
+        started = self.start()
+        self.assertEqual(self.live_units(), sorted([started, other]))
+        self.assertTrue(self.ended(unit))
+        self.assertFalse(self.ended(other))
+
+
 class PartialAnswer(unittest.TestCase):
     """A unit the manager's answer leaves out is unread, never dead."""
 

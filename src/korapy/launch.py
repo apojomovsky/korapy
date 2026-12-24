@@ -544,9 +544,9 @@ def admit(
     reads as `review`, anything else as `start`): only fresh kinds spend
     the fresh share, while a resume, fix or review may use the slots and
     matching memory `admission.reserve_for_resumes` holds back. Raises
-    units.UnitExists
-    (exit 2) for the ticket, CapFull (exit 75) carrying the verdict's
-    reason when a gate refuses, or the disk refusal when the pressure is
+    units.UnitExists (exit 2) for the ticket, also when a unit its session
+    logs name still runs under an earlier prefix, CapFull (exit 75)
+    carrying the verdict's reason when a gate refuses, or the disk refusal when the pressure is
     critical (`low` and `unknown` never block, and a forced start does
     not bypass the disk gate). Config errors in any layer raise exit 4
     and are evaluated before any gate. `usage(path)` is the required
@@ -583,10 +583,20 @@ def admit(
     key = project.name if project is not None else tgt.prefix
     own_prefix = tgt.prefix
     from_units = set(units.live_tickets(own_prefix, list_fn(own_prefix)))
-    trees = registry.host_trees(tgt.resolved["agents.unit_prefix"], registered=registered)
+    logged = _logged_units(tgt, number)
+    trees = _unit_trees(tgt, logged, registered=registered)
     from_registry = registry.counted_tickets(cfg=cfg, trees=trees) - from_units
     if (tgt.repo, number) in from_units:
         raise units.UnitExists(f"#{number} of {tgt.repo} already has a live agent")
+    # The listing above sees one prefix and the registry drops an idle
+    # agent past its stale window, so neither proves that an earlier
+    # unit started under another prefix has ended.
+    running = sorted(unit for unit in logged if _unit_alive(trees, unit))
+    if running:
+        raise units.UnitExists(
+            f"#{number} of {tgt.repo} already has a live agent: "
+            f"unit {', '.join(running)} is still running"
+        )
     if (tgt.repo, number) in from_registry:
         raise units.UnitExists(
             f"#{number} of {tgt.repo} already has a live agent {REGISTERED_NOTE}"
@@ -720,6 +730,23 @@ def _logged_units(tgt, number):
     of our own runs never trips on itself.
     """
     return _logged_from_leaves(_leaves(tgt, number))
+
+
+def _unit_trees(tgt, logged, *, registered=None):
+    """The one `registry.host_trees` reading admission and close-previous judge with.
+
+    `logged` are the ticket's own units, from its session logs: they are
+    read whatever prefix they carry, so a prefix change never hides one.
+    None when the unit manager cannot be read.
+    """
+    return registry.host_trees(
+        tgt.resolved["agents.unit_prefix"], registered=registered, logged=logged
+    )
+
+
+def _unit_alive(trees, unit):
+    """True or False as the manager answered for `unit`, None when it did not (pure)."""
+    return ((trees or {}).get(unit) or {}).get("alive")
 
 
 def _foreign_holder(tgt, number, workdir, *, run):
@@ -956,12 +983,14 @@ def select_profile(
     )
 
 
-def _close_previous(tgt, number, list_fn, now_fn=None):
+def _close_previous(tgt, number, now_fn=None):
     """Mark done the registry entries of this ticket's earlier generations.
 
-    Only entries whose units are no longer live are closed: a unit still
-    live keeps its entry, and admission still refuses the ticket for it.
-    Unknown or already finished ids are skipped, so a session logged
+    Only entries whose units the manager says are no longer live are
+    closed: a unit still live, whatever prefix its name carries, keeps
+    its entry, and admission still refuses the ticket for it. A unit the
+    manager does not answer for keeps its entry too, and its heartbeat
+    decides. Unknown or already finished ids are skipped, so a session logged
     before launch wrote registry entries relaunches cleanly. A unit
     that ran past the wall-clock limit it launched under closes as
     timed-out, so the dashboard shows why it ended; anything else
@@ -979,11 +1008,11 @@ def _close_previous(tgt, number, list_fn, now_fn=None):
                 roles[unit] = session.role
     if not logged:
         return []
-    live = {name for name, active, _sub in list_fn(tgt.prefix) if active in units.LIVE_STATES}
+    trees = _unit_trees(tgt, logged)
     now = (now_fn or time.time)()
     closed = []
     for unit in logged:
-        if unit in live:
+        if _unit_alive(trees, unit) is not False:
             continue
         found = registry.entry(unit)
         started = found.get("started_at") if found is not None else None
@@ -1237,7 +1266,7 @@ def launch(
     # nothing can push refuses here (exit 4), before any worktree, unit
     # or registry entry exists for it.
     push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
-    _close_previous(tgt, number, list_fn, now_fn=now_fn)
+    _close_previous(tgt, number, now_fn=now_fn)
 
     with units.spawn_lock():
         decided = admit(
@@ -1666,7 +1695,7 @@ def resume(
         raise LaunchError(
             f"#{number} of {tgt.repo} has no {adapter.name} session to resume for role {role!r}"
         )
-    _close_previous(tgt, number, list_fn, now_fn=now_fn)
+    _close_previous(tgt, number, now_fn=now_fn)
     # Decided like at launch, before the first lock: a clone nothing
     # can push refuses here (exit 4), before any worktree or unit exists.
     push_extra = _push_extra(tgt, git=git, ssh_probe=ssh_probe, gh_login=gh_login)
