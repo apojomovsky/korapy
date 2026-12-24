@@ -3,7 +3,7 @@
 One unit per ticket generation: `<prefix><repo>-<number>` for the first, and
 `<prefix><repo>-<number>-r<gen>` for each later one (a resume). The prefix
 comes from `agents.unit_prefix`, so several fleets can share a host. A unit
-without the prefix is never listed, counted or stopped here.
+without the prefix is never listed or counted here.
 
 Each start is appended to `units.log` in the ticket's session dir. That file
 decides the next generation, and it is the proof of ownership: a live unit
@@ -11,7 +11,7 @@ is stopped only when its name is in the log, because a prefix can parse
 another fleet's unit as one of ours.
 
 Every subprocess goes through one seam. `list_units` and `start` take `run`.
-`stop` takes `list_fn` and `stop_fn`, both required, and never falls back to
+`stop` takes the live units and `stop_fn`, both required, and never falls back to
 the production stop (AGENTS.md, "Destructive seams have no default").
 
 Errors map to the public exit codes: UnitExists 2, Unreachable 3, UnitsError 4.
@@ -150,6 +150,25 @@ def _gen_of(unit):
     """The generation a unit name carries: its `-r<gen>` suffix, else 0."""
     match = _GEN.search(unit)
     return int(match.group(1)) if match else 0
+
+
+def well_formed(name):
+    """True when `name` has the shape of an agent unit name under some prefix (pure)."""
+    return isinstance(name, str) and _WELL_FORMED.fullmatch(name) is not None
+
+
+def names_ticket(name, repo, number):
+    """True when `name` is a unit of (repo, number) under some prefix (pure).
+
+    For a unit a session log names, whose prefix may be one no setting
+    holds any more. The shape alone never proves ownership: a prefix
+    can end in what reads as part of a longer repo name.
+    """
+    if not well_formed(name):
+        return False
+    tail = f"{repo}-{number}"
+    stem = _GEN.sub("", name)
+    return stem.endswith(tail) and stem != tail
 
 
 # ---------------------------------------------------------- listing
@@ -976,18 +995,6 @@ def systemctl_stop(unit):
         raise UnitsError(f"cannot stop {unit}: {(proc.stderr or '').strip()}")
 
 
-def _owned_live(prefix, repo, number, session_dir, list_fn):
-    """(owned, unproven): live units that parse to the ticket, split by the log."""
-    logged = set(started_units(session_dir))
-    owned, unproven = [], []
-    for name, active, _ in list_fn(prefix):
-        parsed = parse_unit(prefix, name)
-        if not parsed or parsed[:2] != (repo, number) or active not in LIVE_STATES:
-            continue
-        (owned if name in logged else unproven).append(name)
-    return owned, unproven
-
-
 def unproven(prefix, repo, number, *, session_dir, list_fn):
     """Live units that parse to this ticket but are not in its units.log.
 
@@ -997,27 +1004,35 @@ def unproven(prefix, repo, number, *, session_dir, list_fn):
     _check_prefix(prefix)
     _check_repo(repo)
     _check_int(number, "ticket number", 1)
-    return _owned_live(prefix, repo, number, session_dir, list_fn)[1]
+    logged = set(started_units(session_dir))
+    found = []
+    for name, active, _ in list_fn(prefix):
+        parsed = parse_unit(prefix, name)
+        if not parsed or parsed[:2] != (repo, number) or active not in LIVE_STATES:
+            continue
+        if name not in logged:
+            found.append(name)
+    return found
 
 
-def stop(prefix, repo, number, *, session_dir, list_fn, stop_fn):
+def stop(repo, number, *, session_dir, live, stop_fn):
     """Stop every live unit of one ticket that this ticket's log proves it started.
 
-    A unit is stopped only when it is live, parses to exactly (repo, number),
-    and its name is in `units.log` under `session_dir`. Live units that parse
-    but are not logged are left alone (see `unproven`). Returns the names
-    stopped. When `stop_fn` fails partway, the raised error names the units
-    already stopped.
+    A unit is stopped only when its name is in `units.log` under
+    `session_dir`, names (repo, number) under any prefix, and is in `live`.
+    Returns the names stopped, in log order. When `stop_fn` fails partway,
+    the raised error names the units already stopped.
 
-    `list_fn(prefix)` returns the units; `stop_fn(unit)` stops one. Every
-    argument is required, so a caller that forgets one fails with TypeError.
+    `live` holds the units the caller read as live and may stop;
+    `stop_fn(unit)` stops one. Every argument is required, so a caller
+    that forgets one fails with TypeError.
     """
-    _check_prefix(prefix)
     _check_repo(repo)
     _check_int(number, "ticket number", 1)
-    owned, _ = _owned_live(prefix, repo, number, session_dir, list_fn)
     stopped = []
-    for name in owned:
+    for name in dict.fromkeys(started_units(session_dir)):
+        if name not in live or not names_ticket(name, repo, number):
+            continue
         try:
             stop_fn(name)
         except UnitsError as err:

@@ -534,9 +534,10 @@ korapy resume REPO N --message TEXT
 
 `tail` shows the newest session of a role (default worker);
 `--last` keeps the last lines. `stop` ends the ticket's live agents
-that its own log proves it started: exit 1 when none is live, exit 2
-when a live unit the log does not prove ours is left running (named,
-never stopped). `resume` starts the ticket's newest session of a role
+that its own log proves it started, also under an earlier unit prefix
+while the registry still records them as this project's: exit 1 when
+none is live, exit 2 when a live unit not proven ours is left running
+(named, never stopped). `resume` starts the ticket's newest session of a role
 in a new unit; it needs `--message`, and while the ticket carries the
 hold label it refuses with exit 1.
 

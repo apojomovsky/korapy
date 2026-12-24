@@ -146,7 +146,6 @@ class LaunchRegistersTest(PrefixOps):
         stopped = launch.stop(
             launch.target(self.root, "lib"),
             5,
-            list_fn=self.system.list_fn,
             stop_fn=self.system.stop_fn,
         )
         self.assertEqual(stopped, [unit])
@@ -158,7 +157,6 @@ class LaunchRegistersTest(PrefixOps):
         launch.stop(
             launch.target(self.root, "lib"),
             5,
-            list_fn=self.system.list_fn,
             stop_fn=self.system.stop_fn,
         )
         self.system.finish(unit)
@@ -366,7 +364,6 @@ class StopClosesEveryEntryTest(PrefixOps):
                 launch.stop(
                     launch.target(self.root, "lib"),
                     5,
-                    list_fn=self.system.list_fn,
                     stop_fn=self.system.stop_fn,
                 )
         self.assertEqual(calls, [unit, second])
