@@ -342,6 +342,8 @@ class TicketsSource(unittest.TestCase):
         app = next_text("app.js")
         for name in ("renderTickets", "renderTicketDetail", "ticketCards", "whyAnswer"):
             self.assertIn(name, app, name)
+        # The loop skips these, so the set is pinned literally.
+        self.assertEqual(tickets.TERMINAL_STAGES, {"merged"})
         for stage in tickets.STAGES:
             if stage in tickets.TERMINAL_STAGES:
                 continue  # drawn as "Merged today", below

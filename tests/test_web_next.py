@@ -100,15 +100,31 @@ def storage_calls(text):
     return [(area, method, arg.strip()) for area, method, arg in STORAGE_CALL.findall(text)]
 
 
-def object_keys(body):
-    """The keys of a flat JS object literal body, whatever the values are.
+# One `key: value` entry of a flat JS object literal: a bare or quoted
+# key, then a string in any quote style (escapes included) or a plain
+# name or number.
+OBJECT_ENTRY = re.compile(
+    r"""\s*(?:(["'])(?P<quoted>[\w-]+)\1|(?P<bare>[\w$]+))\s*:\s*"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[\w$.]+)\s*(?:,|\Z)"""
+)
 
-    String values are blanked first, in any quote style, so a colon
-    inside one never reads as a key.
+
+def object_keys(body):
+    """The keys of a flat JS object literal body, in order.
+
+    Raises on any entry it cannot read (shorthand, computed, spread,
+    method, nested value), so no entry can slip past a key pin.
     """
-    code = strip_full_line_comments(body)
-    code = re.sub(r":\s*([\"'`])(?:(?!\1).)*\1", ":", code)
-    return re.findall(r"[\"']?([\w-]+)[\"']?\s*:", code)
+    code = strip_full_line_comments(body).rstrip()
+    keys = []
+    pos = 0
+    while pos < len(code):
+        entry = OBJECT_ENTRY.match(code, pos)
+        if entry is None:
+            raise AssertionError(f"unreadable object entry: {code[pos:].strip()[:60]!r}")
+        keys.append(entry["quoted"] or entry["bare"])
+        pos = entry.end()
+    return keys
 
 
 def assert_shell_scripts_and_no_inline_code(case, text):
@@ -757,6 +773,17 @@ class NextSourceDiscipline(unittest.TestCase):
           foo: TITLE,
         """
         self.assertEqual(object_keys(body), ["home", "log", "ticket", "foo"])
+        # An escaped quote does not end the value, so neither the colon
+        # after it nor the next entry is misread.
+        escaped = r'''home: "a \", b: c", log: 'it\'s: x', ticket: "T"'''
+        self.assertEqual(object_keys(escaped), ["home", "log", "ticket"])
+
+    def test_object_keys_refuses_an_entry_it_cannot_read(self):
+        for entry in ("foo", '["foo"]: "x"', "...X", "foo() {}", 'foo: { bar: "x" }'):
+            for body in (f'home: "Home", {entry}, log: "Log"', f'home: "Home",\n{entry},\n'):
+                with self.subTest(body=body):
+                    with self.assertRaisesRegex(AssertionError, "unreadable object entry"):
+                        object_keys(body)
 
     def test_offline_state_greys_the_page(self):
         app = next_text("app.js")

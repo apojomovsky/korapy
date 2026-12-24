@@ -26,8 +26,6 @@ from tests.test_web_next import STYLE_ATTR, js_body, next_bytes, next_text, web_
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
-NEXT_AGENT_FILES = ("app.js", "agent.js", "words.js", "theme.js", "index.html")
-
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "img-src 'self'; connect-src 'self'; font-src 'self'; "
