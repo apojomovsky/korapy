@@ -59,7 +59,6 @@ out the tracker (never the forge) and still answers ``partial``.
 """
 
 import datetime
-import math
 import os
 import re
 
@@ -261,15 +260,20 @@ def _epoch(value):
     Numbers pass through (bools never read as times); strings parse
     through the queue's resolved-stamp rule, so journal ISO stamps
     and record epochs agree; anything else reads as unknown, never
-    a guess and never an exception.
+    a guess and never an exception. A stamp with no UTC day (`nan`,
+    `inf`, a value past the calendar) is unknown too, so every time
+    that leaves here is finite and `_utc_day` can always date it.
     """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
     if isinstance(value, str):
-        return coordevents.resolved_at_epoch(value)
-    return None
+        value = coordevents.resolved_at_epoch(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        epoch = float(value)
+        _utc_day(epoch)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return epoch
 
 
 def _clean(text, limit=DETAIL_MAX):
@@ -602,16 +606,16 @@ def _stamp_dates(rows):
     """
     days = set()
     for row in rows:
-        at = row.get("at")
-        if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        at = _epoch(row.get("at"))
+        if at is None:
             continue
         days.add(_utc_day(at))
     if len(days) < 2:
         return rows
     previous = None
     for row in rows:
-        at = row.get("at")
-        if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        at = _epoch(row.get("at"))
+        if at is None:
             continue
         day = _utc_day(at)
         if previous is None or day != previous:
@@ -697,7 +701,8 @@ def build_timeline(bundle, now):
             worker_starts.append(at)
     worker_start = max(worker_starts) if worker_starts else None
     latest = workers[-1] if workers else None
-    running = latest is not None and _epoch(latest.get("ended_at")) is None
+    # Like the registry: any end stamp means ended, even one with no usable time.
+    running = latest is not None and latest.get("ended_at") is None
     latest_end = _epoch(latest.get("ended_at")) if latest is not None else None
     latest_outcome = latest.get("outcome") if latest is not None else None
 

@@ -249,6 +249,11 @@ class ResolveConfigTest(unittest.TestCase):
         with self.assertRaises(backfill.BackfillError):
             backfill.resolve_config(mapping)
 
+    def test_resolved_and_root_together_are_refused(self):
+        """Loaded settings beside a root would read the project twice."""
+        with self.assertRaises(TypeError):
+            backfill.resolve_config(self.resolved(), root="/tmp/ops")
+
     def test_missing_key_raises_backfill_error_not_key_error(self):
         with self.assertRaises(backfill.BackfillError):
             backfill.resolve_config({})
@@ -537,9 +542,8 @@ class OneResolverAgreementTest(unittest.TestCase):
         self.assertTrue(config.enabled)
         self.assertTrue(view["enabled"])
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
-        # The pass and doctor resolve from one snapshot without settings.load;
-        # only why loads once more, for the hold label it reads beside the config.
-        self.assertEqual(seen, [ops])
+        # Every caller resolves from one snapshot, never a settings.load beside it.
+        self.assertEqual(seen, [])
 
 
 class EligibilityTest(unittest.TestCase):

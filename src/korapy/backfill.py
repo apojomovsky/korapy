@@ -238,6 +238,37 @@ def _reject_repo_layer(resolved, where) -> None:
             )
 
 
+def load_settings(root):
+    """The settings the backfill of one project resolves from, checked.
+
+    The host and project tables are read once each and every layer
+    resolves from that one snapshot, so one caller never mixes tables
+    from a concurrent edit. A caller that needs another setting beside
+    the backfill config (`why` reads the hold label) takes it from this
+    object and hands the same object to `resolve_config`. A `[[repo]]`
+    entry setting a backfill key raises BackfillError; a broken
+    settings file raises settings.SettingsError and an unusable path
+    state raises paths.PathError.
+    """
+    host_table = settings.read_host()
+    project_table = settings.read_project(root)
+    project_name = settings.project_path(root)
+    host_name = settings.host_config_path()
+
+    def resolve(repo=None):
+        return settings.resolve(
+            host=host_table,
+            project=project_table,
+            repo=repo,
+            host_name=host_name,
+            project_name=project_name,
+        )
+
+    for name in settings.entry_names(project_table, project_name):
+        _reject_repo_layer(resolve(name), f"[[repo]] {name!r}")
+    return resolve()
+
+
 def resolve_config(resolved=None, root=None) -> BackfillConfig:
     """The one resolver for the backfill configuration of one project.
 
@@ -245,42 +276,20 @@ def resolve_config(resolved=None, root=None) -> BackfillConfig:
     config first, then the given project's ops root, so the ops
     root's shared tables win over the host and the pass, the plan
     preview, `why` and `doctor` all read what the pass would act on.
+    `root` reads that project through `load_settings`, once per file;
     `root=None` reads the host layer only. `resolved` is an
-    already-loaded settings object for those layers (None resolves it
-    here, positionally or by keyword); a `[[repo]]` entry setting one
-    of the keys raises BackfillError, since the pass resolves per
-    project and never reads the repo layer. With a root the host and
-    project tables are read once and every layer resolves from that
-    one snapshot, so one pass never mixes tables from a concurrent
-    edit. Raises BackfillError naming the bad value; a broken
+    already-loaded settings object (from `load_settings` for a
+    project) and excludes `root`, so no call reads a project twice. A
+    `[[repo]]` entry setting one of the keys raises BackfillError,
+    since the pass resolves per project and never reads the repo
+    layer. Raises BackfillError naming the bad value; a broken
     settings file raises settings.SettingsError and an unusable path
     state raises paths.PathError.
     """
-    if root is not None:
-        host_table = settings.read_host()
-        project_table = settings.read_project(root)
-        project_name = settings.project_path(root)
-        host_name = settings.host_config_path()
-        for name in settings.entry_names(project_table, project_name):
-            _reject_repo_layer(
-                settings.resolve(
-                    host=host_table,
-                    project=project_table,
-                    repo=name,
-                    host_name=host_name,
-                    project_name=project_name,
-                ),
-                f"[[repo]] {name!r}",
-            )
-        if resolved is None:
-            resolved = settings.resolve(
-                host=host_table,
-                project=project_table,
-                host_name=host_name,
-                project_name=project_name,
-            )
-    elif resolved is None:
-        resolved = settings.load(root=None)
+    if resolved is not None and root is not None:
+        raise TypeError("resolve_config takes resolved or root, not both")
+    if resolved is None:
+        resolved = load_settings(root) if root is not None else settings.load(root=None)
     _reject_repo_layer(resolved, "settings")
     try:
         mapping = {key: resolved[key] for key in BACKFILL_KEYS}

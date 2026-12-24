@@ -1181,6 +1181,19 @@ class PressureParse(unittest.TestCase):
                 self.assertEqual(reading.mem_available_pct, 55.0)
                 self.assertEqual(R.load_per_cpu(loadavg, 2), None)
 
+    def test_nonfinite_stall_reads_unknown(self):
+        for token in ("nan", "inf", "-inf", "1e999", "", "x"):
+            stall = f"some avg10={token} avg60=1.00 total=1\nfull avg10=3.00 total=1\n"
+            with self.subTest(token=token):
+                reading = R.parse_pressure(LOADAVG, MEMINFO, 2, cpu_stall=stall, memory_stall=stall)
+                self.assertIsNone(reading.cpu_some_avg10)
+                self.assertIsNone(reading.memory_some_avg10)
+                self.assertIsNone(R.pressure_dict(reading)["cpu_some_avg10"])
+        for stall in ("", None):
+            with self.subTest(stall=stall):
+                self.assertIsNone(R._some_avg10(stall))
+        self.assertEqual(R._some_avg10("some avg10=2.50 avg60=1.00\nfull avg10=1.00\n"), 2.5)
+
     def test_per_cpu_matches_the_load_per_cpu_resolver(self):
         loadavgs = [
             LOADAVG,

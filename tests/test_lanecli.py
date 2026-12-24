@@ -178,8 +178,10 @@ class CmdRun(unittest.TestCase):
         self.assertEqual(self.drive("--", "make", "check", wait_s="0"), 75)
 
     def test_a_bad_wait_is_usage(self):
-        self.assertEqual(self.drive("--", "make", "check", wait_s="-2"), 4)
-        self.assertEqual(self.drive("--", "make", "check", wait_s="soon"), 4)
+        for wait_s in ("-2", "soon", "", "nan", "inf", "-inf", "1e999"):
+            with self.subTest(wait_s=wait_s):
+                self.assertEqual(self.drive("--", "make", "check", wait_s=wait_s), 4)
+        self.assertEqual(self.fake.seen, [])
 
     def test_a_non_plain_name_is_usage_and_runs_nothing(self):
         for name in ("a/b", ".", ".."):

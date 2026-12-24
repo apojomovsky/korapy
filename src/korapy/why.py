@@ -778,7 +778,10 @@ def _project_backfill_config(setup, repo):
 
     The one resolver (`backfill.resolve_config`) over the same layers
     the pass reads for that project (the host config, then its ops
-    root), so `why` reports what the pass would act on. `why` never
+    root), so `why` reports what the pass would act on. The config
+    and the hold label come from one snapshot (`backfill.load_settings`),
+    one read per file; the area limits of the full line are a separate
+    intended read, through the pass's own `area_configs_for`. `why` never
     fails on backfill settings: an undriven repo, an unloadable
     project file or a mislayered key all read as no line, while the
     drive pass itself fails closed on the same values.
@@ -797,11 +800,8 @@ def _project_backfill_config(setup, repo):
     if not root:
         return None, None
     try:
-        resolved = settings.load(root=root)
-    except (settings.SettingsError, paths.PathError):
-        return None, None
-    try:
-        config = backfill.resolve_config(root=root, resolved=resolved)
+        resolved = backfill.load_settings(root)
+        config = backfill.resolve_config(resolved)
     except (backfill.BackfillError, settings.SettingsError, paths.PathError):
         return None, None
     hold_label = resolved["board.hold_label"]

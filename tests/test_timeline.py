@@ -1087,6 +1087,10 @@ class BadBundles(unittest.TestCase):
         check_shape(self, doc)
 
 
+#: Stamps no calendar can date: non-finite, and finite but huge.
+UNDATABLE = (float("nan"), float("inf"), float("-inf"), 1e300, -1e300)
+
+
 class NonFiniteStamps(unittest.TestCase):
     def test_stamp_dates_skips_non_finite_times(self):
         rows = [
@@ -1097,6 +1101,52 @@ class NonFiniteStamps(unittest.TestCase):
         timeline._stamp_dates(rows)
         for row in rows:
             self.assertNotIn("date", row)
+
+    def test_epoch_reads_undatable_stamps_as_unknown(self):
+        for value in (*UNDATABLE, 10**400, "", "9999-12-31T23:59:59-23:00", True, None):
+            with self.subTest(value=value):
+                self.assertIsNone(timeline._epoch(value))
+        self.assertEqual(timeline._epoch(T), T)
+        self.assertEqual(timeline._epoch(0), 0.0)
+
+    def test_every_time_on_the_wire_is_finite(self):
+        for bad in UNDATABLE:
+            base = bundle()
+            doc = timeline.build_timeline(
+                bundle(
+                    ticket=dict(base["ticket"], state="closed", created_at=bad, updated_at=bad),
+                    claim_at=bad,
+                    claim_agent="worker-1",
+                    journal=[
+                        journal_event("skip", bad, code="hold"),
+                        journal_event("start", bad, kind="start"),
+                        journal_event("start", T1, kind="start"),
+                        journal_event("release", bad, cause="stuck"),
+                    ],
+                    agents=[agent("worker-1", "worker", bad, bad, "failed")],
+                    records=[
+                        record("rev-1", "block", bad, ("high",)),
+                        record("rev-2", "approve", bad),
+                    ],
+                    pull={"number": 9, "state": "merged", "opened_at": bad, "merged_at": bad},
+                    checks={"state": "pending", "pending": 1},
+                ),
+                NOW,
+            )
+            with self.subTest(bad=bad):
+                check_shape(self, doc)
+                json.dumps(doc, allow_nan=False)
+                self.assertEqual([row["at"] for row in doc["events"]], [T1, None, None])
+
+    def test_an_undatable_end_still_reads_as_ended(self):
+        for bad in UNDATABLE:
+            doc = timeline.build_timeline(
+                bundle(agents=[agent("worker-1", "worker", T1, bad, "ok")]), NOW
+            )
+            with self.subTest(bad=bad):
+                worker = main_steps(doc)["worker"]
+                self.assertEqual((worker["state"], worker["at"]), ("done", T1))
+                self.assertNotIn("until", worker)
 
     def test_build_timeline_with_non_finite_claim_never_crashes(self):
         doc = timeline.build_timeline(
