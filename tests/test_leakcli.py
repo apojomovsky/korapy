@@ -426,8 +426,10 @@ class GitFailureTest(unittest.TestCase):
         self.check_refusal(self.run_bytes(log=b"abc123\x00one\n\x00def456\x00"), "cannot list")
 
     def test_a_log_cut_off_inside_its_last_record_is_exit_4(self):
-        cut = b"abc123\x00one\n\x00def456\x00land Acme"
-        self.check_refusal(self.run_bytes(log=cut), "cannot list")
+        for last in (b"def4", b"def456\x00land Acme"):
+            with self.subTest(last=last):
+                log = b"abc123\x00one\n\x00" + last
+                self.check_refusal(self.run_bytes(log=log), "cannot list")
 
     def test_a_rule_bytes_after_a_separator_may_hide_is_exit_4(self):
         self.configure("terms", "Za\u017c\u00f3\u0142\u0107")
