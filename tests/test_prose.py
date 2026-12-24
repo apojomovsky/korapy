@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tempfile
 import unittest
 
@@ -112,6 +113,17 @@ class ParseDiffTest(unittest.TestCase):
     def test_second_hunk_resets_the_counter(self):
         diff = "@@ -0,0 +3,1 @@\n+// one\n@@ -0,0 +40,1 @@\n+// two\n"
         self.assertEqual(prose.parse_diff(diff, "c"), [(3, ["// one"]), (40, ["// two"])])
+
+    def test_an_added_line_that_starts_with_plus_plus_counts(self):
+        diff = "@@ -0,0 +1,3 @@\n+// one\n+++i;\n+// two\n"
+        self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["// one"]), (3, ["// two"])])
+        diff = "@@ -0,0 +1,3 @@\n+/*\n+++ why\n+*/\n"
+        self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["/*", "++ why", "*/"])])
+
+    def test_context_between_added_lines_splits_and_counts(self):
+        # diff.interHunkContext joins two hunks with the lines between them.
+        diff = "@@ -1,1 +1,3 @@\n+// one\n int x;\n+// two\n"
+        self.assertEqual(prose.parse_diff(diff, "c"), [(1, ["// one"]), (3, ["// two"])])
 
     def test_file_header_lines_are_ignored(self):
         diff = "+++ b/src/a.c\n@@ -0,0 +1,1 @@\n+// the reason\n"
@@ -483,8 +495,9 @@ class VerifyTest(unittest.TestCase):
 import io
 from contextlib import redirect_stdout, redirect_stderr
 
-from korapy import cli
+from korapy import addedlines, cli
 from tests.test_gitrun import CANNOT_RUN, NOT_NEWLINES, stub_git
+from tests.test_hooks import clean_env
 
 
 class RenderTest(unittest.TestCase):
@@ -579,6 +592,48 @@ class ProseGitTest(unittest.TestCase):
                 code = cli.main(["prose", "--base", "main", "--verify"])
         self.assertEqual((code, out.getvalue()), (0, "prose lint clean\n"))
 
+    def test_every_file_diff_uses_the_shared_options(self):
+        calls = []
+
+        def answer(args):
+            calls.append(tuple(args))
+            if "--name-status" in args:
+                return b"R090\0b.py\0a.py\0"
+            return (128, b"", b"fatal: no such blob\n") if "main:b.py" in args else b""
+
+        with stub_git(answer), mock.patch.object(prose, "_read_lines", return_value=("x = 1",)):
+            prose.extract("main")
+        self.assertEqual(
+            calls[1:],
+            [
+                (*addedlines.DIFF_ARGV, "-U0", "main:b.py", "HEAD:a.py"),
+                (*addedlines.DIFF_ARGV, "-M", "-U0", "main...HEAD", "--", "b.py", "a.py"),
+            ],
+        )
+
+    def test_a_textconv_driver_hides_no_comment(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:
+
+            def git(*args):
+                proc = subprocess.run(["git", *args], cwd=tmp, capture_output=True, env=clean_env())
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            def commit():
+                git("add", "-A")
+                git("commit", "-q", "-m", "chore: x")
+
+            git("init", "-q", "-b", "main")
+            git("config", "diff.conv.textconv", "true")
+            with open(os.path.join(tmp, ".gitattributes"), "w") as handle:
+                handle.write("*.py diff=conv\n")
+            commit()
+            git("checkout", "-q", "-b", "work")
+            with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as handle:
+                handle.write("x = 1\n# a \u2014 b\n")
+            commit()
+            (found,) = prose.verify("main", cwd=tmp)
+        self.assertEqual((found.path, found.start), ("a.py", 2))
+
     def test_undecodable_output_is_still_linted(self):
         code, out, err = self.run_cli("--verify")
         self.assertEqual((code, err), (1, ""))
@@ -594,6 +649,13 @@ class ProseGitTest(unittest.TestCase):
                 self.assertEqual((code, err), (1, ""))
                 self.assertIn("em-dash", out)
                 self.assertIn("a.py:1", out)
+
+    def test_a_comment_line_that_starts_with_plus_plus_is_linted(self):
+        diff = "@@ -0,0 +1,3 @@\n+/*\n+++ a \u2014 b\n+*/\n".encode()
+        code, out, err = self.run_cli("--verify", listing=b"A\0a.c\0", diff=diff)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("a.c:1-3", out)
+        self.assertIn("em-dash", out)
 
     def test_file_lines_are_counted_like_git_counts_them(self):
         with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:

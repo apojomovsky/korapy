@@ -17,7 +17,16 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import heavy, leakcli, leakguard, mergeup, reviewrecord, settings, takeoff
+from korapy import (
+    addedlines,
+    heavy,
+    leakcli,
+    leakguard,
+    mergeup,
+    reviewrecord,
+    settings,
+    takeoff,
+)
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge
 from tests.test_gitrun import NOT_NEWLINES, stub_git
@@ -1278,6 +1287,34 @@ class TakeoffCase(unittest.TestCase):
                 )
                 dash = takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
                 self.assertEqual(dash.status, "fail")
+
+    def test_a_term_or_em_dash_on_a_line_that_starts_with_plus_plus_fails(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        diff = "+++ b/a c\t\n@@ -0,0 +6,2 @@\n+++ x\n+++ \u2014 example-term\n".encode()
+        answers = {"log": b"", "branch": b"work\n", "diff": diff}
+        with stub_git(lambda args: answers[args[0]]):
+            leak = takeoff._check_leak(self.work, "main", None, [term])
+            dash = takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
+        self.assertEqual((leak.status, dash.status), ("fail", "fail"))
+        self.assertIn("em-dash in an added line at a c:7: '++ ", dash.detail)
+
+    def test_a_textconv_driver_hides_no_em_dash_and_no_term(self):
+        term = leakguard.Term("term", "example-term", "korapy.toml")
+        self.write(".gitattributes", "*.md diff=conv\n", root=self.work)
+        self.write("notes.md", "one \u2014 example-term\n", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("docs(thing): add notes", cwd=self.work)
+        self.git("config", "diff.conv.textconv", "true", cwd=self.main)
+        dash = takeoff._check_em_dash(True, self.work, self.base, None, lambda text: text)
+        self.assertEqual(dash.status, "fail")
+        self.assertIn("at notes.md:1: ", dash.detail)
+        self.assertEqual(takeoff._check_leak(self.work, self.base, None, [term]).status, "fail")
+
+    def test_the_em_dash_diff_uses_the_shared_options(self):
+        done = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(takeoff, "_git", return_value=done) as git:
+            takeoff._check_em_dash(True, self.work, "main", None, lambda text: text)
+        git.assert_called_once_with([*addedlines.DIFF_ARGV, "main...HEAD", "--"], self.work)
 
     def test_a_term_undecodable_bytes_may_hide_is_a_usage_error(self):
         term = leakguard.Term("term", "\u9867\u5ba2", "korapy.toml")

@@ -31,7 +31,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import checkstamp, gitrun, lane, shipgate
+from korapy import addedlines, checkstamp, gitrun, lane, shipgate
 
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
@@ -88,10 +88,12 @@ def check_commits(cwd, rules):
         merge = len(git(["rev-list", "--parents", "-n1", sha], cwd).stdout.split()) > 2
         for problem in rules.problems(message, merge):
             found.append(f"commit {sha[:7]}: {problem}")
-    diff = gitrun.read(gitrun.run, ["diff", f"{BASE}...HEAD"], cwd, f"cannot diff {BASE}...HEAD")
-    for line in gitrun.lines(diff):
-        if line.startswith("+") and not line.startswith("+++") and EM_DASH in line:
-            found.append(f"em-dash in an added line: {line[1:80].strip()!r}")
+    in_range = [*addedlines.DIFF_ARGV, f"{BASE}...HEAD"]
+    diff = gitrun.read(gitrun.run, in_range, cwd, f"cannot diff {BASE}...HEAD")
+    for added in addedlines.added_lines(diff):
+        if EM_DASH in added.text:
+            excerpt = added.text[:79].strip()
+            found.append(f"em-dash in an added line at {added.where}: {excerpt!r}")
     return found
 
 

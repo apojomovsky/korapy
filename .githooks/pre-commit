@@ -30,7 +30,7 @@ if [ "${#staged_py[@]}" -gt 0 ]; then
     }
 fi
 
-git diff --cached --no-color --no-ext-diff -U0 \
+git diff --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ --cached -U0 \
     | uv run --locked --quiet python -c '
 import sys
 from korapy import staged

@@ -167,6 +167,37 @@ class Tree(TicketWorktree):
         _, err = self.takeoff()
         self.assertEqual(err.count("em-dash in an added line"), len(NOT_NEWLINES), err)
 
+    def test_an_em_dash_on_a_line_that_starts_with_plus_plus_is_refused(self):
+        self.commit(self.tree, "docs: add a line", name="g h", text="one\n++ \u2014 two\n")
+        for color in ("auto", "always"):
+            self.run_git(self.tree, "config", "color.ui", color)
+            with self.subTest(color=color):
+                code, err = self.takeoff()
+                self.assertEqual(code, 1)
+                self.assertIn("em-dash in an added line at g h:2: '++ ", err)
+
+    def test_a_textconv_driver_hides_no_em_dash(self):
+        self.run_git(self.tree, "config", "diff.conv.textconv", "true")
+        self.commit(self.tree, "docs: mark it", name=".gitattributes", text="*.md diff=conv\n")
+        self.commit(self.tree, "docs: add a line", name="g.md", text="one \u2014 two\n")
+        code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertIn("em-dash in an added line at g.md:1: ", err)
+
+    def test_a_diff_from_git_is_read_at_the_seam(self):
+        real = check.gitrun.run
+
+        def fake(args, cwd=None, **kwargs):
+            if args[0] == "diff":
+                diff = "+++ b/g\n@@ -0,0 +3 @@\n+++ \u2014\n"
+                return subprocess.CompletedProcess(args, 0, diff, "")
+            return real(args, cwd, **kwargs)
+
+        with mock.patch.object(check.gitrun, "run", fake):
+            code, err = self.takeoff()
+        self.assertEqual(code, 1)
+        self.assertIn("em-dash in an added line at g:3: ", err)
+
     def test_a_failed_git_read_is_exit_4_not_clean(self):
         real = check.gitrun.run
         for read in ("log", "diff"):

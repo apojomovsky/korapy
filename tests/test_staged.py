@@ -161,6 +161,18 @@ index 111..222 100644
                     (found,) = staged.scan_diff(diff)
                     self.assertEqual((found.path, found.line, found.rule), ("f", 2, rule))
 
+    def test_added_text_that_starts_with_plus_plus_is_scanned(self):
+        head = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +4,2 @@\n"
+        (found,) = staged.scan_diff(f"{head}+++ x \u2014\n+clean\n")
+        self.assertEqual((found.path, found.line, found.rule), ("f", 4, staged.RULE_EM_DASH))
+        (found,) = staged.scan_diff(f"{head}+++ x\n+{HIT}\n")
+        self.assertEqual((found.path, found.line, found.rule), ("f", 5, staged.RULE_PERSONAL))
+
+    def test_a_quoted_name_is_reported_as_it_is(self):
+        diff = f'+++ "b/caf\\303\\251.py"\n@@ -0,0 +1 @@\n+x  {BARE_CODE}\n'
+        (found,) = staged.scan_diff(diff)
+        self.assertEqual((found.path, found.rule), ("caf\u00e9.py", staged.RULE_NOQA))
+
     def test_a_crlf_conflict_divider_hits(self):
         (found,) = staged.scan_diff("+++ b/f\n@@ -0,0 +1 @@\n+=======\r\n")
         self.assertEqual(found.rule, staged.RULE_CONFLICT)

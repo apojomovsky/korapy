@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, leakcli, settings
+from korapy import addedlines, cli, leakcli, settings
 from korapy.gitenv import clean_env
 from tests.test_gitrun import NOT_NEWLINES, stub_git
 
@@ -119,6 +119,33 @@ class VerbTest(RepoCase):
         self.assertIn(TERM, out)
         self.assertIn("commit ", out)
         self.assertIn("korapy.toml", out)
+
+    def test_the_users_diff_config_hides_no_added_line(self):
+        ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
+        os.makedirs(os.path.join(self.repo, "sub"))
+        self.write(".gitattributes", "*.md diff=conv\n")
+        self.write("notes.md", "Acme Client plans\n")
+        self.git("add", "-A")
+        self.commit("more ordinary work")
+        for key, value in (("diff.conv.textconv", "true"), ("diff.relative", "true")):
+            self.git("config", key, value)
+            for cwd in (self.repo, os.path.join(self.repo, "sub")):
+                with self.subTest(key=key, cwd=os.path.basename(cwd)):
+                    code, out, err = self.run_cli("--ops", ops, "--base", self.base, cwd=cwd)
+                    self.assertEqual((code, err), (1, ""))
+                    self.assertIn("diff notes.md:1: Acme Client", out)
+            self.git("config", "--unset", key)
+
+    def test_the_range_diff_uses_the_shared_options(self):
+        calls = []
+
+        def git(args, cwd):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        leakcli.collect("main", self.repo, git=git)
+        (diff,) = [args for args in calls if args[0] == "diff"]
+        self.assertEqual(diff, [*addedlines.DIFF_ARGV, "main..HEAD", "--"])
 
     def test_a_clean_repo_exits_0(self):
         ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
