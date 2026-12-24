@@ -47,6 +47,10 @@ CLEAN_BODY = (
     "- [ ] a refused read retries once, then queues the row\n"
 )
 
+#: Section tails for the fixture bodies: a bare heading, and one criterion.
+ACCEPTANCE = "\n\n## Acceptance\n"
+CRITERION = ACCEPTANCE + "\n- [ ] the sync pass retries once\n"
+
 
 def issue_item(number, body=CLEAN_BODY, labels=("bug",), priority="high", milestone="v3"):
     """A tracker issue for the fake tracker, with lint-visible metadata."""
@@ -110,6 +114,25 @@ def findings_for(body, **kwargs):
     return {finding.rule: finding for finding in ticketlint.lint(body, **kwargs)}
 
 
+class RuleTables(unittest.TestCase):
+    """Row runners for one-rule tables; each row reports under its case name."""
+
+    def check_fires(self, rule, rows):
+        """Each `(case, body, *words)` row fires `rule`, its detail naming every word."""
+        for case, body, *words in rows:
+            with self.subTest(case=case):
+                found = findings_for(body)
+                self.assertIn(rule, found)
+                for word in words:
+                    self.assertIn(word, found[rule].detail)
+
+    def check_clean(self, rule, rows):
+        """Each `(case, body)` row leaves `rule` out of the findings."""
+        for case, body in rows:
+            with self.subTest(case=case):
+                self.assertNotIn(rule, findings_for(body))
+
+
 def r1_section():
     """The R1 section of `docs/ticketing.md`, as one line."""
     text = TICKETING.read_text(encoding="utf-8")
@@ -128,7 +151,7 @@ class RuleIds(unittest.TestCase):
         self.assertEqual(sorted(headings), sorted(ticketlint.RULES))
 
 
-class R1Privacy(unittest.TestCase):
+class R1Privacy(RuleTables):
     BODY = (
         f"Contact {PRIVATE_EMAIL} about quota at 87% on db.internal ({PRIVATE_IP}).\n"
         f"Home is {PRIVATE_HOME}. cc @someone-else.\n"
@@ -153,25 +176,22 @@ class R1Privacy(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertIn(kind, detail)
 
-    def test_generic_standins_and_the_owner_pass_clean(self):
-        body = (
+    def test_standins_and_prose_pass_clean(self):
+        standins = (
             "Reach suite@korapy.invalid or user@example.com; "
-            "config lives under ~/.config/korapy/. cc @example.\n"
-            "\n"
-            "## Acceptance\n"
-            "\n"
-            "- [ ] the sync pass retries once\n"
+            "config lives under ~/.config/korapy/. cc @example."
         )
-        found = findings_for(body)
-        self.assertNotIn("R1", found)
+        self.check_clean(
+            "R1",
+            (
+                ("generic stand-ins and the owner", standins + CRITERION),
+                ("a bare tilde", "Migrate A ~ B after the sync pass lands." + ACCEPTANCE),
+            ),
+        )
 
     def test_r1_refuses_while_other_rules_only_warn(self):
         self.assertTrue(ticketlint.refuses([ticketlint.Finding("R1", "d", "f")]))
         self.assertFalse(ticketlint.refuses([ticketlint.Finding("R2", "d", "f")]))
-
-    def test_a_bare_tilde_is_prose_not_a_path(self):
-        body = "Migrate A ~ B after the sync pass lands.\n\n## Acceptance\n"
-        self.assertNotIn("R1", findings_for(body))
 
     def test_a_tilde_path_still_fires(self):
         # Concatenated so the tree carries no home-path literal
@@ -182,46 +202,26 @@ class R1Privacy(unittest.TestCase):
         self.assertIn("home path", found["R1"].detail)
 
 
-class R1IPv6(unittest.TestCase):
-    def test_a_global_ipv6_address_fires_r1(self):
-        found = findings_for(f"The host {PRIVATE_IPV6} answered.\n")
-        self.assertIn("R1", found)
-        self.assertIn("IP address", found["R1"].detail)
-
-    def test_a_full_form_ipv6_address_fires_r1(self):
-        found = findings_for(f"The host {FULL_IPV6} answered.\n")
-        self.assertIn("R1", found)
-        self.assertIn("IP address", found["R1"].detail)
-
-    def test_loopback_unspecified_documentation_and_mapped_loopback_pass_clean(self):
-        body = (
-            "Loopback ::1, unspecified ::, docs "
-            + DOC_IPV6
-            + ", mapped "
-            + MAPPED_LOOPBACK_IPV6
-            + ".\n"
-            "\n"
-            "## Acceptance\n"
-            "\n"
-            "- [ ] the sync pass retries once\n"
+class R1IPv6(RuleTables):
+    def test_an_ipv6_address_fires_r1(self):
+        self.check_fires(
+            "R1",
+            (
+                ("a global address", f"The host {PRIVATE_IPV6} answered.\n", "IP address"),
+                ("a full-form address", f"The host {FULL_IPV6} answered.\n", "IP address"),
+            ),
         )
-        self.assertNotIn("R1", findings_for(body))
 
-    def test_a_bare_mapped_loopback_passes_clean(self):
-        body = (
-            "Saw addr ::ffff:127.0.0.1 end\n\n## Acceptance\n\n- [ ] the sync pass retries once\n"
+    def test_generic_addresses_and_clock_times_pass_clean(self):
+        generic = f"Loopback ::1, unspecified ::, docs {DOC_IPV6}, mapped {MAPPED_LOOPBACK_IPV6}."
+        self.check_clean(
+            "R1",
+            (
+                ("loopback, unspecified, documentation, mapped", generic + CRITERION),
+                ("a bare mapped loopback", "Saw addr ::ffff:127.0.0.1 end" + CRITERION),
+                ("a clock time", "Meet at 12:34 to review the sync pass." + CRITERION),
+            ),
         )
-        self.assertNotIn("R1", findings_for(body))
-
-    def test_a_clock_time_is_not_an_address(self):
-        body = (
-            "Meet at 12:34 to review the sync pass.\n"
-            "\n"
-            "## Acceptance\n"
-            "\n"
-            "- [ ] the sync pass retries once\n"
-        )
-        self.assertNotIn("R1", findings_for(body))
 
 
 class R1HandlesInCode(unittest.TestCase):
@@ -251,38 +251,29 @@ class R1HandlesInCode(unittest.TestCase):
         self.assertIn("account handle (line 5)", found["R1"].detail)
 
 
-class R1QuotaWindow(unittest.TestCase):
-    def test_an_adjacent_quota_percentage_fires(self):
-        body = "The quota sits at 87% after the backfill.\n\n## Acceptance\n"
-        found = findings_for(body)
-        self.assertIn("R1", found)
-        self.assertIn("quota", found["R1"].detail)
-
-    def test_a_reversed_adjacent_percentage_fires(self):
-        body = "The backfill hit 87% of quota today.\n\n## Acceptance\n"
-        found = findings_for(body)
-        self.assertIn("R1", found)
-        self.assertIn("quota", found["R1"].detail)
-
-    def test_an_unrelated_percentage_reads_as_prose(self):
-        body = "Usage notes for v2 at 50% coverage.\n\n## Acceptance\n"
-        self.assertNotIn("R1", findings_for(body))
-
-    def test_a_distant_percentage_reads_as_prose(self):
-        body = (
-            "Quota is documented in the launch plan and the value settled at 87% today.\n"
-            "\n"
-            "## Acceptance\n"
+class R1QuotaWindow(RuleTables):
+    def test_an_adjacent_percentage_fires(self):
+        self.check_fires(
+            "R1",
+            (
+                ("forward", "The quota sits at 87% after the backfill." + ACCEPTANCE, "quota"),
+                ("reversed", "The backfill hit 87% of quota today." + ACCEPTANCE, "quota"),
+            ),
         )
-        self.assertNotIn("R1", findings_for(body))
 
-    def test_a_distant_reversed_percentage_reads_as_prose(self):
-        body = (
-            "The backfill peaked at 87% after the long quota review cycle ended today.\n"
-            "\n"
-            "## Acceptance\n"
+    def test_an_unrelated_or_distant_percentage_reads_as_prose(self):
+        distant = "Quota is documented in the launch plan and the value settled at 87% today."
+        distant_reversed = (
+            "The backfill peaked at 87% after the long quota review cycle ended today."
         )
-        self.assertNotIn("R1", findings_for(body))
+        self.check_clean(
+            "R1",
+            (
+                ("unrelated", "Usage notes for v2 at 50% coverage." + ACCEPTANCE),
+                ("distant", distant + ACCEPTANCE),
+                ("distant reversed", distant_reversed + ACCEPTANCE),
+            ),
+        )
 
     def test_multiple_percentages_fire_once(self):
         body = "Quota at 87% and usage at 50% today.\n\n## Acceptance\n"
@@ -334,79 +325,91 @@ class R1QuotaWindow(unittest.TestCase):
                 self.assertIsNone(ticketlint.check_r1(body))
 
 
-class R2BareRefs(unittest.TestCase):
+class R2BareRefs(RuleTables):
     def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):
         found = findings_for("Fix the regression from #2, see also #1 and #3.\n")
         self.assertIn("R2", found)
         self.assertIn("PR 2", found["R2"].detail)
         self.assertIn("#3", found["R2"].detail)
 
-    def test_an_issue_ref_passes_clean(self):
-        self.assertNotIn("R2", findings_for("See #1 for context.\n"))
-
-    def test_qualified_refs_are_not_bare(self):
-        self.assertNotIn("R2", findings_for("See example/demo#3 for context.\n"))
+    def test_issue_qualified_and_quoted_refs_pass_clean(self):
+        quoted = "Quoting the convention:\n```\nfix #2, see #3\n```\nand `#2` inline.\n"
+        self.check_clean(
+            "R2",
+            (
+                ("an issue ref", "See #1 for context.\n"),
+                ("a qualified ref", "See example/demo#3 for context.\n"),
+                ("refs inside code spans", quoted),
+            ),
+        )
 
     def test_without_a_lookup_r2_is_skipped(self):
         found = findings_for("See #2 and #3.\n", tracker=None)
         self.assertNotIn("R2", found)
 
-    def test_refs_inside_code_spans_never_flag(self):
-        body = "Quoting the convention:\n```\nfix #2, see #3\n```\nand `#2` inline.\n"
-        self.assertNotIn("R2", findings_for(body))
 
-
-class R3DependencyWording(unittest.TestCase):
-    def test_wording_is_listed_and_non_depends_wording_creates_nothing(self):
-        found = findings_for("Blocked by #1; merge after #1 lands.\n")
-        self.assertIn("R3", found)
-        self.assertIn("Blocked by", found["R3"].detail)
-        self.assertIn("after", found["R3"].detail)
-        self.assertIn("creates none", found["R3"].detail)
-
-    def test_a_depends_on_line_declares_a_dependency(self):
-        found = findings_for("Depends on: example/demo#1\n")
-        self.assertIn("R3", found)
-        self.assertIn("declares a dependency", found["R3"].detail)
-
-    def test_every_ref_after_a_wording_is_listed(self):
-        found = findings_for("Blocked by #1 and #2.\n")
-        self.assertIn("R3", found)
-        self.assertIn("Blocked by #1", found["R3"].detail)
-        self.assertIn("Blocked by #2", found["R3"].detail)
+class R3DependencyWording(RuleTables):
+    def test_every_wording_is_listed(self):
+        self.check_fires(
+            "R3",
+            (
+                (
+                    "non-depends wording creates nothing",
+                    "Blocked by #1; merge after #1 lands.\n",
+                    "Blocked by",
+                    "after",
+                    "creates none",
+                ),
+                (
+                    "a depends-on line declares",
+                    "Depends on: example/demo#1\n",
+                    "declares a dependency",
+                ),
+                (
+                    "every ref after a wording",
+                    "Blocked by #1 and #2.\n",
+                    "Blocked by #1",
+                    "Blocked by #2",
+                ),
+            ),
+        )
 
     def test_plain_prose_passes_clean(self):
         self.assertNotIn("R3", findings_for("The sync pass retries once.\n"))
 
 
-class R3QualifiedRefs(unittest.TestCase):
-    def test_a_longer_declared_number_does_not_cover_its_suffix(self):
-        found = findings_for("Depends on: example/demo#12\n\nMerges after #2 lands.\n")
-        self.assertIn("R3", found)
-        self.assertIn("'Depends on #12' declares a dependency", found["R3"].detail)
-        self.assertIn("'after #2' reads like a dependency but creates none", found["R3"].detail)
-
-    def test_a_bare_wording_does_not_match_a_qualified_declaration(self):
-        found = findings_for("Depends on: other/repo#2\n\n release is blocked by #2.\n")
-        self.assertIn("R3", found)
-        self.assertIn("'Depends on #2' declares a dependency", found["R3"].detail)
-        self.assertIn(
-            "'blocked by #2' reads like a dependency but creates none",
-            found["R3"].detail,
-        )
-
-    def test_a_bare_declaration_covers_its_own_wording_while_prose_creates_none(self):
-        found = findings_for("Depends on: #2\n\nMerges after #2 lands.\n")
-        self.assertIn("R3", found)
-        self.assertIn("'Depends on #2' declares a dependency", found["R3"].detail)
-        self.assertIn("'after #2' reads like a dependency but creates none", found["R3"].detail)
-
-    def test_a_slashed_wording_does_not_match_a_qualified_declaration(self):
-        found = findings_for("Depends on: x#2\n\nFixes depends on /#2.\n")
-        self.assertIn("R3", found)
-        self.assertIn("'Depends on #2' declares a dependency", found["R3"].detail)
-        self.assertIn(
-            "'depends on #2' reads like a dependency but creates none", found["R3"].detail
+class R3QualifiedRefs(RuleTables):
+    def test_a_declaration_covers_only_its_own_ref(self):
+        declares = "'Depends on #{}' declares a dependency".format
+        creates_none = "'{}' reads like a dependency but creates none".format
+        self.check_fires(
+            "R3",
+            (
+                (
+                    "a longer declared number does not cover its suffix",
+                    "Depends on: example/demo#12\n\nMerges after #2 lands.\n",
+                    declares(12),
+                    creates_none("after #2"),
+                ),
+                (
+                    "a bare wording does not match a qualified declaration",
+                    "Depends on: other/repo#2\n\n release is blocked by #2.\n",
+                    declares(2),
+                    creates_none("blocked by #2"),
+                ),
+                (
+                    "a bare declaration covers itself while prose creates none",
+                    "Depends on: #2\n\nMerges after #2 lands.\n",
+                    declares(2),
+                    creates_none("after #2"),
+                ),
+                (
+                    "a slashed wording does not match a qualified declaration",
+                    "Depends on: x#2\n\nFixes depends on /#2.\n",
+                    declares(2),
+                    creates_none("depends on #2"),
+                ),
+            ),
         )
 
     def test_an_over_qualified_ref_on_a_depends_on_line_declares(self):
@@ -431,44 +434,36 @@ class R3Structured(unittest.TestCase):
         self.assertTrue(ticketlint.r3_has_undeclared(body))
 
 
-class R4Acceptance(unittest.TestCase):
-    def test_a_missing_acceptance_section_fires(self):
-        found = findings_for("Add a retry to the sync pass.\n")
-        self.assertIn("R4", found)
-        self.assertIn("acceptance", found["R4"].detail.lower())
+class R4Acceptance(RuleTables):
+    def test_acceptance_missing_from_prose_fires(self):
+        for case, body in (
+            ("no section", "Add a retry to the sync pass.\n"),
+            ("inside a fence", "```\nacceptance\n```\nplain body\n"),
+            ("inside inline code", "See `acceptance` in the snippet.\n\nplain body\n"),
+        ):
+            with self.subTest(case=case):
+                found = findings_for(body)
+                self.assertIn("R4", found)
+                self.assertIn("acceptance", found["R4"].detail.lower())
 
-    def test_unfinished_work_markers_fire(self):
-        found = findings_for(CLEAN_BODY + "TODO: wire the flag through.\n")
-        self.assertIn("R4", found)
-        self.assertIn("TODO", found["R4"].detail)
+    def test_a_marker_in_prose_fires_with_its_true_line(self):
+        body = CLEAN_BODY + "TODO: wire the flag through.\n"
+        self.check_fires(
+            "R4",
+            (("the marker", body, "TODO"), ("its true line", body, "TODO (line 6)")),
+        )
 
-    def test_acceptance_without_markers_passes_clean(self):
-        self.assertNotIn("R4", findings_for(CLEAN_BODY))
-
-    def test_a_marker_inside_a_fence_is_not_unfinished_work(self):
-        body = "```\n# TODO: wire the flag through\n```\n\n" + CLEAN_BODY
-        self.assertNotIn("R4", findings_for(body))
-
-    def test_a_marker_inside_inline_code_is_not_unfinished_work(self):
-        body = "Run with `--flag` (not `TODO: wire it`) today.\n\n" + CLEAN_BODY
-        self.assertNotIn("R4", findings_for(body))
-
-    def test_a_marker_in_prose_still_fires_with_its_true_line(self):
-        found = findings_for(CLEAN_BODY + "TODO: wire the flag through.\n")
-        self.assertIn("R4", found)
-        self.assertIn("TODO (line 6)", found["R4"].detail)
-
-    def test_acceptance_inside_a_fence_does_not_count(self):
-        body = "```\nacceptance\n```\nplain body\n"
-        found = findings_for(body)
-        self.assertIn("R4", found)
-        self.assertIn("acceptance", found["R4"].detail.lower())
-
-    def test_acceptance_inside_inline_code_does_not_count(self):
-        body = "See `acceptance` in the snippet.\n\nplain body\n"
-        found = findings_for(body)
-        self.assertIn("R4", found)
-        self.assertIn("acceptance", found["R4"].detail.lower())
+    def test_acceptance_without_prose_markers_passes_clean(self):
+        fenced = "```\n# TODO: wire the flag through\n```\n\n"
+        inline = "Run with `--flag` (not `TODO: wire it`) today.\n\n"
+        self.check_clean(
+            "R4",
+            (
+                ("no marker", CLEAN_BODY),
+                ("a marker inside a fence", fenced + CLEAN_BODY),
+                ("a marker inside inline code", inline + CLEAN_BODY),
+            ),
+        )
 
 
 class ProseReadsThroughProse(unittest.TestCase):
@@ -527,28 +522,26 @@ class R5Pickup(unittest.TestCase):
         self.assertIn("milestone", out)
 
 
-class R6Terms(unittest.TestCase):
-    def test_the_human_fires_r6_naming_the_line(self):
-        found = findings_for("Waiting on the human to decide.\n\n## Acceptance\n")
-        self.assertIn("R6", found)
-        self.assertIn("line 1", found["R6"].detail)
-        self.assertIn("maintainer", found["R6"].detail)
+class R6Terms(RuleTables):
+    def test_the_old_term_fires_r6(self):
+        waiting = "Waiting on the human to decide." + ACCEPTANCE
+        self.check_fires(
+            "R6",
+            (
+                ("the human, naming the line", waiting, "line 1", "maintainer"),
+                ("a human", "Held for a human to route." + ACCEPTANCE),
+            ),
+        )
 
-    def test_a_human_fires_r6(self):
-        found = findings_for("Held for a human to route.\n\n## Acceptance\n")
-        self.assertIn("R6", found)
-
-    def test_human_readable_is_clean(self):
-        found = findings_for("The human-readable plan retries once.\n\n## Acceptance\n")
-        self.assertNotIn("R6", found)
-
-    def test_human_view_and_factor_are_clean(self):
-        found = findings_for("The human view and the human factor stay.\n\n## Acceptance\n")
-        self.assertNotIn("R6", found)
-
-    def test_the_term_inside_code_is_clean(self):
-        found = findings_for("Wrap `the human` in code.\n\n## Acceptance\n")
-        self.assertNotIn("R6", found)
+    def test_other_uses_of_the_word_are_clean(self):
+        self.check_clean(
+            "R6",
+            (
+                ("human-readable", "The human-readable plan retries once." + ACCEPTANCE),
+                ("view and factor", "The human view and the human factor stay." + ACCEPTANCE),
+                ("inside code", "Wrap `the human` in code." + ACCEPTANCE),
+            ),
+        )
 
 
 class CleanTicket(unittest.TestCase):
@@ -649,61 +642,40 @@ class LintVerb(unittest.TestCase):
         code, _ = run_lint(lint_args("3", repo=REPO), FakeTracker())
         self.assertEqual(code, 4)
 
-    def test_a_failing_transport_reads_unreachable_never_a_traceback(self):
-        code, out, err = run_lint_full(lint_args("1", repo=REPO), RaisingTracker())
-        self.assertEqual(code, 3)
-        self.assertEqual(out, "")
-        self.assertIn("example/demo#1", err)
-        self.assertNotIn("Traceback", err)
+    #: Every way a lookup fails without proving the number missing.
+    FAILING = (("a failing transport", RaisingTracker), ("a tracker error", UnreachableTracker))
 
-    def test_a_failing_transport_stays_clean_in_json_mode(self):
-        code, out, err = run_lint_full(lint_args("1", repo=REPO, json_mode=True), RaisingTracker())
-        self.assertEqual(code, 3)
-        self.assertEqual(out, "")
-        self.assertNotIn("Traceback", err)
+    def test_a_failed_number_lookup_reads_unreachable_never_a_traceback(self):
+        for case, tracker in self.FAILING:
+            with self.subTest(case=case):
+                code, out, err = run_lint_full(lint_args("1", repo=REPO), tracker())
+                self.assertEqual(code, 3)
+                self.assertEqual(out, "")
+                self.assertIn("example/demo#1", err)
+                self.assertNotIn("Traceback", err)
 
-    def test_a_failing_bare_ref_lookup_in_a_file_reads_unreachable(self):
+    def test_a_failed_number_lookup_stays_clean_in_json_mode(self):
+        for case, tracker in self.FAILING:
+            with self.subTest(case=case):
+                args = lint_args("1", repo=REPO, json_mode=True)
+                code, out, err = run_lint_full(args, tracker())
+                self.assertEqual(code, 3)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", err)
+
+    def test_a_failed_bare_ref_lookup_in_a_file_reads_unreachable(self):
         with tempfile.NamedTemporaryFile(
             "w", suffix=".md", delete=False, encoding="utf-8"
         ) as handle:
             handle.write("See #1 for context.\n")
             path = handle.name
-        try:
-            code, out, err = run_lint_full(lint_args(path, repo=REPO), RaisingTracker())
-        finally:
-            os.unlink(path)
-        self.assertEqual(code, 3)
-        self.assertEqual(out, "")
-        self.assertNotIn("Traceback", err)
-
-    def test_a_tracker_error_on_a_bare_ref_is_unreachable_not_missing(self):
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".md", delete=False, encoding="utf-8"
-        ) as handle:
-            handle.write("See #1 for context.\n")
-            path = handle.name
-        try:
-            code, out, err = run_lint_full(lint_args(path, repo=REPO), UnreachableTracker())
-        finally:
-            os.unlink(path)
-        self.assertEqual(code, 3)
-        self.assertEqual(out, "")
-        self.assertNotIn("Traceback", err)
-
-    def test_a_tracker_error_on_a_number_is_unreachable_not_usage(self):
-        code, out, err = run_lint_full(lint_args("1", repo=REPO), UnreachableTracker())
-        self.assertEqual(code, 3)
-        self.assertEqual(out, "")
-        self.assertIn("example/demo#1", err)
-        self.assertNotIn("Traceback", err)
-
-    def test_a_tracker_error_on_a_number_stays_clean_in_json_mode(self):
-        code, out, err = run_lint_full(
-            lint_args("1", repo=REPO, json_mode=True), UnreachableTracker()
-        )
-        self.assertEqual(code, 3)
-        self.assertEqual(out, "")
-        self.assertNotIn("Traceback", err)
+        self.addCleanup(os.unlink, path)
+        for case, tracker in self.FAILING:
+            with self.subTest(case=case):
+                code, out, err = run_lint_full(lint_args(path, repo=REPO), tracker())
+                self.assertEqual(code, 3)
+                self.assertEqual(out, "")
+                self.assertNotIn("Traceback", err)
 
     def test_a_proven_missing_number_is_still_a_usage_error(self):
         code, out, err = run_lint_full(lint_args("3", repo=REPO), FakeTracker())
@@ -828,27 +800,20 @@ class DoctorRow(unittest.TestCase):
         self.assertIn("korapy ticket lint --repo", row.fix)
         self.assertEqual(doctor.exit_code(checks), 0)
 
-    def test_a_proper_depends_on_line_reads_ok(self):
-        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
-            store_with(
-                directory,
-                (7, "Depends on: app#9\n\n" + CLEAN_BODY, ("bug",), "high", "v3"),
-            )
-            fields = {"board_open_store": lambda: open_temp_store(directory)}
-            checks = doctor.run_checks(env(**fields))
-        row = next(check for check in checks if check.name == "ticket-lint")
-        self.assertEqual(row.status, "ok")
-
-    def test_r1_findings_stay_out_of_the_doctor_row(self):
-        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
-            store_with(
-                directory,
-                (7, CLEAN_BODY + f"Contact {PRIVATE_EMAIL}.\n", ("bug",), "high", "v3"),
-            )
-            fields = {"board_open_store": lambda: open_temp_store(directory)}
-            checks = doctor.run_checks(env(**fields))
-        row = next(check for check in checks if check.name == "ticket-lint")
-        self.assertEqual(row.status, "ok")
+    def test_a_ticket_with_nothing_to_flag_reads_ok(self):
+        for case, body in (
+            ("a proper depends-on line", "Depends on: app#9\n\n" + CLEAN_BODY),
+            ("an R1 finding", CLEAN_BODY + f"Contact {PRIVATE_EMAIL}.\n"),
+        ):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory,
+            ):
+                store_with(directory, (7, body, ("bug",), "high", "v3"))
+                fields = {"board_open_store": lambda: open_temp_store(directory)}
+                checks = doctor.run_checks(env(**fields))
+                row = next(check for check in checks if check.name == "ticket-lint")
+                self.assertEqual(row.status, "ok")
 
     def test_a_blank_milestone_title_flags_the_row(self):
         with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:

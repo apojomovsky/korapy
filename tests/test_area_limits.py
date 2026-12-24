@@ -74,210 +74,98 @@ class AreaCapsLayerTest(unittest.TestCase):
         resolved = settings.resolve(host={}, project={"drive": {"area_caps": {}}}, env={})
         self.assertEqual(resolved["drive.area_caps"], {})
 
-    def test_a_zero_cap_is_a_configuration_error(self):
-        with self.assertRaises(settings.SettingsError):
-            settings.resolve(host={}, project={"drive": {"area_caps": {"area:ci": 0}}}, env={})
-
-    def test_a_bool_cap_is_a_configuration_error(self):
-        with self.assertRaises(settings.SettingsError):
-            settings.resolve(host={}, project={"drive": {"area_caps": {"area:ci": True}}}, env={})
-
-    def test_a_non_integer_cap_is_a_configuration_error(self):
-        with self.assertRaises(settings.SettingsError):
-            settings.resolve(host={}, project={"drive": {"area_caps": {"area:ci": "2"}}}, env={})
-
-    def test_a_zero_default_cap_is_a_configuration_error(self):
-        with self.assertRaises(settings.SettingsError):
-            settings.resolve(host={}, project={"drive": {"area_cap": 0}}, env={})
-
-    def test_an_empty_key_is_a_configuration_error(self):
-        with self.assertRaises(settings.SettingsError):
-            settings.resolve(host={}, project={"drive": {"area_caps": {"": 2}}}, env={})
+    def test_a_bad_limit_is_a_configuration_error(self):
+        for case, table in (
+            ("a zero cap", {"area_caps": {"area:ci": 0}}),
+            ("a bool cap", {"area_caps": {"area:ci": True}}),
+            ("a non-integer cap", {"area_caps": {"area:ci": "2"}}),
+            ("a zero default cap", {"area_cap": 0}),
+            ("an empty key", {"area_caps": {"": 2}}),
+        ):
+            with self.subTest(case=case), self.assertRaises(settings.SettingsError):
+                settings.resolve(host={}, project={"drive": table}, env={})
 
 
 class AreaLimitTest(unittest.TestCase):
-    def test_no_override_reads_the_default(self):
-        self.assertEqual(
-            eligibility.area_limit(("ci",), cap=2, caps={}, prefix="area:"),
-            2,
-        )
-
-    def test_an_exact_override_wins(self):
-        self.assertEqual(
-            eligibility.area_limit(("ci",), cap=2, caps={"area:ci": 1}, prefix="area:"),
-            1,
-        )
-
-    def test_a_parent_override_covers_a_child_area(self):
-        self.assertEqual(
-            eligibility.area_limit(("ci", "suite"), cap=2, caps={"area:ci": 1}, prefix="area:"),
-            1,
-        )
-
-    def test_a_child_override_beats_a_parent_override(self):
-        self.assertEqual(
-            eligibility.area_limit(
-                ("ci", "suite"),
-                cap=3,
-                caps={"area:ci": 1, "area:ci:suite": 2},
-                prefix="area:",
-            ),
-            2,
-        )
-
-    def test_a_sibling_override_does_not_apply(self):
-        self.assertEqual(
-            eligibility.area_limit(
-                ("ci", "lint"), cap=2, caps={"area:ci:suite": 1}, prefix="area:"
-            ),
-            2,
-        )
-
-    def test_an_empty_prefix_disables_every_limit(self):
-        self.assertEqual(
-            eligibility.area_limit(("ci",), cap=2, caps={"area:ci": 1}, prefix=""),
-            2,
-        )
+    def test_the_longest_matching_override_wins(self):
+        both = {"area:ci": 1, "area:ci:suite": 2}
+        for case, area, cap, caps, prefix, limit in (
+            ("no override reads the default", ("ci",), 2, {}, "area:", 2),
+            ("an exact override wins", ("ci",), 2, {"area:ci": 1}, "area:", 1),
+            ("a parent covers a child area", ("ci", "suite"), 2, {"area:ci": 1}, "area:", 1),
+            ("a child beats a parent", ("ci", "suite"), 3, both, "area:", 2),
+            ("a sibling does not apply", ("ci", "lint"), 2, {"area:ci:suite": 1}, "area:", 2),
+            ("an empty prefix disables every limit", ("ci",), 2, {"area:ci": 1}, "", 2),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(
+                    eligibility.area_limit(area, cap=cap, caps=caps, prefix=prefix), limit
+                )
 
 
 class AreaRefusalLimitTest(unittest.TestCase):
-    def test_a_second_ticket_starts_under_a_limit_of_two(self):
-        candidate = gate_candidate()
-        holder = row(number=34, labels=["area:ci"], agent="drive-abc")
-        self.assertIsNone(
-            drive.area_refusal(
-                candidate.row,
-                [holder],
-                prefix="area:",
-                hold_until_merged=True,
-                area_cap=2,
-                area_caps={},
-            )
-        )
+    def test_a_start_refuses_once_its_area_is_full(self):
+        ci = gate_candidate().row
+        both = row(number=12, labels=["area:ci", "area:docs"])
+        first = row(number=34, labels=["area:ci"], agent="drive-abc")
+        second = row(number=35, labels=["area:ci"], agent="drive-def")
+        docs = row(number=36, labels=["area:docs"], agent="drive-ghi")
+        pull = eligibility.LinkedPull(number=56, state="open")
+        pull_held = row(number=35, labels=["area:ci"], pulls=(pull,))
+        full = "app#12: area `ci` at limit 2 (held by app#34, app#35), start refused"
+        single = "app#12: area `ci` held by app#34 (agent `drive-abc`), start refused"
+        for case, candidate, holders, caps, reason in (
+            ("a second ticket starts under two", ci, [first], {"area_caps": {}}, None),
+            ("a third ticket names the limit", ci, [first, second], {}, full),
+            ("pull-held tickets count too", ci, [first, pull_held], {}, full),
+            ("an override of one", ci, [first], {"area_caps": {"area:ci": 1}}, single),
+            ("another area's override", ci, [first], {"area_caps": {"area:docs": 1}}, None),
+            ("a multi-area candidate, one area full", both, [first, second, docs], {}, full),
+        ):
+            with self.subTest(case=case):
+                refusal = drive.area_refusal(
+                    candidate, holders, prefix="area:", hold_until_merged=True, area_cap=2, **caps
+                )
+                self.assertEqual(refusal, reason)
 
-    def test_a_third_ticket_refuses_naming_the_limit(self):
-        candidate = gate_candidate()
-        holders = [
-            row(number=34, labels=["area:ci"], agent="drive-abc"),
-            row(number=35, labels=["area:ci"], agent="drive-def"),
-        ]
-        self.assertEqual(
-            drive.area_refusal(
-                candidate.row,
-                holders,
-                prefix="area:",
-                hold_until_merged=True,
-                area_cap=2,
+    def test_the_gate_skips_a_full_area_naming_its_holders(self):
+        ci = gate_candidate()
+        child = gate_candidate(row_=row(number=12, labels=["area:ci:suite"]))
+        first = row(number=34, labels=["area:ci"], agent="drive-abc")
+        second = row(number=35, labels=["area:ci"], agent="drive-def")
+        for case, candidate, holders, limits, reason in (
+            (
+                "a child area inherits its parent override",
+                child,
+                [first],
+                {"area_cap": 2, "area_caps": {"area:ci": 1}},
+                "app#12: area `ci:suite` held by app#34 (agent `drive-abc`), start refused",
             ),
-            "app#12: area `ci` at limit 2 (held by app#34, app#35), start refused",
-        )
-
-    def test_the_limit_counts_pull_held_tickets_too(self):
-        candidate = gate_candidate()
-        holders = [
-            row(number=34, labels=["area:ci"], agent="drive-abc"),
-            row(
-                number=35,
-                labels=["area:ci"],
-                pulls=(eligibility.LinkedPull(number=56, state="open"),),
+            (
+                "a limit of two refuses the third ticket",
+                ci,
+                [first, second],
+                {"area_cap": 2},
+                "app#12: area `ci` at limit 2 (held by app#34, app#35), start refused",
             ),
-        ]
-        self.assertEqual(
-            drive.area_refusal(
-                candidate.row,
-                holders,
-                prefix="area:",
-                hold_until_merged=True,
-                area_cap=2,
+            (
+                "the default settings keep the single lane wording",
+                ci,
+                [first],
+                {},
+                "app#12: area `ci` held by app#34 (agent `drive-abc`), start refused",
             ),
-            "app#12: area `ci` at limit 2 (held by app#34, app#35), start refused",
-        )
-
-    def test_an_override_of_one_holds_its_area_at_one(self):
-        candidate = gate_candidate()
-        holder = row(number=34, labels=["area:ci"], agent="drive-abc")
-        self.assertEqual(
-            drive.area_refusal(
-                candidate.row,
-                [holder],
-                prefix="area:",
-                hold_until_merged=True,
-                area_cap=2,
-                area_caps={"area:ci": 1},
-            ),
-            "app#12: area `ci` held by app#34 (agent `drive-abc`), start refused",
-        )
-
-    def test_an_override_for_another_area_leaves_this_one_at_the_default(self):
-        candidate = gate_candidate()
-        holder = row(number=34, labels=["area:ci"], agent="drive-abc")
-        self.assertIsNone(
-            drive.area_refusal(
-                candidate.row,
-                [holder],
-                prefix="area:",
-                hold_until_merged=True,
-                area_cap=2,
-                area_caps={"area:docs": 1},
-            )
-        )
-
-    def test_a_child_area_inherits_its_parent_override(self):
-        candidate = gate_candidate(row_=row(number=12, labels=["area:ci:suite"]))
-        holder = row(number=34, labels=["area:ci"], agent="drive-abc")
-        gated = gate_with_limits(candidate, [holder], area_cap=2, area_caps={"area:ci": 1})
-        self.assertEqual((gated.verdict, gated.code), ("skip", "area"))
-        self.assertEqual(
-            gated.reason,
-            "app#12: area `ci:suite` held by app#34 (agent `drive-abc`), start refused",
-        )
+        ):
+            with self.subTest(case=case):
+                gated = gate_with_limits(candidate, holders, **limits)
+                self.assertEqual((gated.verdict, gated.code), ("skip", "area"))
+                self.assertEqual(gated.reason, reason)
 
     def test_a_limit_of_two_starts_the_second_ticket_in_the_gate(self):
         candidate = gate_candidate()
         holder = row(number=34, labels=["area:ci"], agent="drive-abc")
         gated = gate_with_limits(candidate, [holder], area_cap=2)
         self.assertEqual((gated.verdict, gated.code), ("start", ""))
-
-    def test_a_limit_of_two_refuses_the_third_ticket_in_the_gate(self):
-        candidate = gate_candidate()
-        holders = [
-            row(number=34, labels=["area:ci"], agent="drive-abc"),
-            row(number=35, labels=["area:ci"], agent="drive-def"),
-        ]
-        gated = gate_with_limits(candidate, holders, area_cap=2)
-        self.assertEqual((gated.verdict, gated.code), ("skip", "area"))
-        self.assertEqual(
-            gated.reason,
-            "app#12: area `ci` at limit 2 (held by app#34, app#35), start refused",
-        )
-
-    def test_the_default_settings_keep_the_single_lane_wording(self):
-        candidate = gate_candidate()
-        holder = row(number=34, labels=["area:ci"], agent="drive-abc")
-        gated = gate_with_limits(candidate, [holder])
-        self.assertEqual((gated.verdict, gated.code), ("skip", "area"))
-        self.assertEqual(
-            gated.reason,
-            "app#12: area `ci` held by app#34 (agent `drive-abc`), start refused",
-        )
-
-    def test_a_multi_area_candidate_refuses_on_its_full_area(self):
-        candidate = gate_candidate(row_=row(number=12, labels=["area:ci", "area:docs"]))
-        holders = [
-            row(number=34, labels=["area:ci"], agent="drive-abc"),
-            row(number=35, labels=["area:ci"], agent="drive-def"),
-            row(number=36, labels=["area:docs"], agent="drive-ghi"),
-        ]
-        self.assertEqual(
-            drive.area_refusal(
-                candidate.row,
-                holders,
-                prefix="area:",
-                hold_until_merged=True,
-                area_cap=2,
-            ),
-            "app#12: area `ci` at limit 2 (held by app#34, app#35), start refused",
-        )
 
     def test_a_multi_area_candidate_passes_when_every_area_has_room(self):
         candidate = gate_candidate(row_=row(number=12, labels=["area:ci", "area:docs"]))
@@ -304,129 +192,40 @@ class DrainBlockTest(unittest.TestCase):
         areas = eligibility.area_paths(list(labels), prefix="area:")
         return (areas, priority, f"app#{number}")
 
-    def test_a_higher_waiter_blocks_a_lower_candidate(self):
-        candidate = row(number=13, labels=["area:ci"], priority="low")
-        hit = eligibility.drain_block(
-            eligibility.area_paths(["area:ci"], prefix="area:"),
-            candidate.priority,
-            [self.waiter(12, "high")],
-        )
-        self.assertEqual(hit, ("ci", "app#12", "high"))
-
-    def test_an_equal_priority_waiter_does_not_block(self):
-        candidate = row(number=13, labels=["area:ci"], priority="low")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:ci"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "low")],
-            )
-        )
-
-    def test_a_lower_waiter_does_not_block_a_higher_candidate(self):
-        candidate = row(number=13, labels=["area:ci"], priority="high")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:ci"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "low")],
-            )
-        )
-
-    def test_a_waiter_in_another_area_does_not_block(self):
-        candidate = row(number=13, labels=["area:docs"], priority="low")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:docs"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "high")],
-            )
-        )
-
-    def test_a_waiter_in_a_parent_area_blocks_its_child(self):
-        candidate = row(number=13, labels=["area:ci:suite"], priority="low")
-        hit = eligibility.drain_block(
-            eligibility.area_paths(["area:ci:suite"], prefix="area:"),
-            candidate.priority,
-            [self.waiter(12, "high", labels=("area:ci",))],
-        )
-        self.assertEqual(hit, ("ci:suite", "app#12", "high"))
-
-    def test_sibling_areas_drain_independently(self):
-        candidate = row(number=13, labels=["area:ci:lint"], priority="low")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:ci:lint"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "high", labels=("area:ci:suite",))],
-            )
-        )
-
-    def test_an_urgent_waiter_never_drains(self):
-        candidate = row(number=13, labels=["area:ci"], priority="low")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:ci"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "urgent")],
-            )
-        )
-
-    def test_an_urgent_candidate_never_drains(self):
-        candidate = row(number=13, labels=["area:ci"], priority="urgent")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:ci"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "high")],
-            )
-        )
-
-    def test_the_highest_waiter_wins(self):
-        candidate = row(number=13, labels=["area:ci"], priority="low")
-        hit = eligibility.drain_block(
-            eligibility.area_paths(["area:ci"], prefix="area:"),
-            candidate.priority,
-            [self.waiter(14, "normal"), self.waiter(12, "high")],
-        )
-        self.assertEqual(hit, ("ci", "app#12", "high"))
-
-    def test_an_untagged_candidate_drains_behind_a_low_waiter(self):
-        candidate = row(number=13, labels=["area:ci"], priority="")
-        hit = eligibility.drain_block(
-            eligibility.area_paths(["area:ci"], prefix="area:"),
-            candidate.priority,
-            [self.waiter(12, "low")],
-        )
-        self.assertEqual(hit, ("ci", "app#12", "low"))
-
-    def test_a_backlog_waiter_drains_an_untagged_candidate(self):
-        candidate = row(number=13, labels=["area:ci"], priority="")
-        hit = eligibility.drain_block(
-            eligibility.area_paths(["area:ci"], prefix="area:"),
-            candidate.priority,
-            [self.waiter(12, "backlog")],
-        )
-        self.assertEqual(hit, ("ci", "app#12", "backlog"))
-
-    def test_a_backlog_candidate_drains_behind_a_low_waiter(self):
-        candidate = row(number=13, labels=["area:ci"], priority="backlog")
-        hit = eligibility.drain_block(
-            eligibility.area_paths(["area:ci"], prefix="area:"),
-            candidate.priority,
-            [self.waiter(12, "low")],
-        )
-        self.assertEqual(hit, ("ci", "app#12", "low"))
-
-    def test_an_untagged_waiter_drains_nothing(self):
-        candidate = row(number=13, labels=["area:ci"], priority="low")
-        self.assertIsNone(
-            eligibility.drain_block(
-                eligibility.area_paths(["area:ci"], prefix="area:"),
-                candidate.priority,
-                [self.waiter(12, "")],
-            )
-        )
+    def test_only_a_higher_waiter_on_an_overlapping_area_drains(self):
+        low, high = self.waiter(12, "low"), self.waiter(12, "high")
+        suite = self.waiter(12, "high", labels=("area:ci:suite",))
+        for case, label, priority, waiters, hit in (
+            ("a higher waiter", "area:ci", "low", [high], ("ci", "app#12", "high")),
+            ("an equal priority waiter", "area:ci", "low", [low], None),
+            ("a lower waiter", "area:ci", "high", [low], None),
+            ("a waiter in another area", "area:docs", "low", [high], None),
+            ("a parent waiter", "area:ci:suite", "low", [high], ("ci:suite", "app#12", "high")),
+            ("a sibling waiter", "area:ci:lint", "low", [suite], None),
+            ("an urgent waiter", "area:ci", "low", [self.waiter(12, "urgent")], None),
+            ("an urgent candidate", "area:ci", "urgent", [high], None),
+            (
+                "the highest waiter wins",
+                "area:ci",
+                "low",
+                [self.waiter(14, "normal"), high],
+                ("ci", "app#12", "high"),
+            ),
+            ("an untagged candidate", "area:ci", "", [low], ("ci", "app#12", "low")),
+            (
+                "a backlog waiter, untagged candidate",
+                "area:ci",
+                "",
+                [self.waiter(12, "backlog")],
+                ("ci", "app#12", "backlog"),
+            ),
+            ("a backlog candidate", "area:ci", "backlog", [low], ("ci", "app#12", "low")),
+            ("an untagged waiter", "area:ci", "low", [self.waiter(12, "")], None),
+        ):
+            with self.subTest(case=case):
+                candidate = row(number=13, labels=[label], priority=priority)
+                areas = eligibility.area_paths([label], prefix="area:")
+                self.assertEqual(eligibility.drain_block(areas, candidate.priority, waiters), hit)
 
 
 def gate_all(items, project, wants, area_configs, driven_repos=("app",)):
@@ -799,33 +598,21 @@ class AreaConfigsValidationTest(unittest.TestCase):
             eligibility=policy_path + ":eligible",
         )
 
-    def test_a_malformed_area_key_is_a_per_project_error(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
-        project = self.project_with(
-            tmp, '[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"area::x" = 1\n'
-        )
-        configs, errors = drive.area_configs_for([project])
-        self.assertEqual(configs, {})
-        self.assertEqual(list(errors), ["blue"])
-        self.assertIn("area::x", errors["blue"])
-
-    def test_a_key_outside_the_prefix_is_a_per_project_error(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
-        project = self.project_with(
-            tmp, '[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"other:ci" = 1\n'
-        )
-        configs, errors = drive.area_configs_for([project])
-        self.assertEqual(configs, {})
-        self.assertEqual(list(errors), ["blue"])
-        self.assertIn("other:ci", errors["blue"])
-
-    def test_caps_without_a_prefix_are_a_per_project_error(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-noprefix-"))
-        project = self.project_with(tmp, '[drive.area_caps]\n"area:ci" = 1\n')
-        configs, errors = drive.area_configs_for([project])
-        self.assertEqual(configs, {})
-        self.assertEqual(list(errors), ["blue"])
-        self.assertIn("drive.area_caps", errors["blue"])
+    def test_a_bad_caps_table_is_a_per_project_error(self):
+        prefixed = '[drive]\narea_prefix = "area:"\n[drive.area_caps]\n'
+        for case, body, named in (
+            ("a malformed area key", prefixed + '"area::x" = 1\n', "area::x"),
+            ("a key outside the prefix", prefixed + '"other:ci" = 1\n', "other:ci"),
+            ("no prefix", '[drive.area_caps]\n"area:ci" = 1\n', "drive.area_caps"),
+        ):
+            with (
+                self.subTest(case=case),
+                tempfile.TemporaryDirectory(prefix="korapy-area-badkey-") as tmp,
+            ):
+                configs, errors = drive.area_configs_for([self.project_with(tmp, body)])
+                self.assertEqual(configs, {})
+                self.assertEqual(list(errors), ["blue"])
+                self.assertIn(named, errors["blue"])
 
     def test_a_bad_key_fails_its_project_closed_in_the_pass(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
