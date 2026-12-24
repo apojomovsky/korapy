@@ -36,6 +36,11 @@ class ScanTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(leakguard.scan(line, terms(term)), [])
 
+    def test_a_non_ascii_term_is_matched_literally(self):
+        term = leakguard.Term("term", "Caf\u00e9 A.B+ (C)", "korapy.toml")
+        self.assertEqual(len(leakguard.scan("caf\ufffd a.b+ (c)", terms(term))), 1)
+        self.assertEqual(leakguard.scan("caf\ufffd axbb c", terms(term)), [])
+
     def test_clean_text_matches_nothing(self):
         self.assertEqual(leakguard.scan("ordinary work", terms(TERM, PATTERN)), [])
 

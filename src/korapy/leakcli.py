@@ -21,7 +21,7 @@ SCHEMA_VERSION = 1
 
 
 class CollectError(Exception):
-    """The range, the branch, the diff or the body file could not be read."""
+    """The range, the branch, the diff or the body file could not be read or scanned."""
 
 
 def collect(base, cwd, *, git=gitrun.run, body_file=None):
@@ -64,6 +64,25 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
             reason = getattr(err, "strerror", None) or str(err)
             raise CollectError(f"cannot read body file {body_file}: {reason}") from None
     return messages, branch, diff, body
+
+
+def scan_range(messages, branch, diff, body, terms):
+    """Every finding in what `collect` read: the one scan of both leak gates.
+
+    With no finding, `CollectError` when undecodable bytes could hide a term:
+    the range is not proven clean. The message names no term and no path.
+    """
+    findings = leakguard.check_messages(messages, terms)
+    if branch:
+        findings.extend(leakguard.check_branch(branch, terms))
+    findings.extend(leakguard.check_diff(diff, terms))
+    if body is not None:
+        findings.extend(leakguard.check_body(body, terms))
+    if not findings and leakguard.may_hide(messages, branch, diff, terms):
+        raise CollectError(
+            "cannot scan: undecodable bytes in the range and a private term is non-ASCII"
+        )
+    return findings
 
 
 def _checkout_root(cwd):
@@ -209,16 +228,10 @@ def cmd_leakcheck(args):
         print(f"korapy leakcheck: {err}", file=sys.stderr)
         return USAGE
     try:
-        messages, branch, diff, body = collect(base, cwd, body_file=args.body)
+        findings = scan_range(*collect(base, cwd, body_file=args.body), found_terms)
     except CollectError as err:
         print(f"korapy leakcheck: {err}", file=sys.stderr)
         return USAGE
-    findings = leakguard.check_messages(messages, found_terms)
-    if branch:
-        findings.extend(leakguard.check_branch(branch, found_terms))
-    findings.extend(leakguard.check_diff(diff, found_terms))
-    if body is not None:
-        findings.extend(leakguard.check_body(body, found_terms))
     if ops_root is None:
         print(
             "korapy leakcheck: no ops root found; only the clone-independent built-ins apply",
@@ -243,7 +256,8 @@ def add_parser(sub) -> None:
         description="Scan <base>..HEAD (commit messages, added diff lines), "
         "the current branch name, and a PR body file when given, against "
         "the ops root's private terms. Exit 1 names each finding; "
-        "exit 4 means the range cannot be read. Finding "
+        "exit 4 means the range cannot be read, or undecodable bytes "
+        "could hide a non-ASCII term. Finding "
         "lines name the matched term, so keep this output on the ops side: "
         "never paste it into the shared side.",
     )

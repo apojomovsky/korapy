@@ -136,13 +136,36 @@ def _excerpt(line):
 def _undecodable_spelling(lowered):
     """A regex for a term whose non-ASCII characters may not have decoded.
 
-    A file in a legacy encoding reaches the scan with `gitrun.UNDECODABLE`
-    in their place, so that counts as a match: the guard fails closed.
+    One `gitrun.UNDECODABLE` counts as one such character. Several bad bytes
+    may decode to a single one, so a miss proves nothing: see `may_hide`.
     """
     return "".join(
-        re.escape(char) if char.isascii() else f"[{re.escape(char)}{gitrun.UNDECODABLE}]"
-        for char in lowered
+        re.escape(char) if char.isascii() else f"[{char}{gitrun.UNDECODABLE}]" for char in lowered
     )
+
+
+#: A regex escape that can name a character outside ASCII.
+_NON_ASCII_ESCAPE = re.compile(r"\\(?:x[89a-f]|[uUN]|[23][0-7]{2})", re.IGNORECASE)
+
+
+def _names_non_ascii(term):
+    """Whether a rule names a character a legacy encoding could hide."""
+    if not term.text.isascii():
+        return True
+    return term.kind == "pattern" and bool(_NON_ASCII_ESCAPE.search(term.text))
+
+
+def may_hide(messages, branch, diff, terms):
+    """Whether undecodable bytes in scanned text could hide one of `terms`.
+
+    Only text the scan covers counts, so of the diff only the added lines.
+    """
+    if not any(_names_non_ascii(term) for term in terms):
+        return False
+    scanned = [message for _, message in messages]
+    scanned.append(branch)
+    scanned.extend(content for _, _, content in _added_lines(diff))
+    return any(gitrun.UNDECODABLE in text for text in scanned)
 
 
 def _compile(terms):
@@ -229,16 +252,14 @@ def _diff_path(marker):
     return path
 
 
-def check_diff(unified, terms):
-    """Scan the added lines of a unified diff (pure).
+def _added_lines(unified):
+    """Each added line of a unified diff as ``(path, line number, content)``.
 
     Only ``+`` lines inside a hunk count: context, removed lines and the
-    ``---``/``+++`` headers never match. Headers are recognized by position
+    ``---``/``+++`` headers never do. Headers are recognized by position
     (outside a hunk), never by prefix, so added content starting with ``++``
-    still scans. `where` is ``diff <path>:<line>`` in new-file coordinates.
+    still counts. Paths and lines are in new-file coordinates.
     """
-    compiled = _compile(terms)
-    found = []
     path = None
     lineno = 0
     in_hunk = False
@@ -254,15 +275,21 @@ def check_diff(unified, terms):
             if raw.startswith("+++ "):
                 path = _diff_path(raw[4:])
         elif raw.startswith("+"):
-            content = raw[1:]
-            shown = path if path is not None else "unknown"
-            for term, start in _line_matches(content, compiled):
-                found.append(
-                    Finding(term, f"diff {shown}:{lineno}", lineno, start + 1, _excerpt(content))
-                )
+            yield (path if path is not None else "unknown"), lineno, raw[1:]
             lineno += 1
         elif raw.startswith(" "):
             lineno += 1
+
+
+def check_diff(unified, terms):
+    """Scan the added lines of a unified diff (pure); `where` is ``diff <path>:<line>``."""
+    compiled = _compile(terms)
+    found = []
+    for path, lineno, content in _added_lines(unified):
+        for term, start in _line_matches(content, compiled):
+            found.append(
+                Finding(term, f"diff {path}:{lineno}", lineno, start + 1, _excerpt(content))
+            )
     return found
 
 

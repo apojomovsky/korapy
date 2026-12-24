@@ -32,9 +32,10 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S):
     """`git <args>` in `cwd` as a CompletedProcess, whatever its exit code.
 
     The one decoding rule: UTF-8 on every host, and `UNDECODABLE` for bytes
-    that are not. It never raises, every line and all the ASCII text survive
-    for a scan, and the result prints and encodes anywhere (surrogate escapes
-    would not). A path holding `UNDECODABLE` may not name the real file.
+    that are not. Decoding never raises, and every line and all the ASCII text
+    survive for a scan. Several bad bytes may become one `UNDECODABLE`, and a
+    path holding it may not name the real file. The result encodes as UTF-8
+    (surrogate escapes would not); printing it to an ASCII stdout still raises.
 
     Raises `OSError` when git cannot start and
     `subprocess.TimeoutExpired` when it hangs.

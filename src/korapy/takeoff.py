@@ -45,7 +45,6 @@ from korapy import (
     gitenv,
     heavy,
     leakcli,
-    leakguard,
     mergeup,
     prompts,
     prose,
@@ -498,15 +497,10 @@ def _check_body(forge, text, number):
 def _check_leak(toplevel, base, body_file, found_terms):
     """No commit message, branch name, added line or body leaks a private term."""
     try:
-        messages, branch, diff, body = leakcli.collect(base, toplevel, body_file=body_file)
+        collected = leakcli.collect(base, toplevel, body_file=body_file)
+        findings = leakcli.scan_range(*collected, found_terms)
     except leakcli.CollectError as err:
         raise TakeoffError(str(err)) from None
-    findings = leakguard.check_messages(messages, found_terms)
-    if branch:
-        findings.extend(leakguard.check_branch(branch, found_terms))
-    findings.extend(leakguard.check_diff(diff, found_terms))
-    if body is not None:
-        findings.extend(leakguard.check_body(body, found_terms))
     if findings:
         # The detail names the count only: takeoff output may be pasted
         # into a PR, and finding lines would name the matched terms.

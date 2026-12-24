@@ -563,6 +563,20 @@ class ProseGitTest(unittest.TestCase):
     def test_a_failed_file_diff_is_exit_4_not_clean(self):
         self.check_refusals("fatal: broken", diff=(128, b"", b"fatal: broken\n"))
 
+    def test_a_failed_blob_diff_falls_back_to_the_range_diff(self):
+        def answer(args):
+            if "--name-status" in args:
+                return b"R090\0b.py\0a.py\0"
+            if "main:b.py" in args:
+                return (128, self.DIFF, b"fatal: no such blob\n")
+            return b"@@ -0,0 +1,1 @@\n+x = 1\n"
+
+        out = io.StringIO()
+        with stub_git(answer), mock.patch.object(prose, "_read_lines", return_value=("x = 1",)):
+            with redirect_stdout(out):
+                code = cli.main(["prose", "--base", "main", "--verify"])
+        self.assertEqual((code, out.getvalue()), (0, "prose lint clean\n"))
+
     def test_undecodable_output_is_still_linted(self):
         code, out, err = self.run_cli("--verify")
         self.assertEqual((code, err), (1, ""))

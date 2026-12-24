@@ -397,6 +397,51 @@ class GitFailureTest(unittest.TestCase):
                 self.assertEqual((code, err), (1, ""))
                 self.assertIn(TERM, out)
 
+    #: Private rules a legacy encoding can hide: the key, the text, the codec.
+    HIDDEN = (
+        ("terms", "Za\u017c\u00f3\u0142\u0107", "Za\u017c\u00f3\u0142\u0107", "cp1250"),
+        ("terms", "Za\u017c\u00f3\u0142\u0107", "Za\u017c\u00f3\u0142\u0107", "iso8859_2"),
+        ("terms", "\u9867\u5ba2", "\u9867\u5ba2", "euc_jp"),
+        ("patterns", "caf\u00e9-[0-9]+", "caf\u00e9-42", "latin-1"),
+        ("patterns", "m\\u00fcller", "m\u00fcller", "latin-1"),
+        ("patterns", "m\\xfcller", "m\u00fcller", "latin-1"),
+        ("patterns", "m\\374ller", "m\u00fcller", "latin-1"),
+    )
+
+    def configure(self, key, text):
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(f"[private]\n{key} = ['{text}']\n")
+
+    def test_a_rule_undecodable_bytes_may_hide_is_exit_4(self):
+        for key, rule, text, codec in self.HIDDEN:
+            self.configure(key, rule)
+            raw = text.encode(codec)
+            for reads in (
+                {"diff": self.added(raw)},
+                {"log": b"abc123\x00" + raw + b"\n\x1e"},
+                {"branch": raw + b"\n"},
+            ):
+                for flags in ((), ("--json",)):
+                    with self.subTest(rule=rule, codec=codec, read=list(reads), flags=flags):
+                        result = self.run_bytes(*flags, **reads)
+                        self.check_refusal(result, "cannot scan: undecodable bytes")
+                        self.assertNotIn(rule, result[2])
+                        self.assertNotIn("a.txt", result[2])
+
+    def test_undecodable_bytes_outside_the_added_lines_are_not_refused(self):
+        self.configure("terms", "\u9867\u5ba2")
+        diff = (
+            b"diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n"
+            b" caf\xe9\n-caf\xe9\n+clean\n"
+        )
+        self.assertEqual(self.run_bytes(diff=diff), (0, "", ""))
+
+    def test_a_finding_wins_over_the_refusal(self):
+        self.configure("terms", "Caf\u00e9 Client")
+        code, out, err = self.run_bytes(diff=self.added(b"caf\xe9 client \xf3\xb3"))
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn("diff a.txt:1", out)
+
     def test_a_deleted_working_directory_is_exit_4(self):
         gone = FileNotFoundError(2, "No such file or directory")
         for flags in ((), ("--json",)):
