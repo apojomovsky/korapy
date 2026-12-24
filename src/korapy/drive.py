@@ -149,6 +149,7 @@ status_live_keys = repomaps.status_live_keys
 production_orphan_inputs = repomaps.production_orphan_inputs
 production_stuck_inputs = repomaps.production_stuck_inputs
 degraded_live_units = repomaps.degraded_live_units
+production_status_live_keys = repomaps.production_status_live_keys
 _HolderClaim = repomaps._HolderClaim
 _holder_claim = repomaps._holder_claim
 _entry_project = repomaps._entry_project
@@ -14599,6 +14600,41 @@ def _launching_pass(
         raise
 
 
+def _pass_status_live(
+    claims, registered, *, now, live_units, gone_s, agent_states, agent_tickets, repo_map
+):
+    """`(live, note)`: which `claims` the claiming pass's Status step counts as live.
+
+    Production (`gone_s` None, no injected `live_units`) reads through
+    `production_status_live_keys`, the board sweep's own resolver, so
+    a claim with a live unit and no live registry entry derives
+    Claimed in both. The units are listed here for Status alone: the
+    pass lists them again after the sync for orphan recovery, so what
+    it releases or stops never rests on this earlier read. Injected
+    inputs are used as given, and a caller with no registry inputs
+    keeps liveness unknown (None). Bad settings fall back to the
+    registry inputs without a note: the later read in the same pass
+    reports them and ends it with the usage error.
+    """
+    if gone_s is None and live_units is None and (agent_states, agent_tickets) != (None, None):
+        try:
+            return production_status_live_keys(
+                registered,
+                claims,
+                now=now,
+                mapping=repo_map,
+                agent_states=agent_states,
+                agent_tickets=agent_tickets,
+                read_orphans=production_orphan_inputs,
+            )
+        except settings.SettingsError:
+            pass
+    live = status_live_keys(
+        claims, live_units=live_units, agent_states=agent_states, agent_tickets=agent_tickets
+    )
+    return live, None
+
+
 def _launching_pass_body(
     store,
     out,
@@ -14973,18 +15009,6 @@ def _launching_pass_body(
     read_starved: dict = {}
     pacer_hits: list = []
     budget_skipped: set = set()
-    try:
-        sync_live = status_live_keys(
-            store.claims_all(),
-            live_units=live_units,
-            agent_states=agent_states,
-            agent_tickets=agent_tickets,
-        )
-    except (board.StoreError, sqlite3.Error):
-        # An unreadable claim table degrades the board step to
-        # unknown liveness instead of failing the pass: the per-repo
-        # reads below surface the corruption as store lines.
-        sync_live = None
     sync_order = None
     if project_budgets is not None:
         starred = (
@@ -15002,6 +15026,24 @@ def _launching_pass_body(
         # label meanwhile instead of failing the pass twice.
         sync_projects = ()
     sync_hold_labels, _ = hold_labels_for(sync_projects)
+    try:
+        sync_live, live_note = _pass_status_live(
+            store.claims_all(),
+            sync_projects,
+            now=now,
+            live_units=live_units,
+            gone_s=gone_s,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+            repo_map=repo_map,
+        )
+    except (board.StoreError, sqlite3.Error):
+        # An unreadable claim table degrades the board step to
+        # unknown liveness instead of failing the pass: the per-repo
+        # reads below surface the corruption as store lines.
+        sync_live, live_note = None, None
+    if live_note is not None:
+        print(f"korapy drive: {live_note}", file=err)
     try:
         (
             seen,

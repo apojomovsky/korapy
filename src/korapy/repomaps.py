@@ -9,10 +9,9 @@ the rename verb take these from here, never through the module that
 launches and stops agents.
 
 The same holds for the production liveness inputs below: every
-registry-to-store join goes through the maps above, and the loop pass
-and the board sweep both ask `status_live_keys` which claims count as
-live. Their inputs still differ: the claiming pass feeds it no live
-units when it writes Status (#2439).
+registry-to-store join goes through the maps above, and the claiming
+pass and the board sweep both take the Status live set from
+`production_status_live_keys`.
 """
 
 from collections.abc import Mapping
@@ -376,7 +375,8 @@ def degraded_live_units(registered, *, now, path=None, mapping=None, git=None, r
 
     The one resolver for the dead-unit-listing degradation, shared by
     the input builder of `drive --plan` and `korapy why`
-    (`drive.production_plan_inputs`) and the board sweep
+    (`drive.production_plan_inputs`) and the Status live set of the
+    claiming pass and the board sweep
     (`production_status_live_keys`): when the service manager is
     unreachable no unit reads as live, `problem` is the
     `units.Unreachable` that says why, and the caller keeps its
@@ -394,32 +394,47 @@ def degraded_live_units(registered, *, now, path=None, mapping=None, git=None, r
     return live_units, None
 
 
-def production_status_live_keys(registered, claims, *, now, path=None, mapping=None, git=None):
-    """`(live, note)`: the sweep's Status live set, degraded per source.
+def production_status_live_keys(
+    registered,
+    claims,
+    *,
+    now,
+    path=None,
+    mapping=None,
+    git=None,
+    agent_states=None,
+    agent_tickets=None,
+    read_orphans=None,
+):
+    """`(live, note)`: the Status live set, degraded per source.
 
-    The board sweep's resolver for which claims are live: the live
-    units plus the registry ticket index feed `status_live_keys`
-    over `claims`, every repo a store key through the one
-    short-to-tracker map, resolved once and threaded into both input
-    builders. A dead unit listing degrades to no live units while the
-    registry inputs survive (with a note naming the cause) through
+    The one resolver for which claims are live when Status is derived,
+    read by the board sweep and the claiming pass: the live units
+    plus the registry ticket index feed `status_live_keys` over
+    `claims`, every repo a store key through the one short-to-tracker
+    map, resolved once and threaded into both input builders. A dead
+    unit listing degrades to no live units while the registry inputs
+    survive (with a note naming the cause) through
     `degraded_live_units`, the degradation `drive --plan` and `korapy
-    why` read too. The claiming pass, which writes Status, does not
-    read through here: it counts registry entries only, so a claim
-    with a live unit and no registry entry reads live here and not
-    there (#2439). `path` is the registry dir seam tests inject;
-    production reads the host registry. `git` names the origin-lookup
+    why` read too. `agent_states` and `agent_tickets` are the registry
+    inputs a caller already read (the claiming pass reads them once
+    per pass); with neither, both are read here. `read_orphans` is
+    the `degraded_live_units` seam. `path` is the registry
+    dir seam tests inject; production reads the host registry. `git` names the origin-lookup
     seam for entries without an explicit tracker repo; `mapping` is
     the caller's one per-project short-to-tracker map, built when none
     is given. Raises the settings error when the registry or project
     settings are bad: liveness itself is unknown then, and the caller
     holds every claim instead of demoting on partial knowledge.
     """
-    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
-    agent_states, _, agent_tickets = production_stuck_inputs(
-        registered, now=now, path=path, mapping=mapping
+    if agent_states is None and agent_tickets is None:
+        mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
+        agent_states, _, agent_tickets = production_stuck_inputs(
+            registered, now=now, path=path, mapping=mapping
+        )
+    live_units, problem = degraded_live_units(
+        registered, now=now, path=path, mapping=mapping, git=git, read_orphans=read_orphans
     )
-    live_units, problem = degraded_live_units(registered, now=now, path=path, mapping=mapping)
     note = (
         None
         if problem is None
