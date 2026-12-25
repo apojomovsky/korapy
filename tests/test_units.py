@@ -714,6 +714,14 @@ class DelegationTest(unittest.TestCase):
                 "/fake/cgroup/user.slice/user-1000.slice/cgroup.controllers",
             )
 
+    def test_the_default_reader_closes_the_controllers_file(self):
+        # The suite guard fails this test when the file stays open.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cgroup.controllers")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("cpu memory\n")
+            self.assertEqual(units.read_controllers(path), {"cpu", "memory"})
+
     def test_the_controllers_file_agrees_with_the_service_dir(self):
         for uid in (0, 1000):
             with self.subTest(uid=uid):

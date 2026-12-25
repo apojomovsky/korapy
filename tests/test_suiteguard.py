@@ -10,10 +10,13 @@ temp dirs, and refused calls never reach past the guard.
 
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+import warnings
 
 from tests import suiteguard
 
@@ -206,3 +209,96 @@ class GitShimTest(unittest.TestCase):
         self.assertEqual(len(offenders), len(NETWORK_REMOTES))
         for entry in offenders:
             self.assertIn(self.id(), entry)
+
+
+class LeakTest(unittest.TestCase):
+    """A test that leaves a handle open fails under its own name."""
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-guard-"))
+        self.path = os.path.join(self.tmp, "handle")
+
+    def failures_of(self, body, buffer=False):
+        """The `(test id, message)` failures of one inner test running `body`."""
+
+        class Inner(unittest.TestCase):
+            def test_inner(self):
+                body(self)
+
+        result = unittest.TestResult()
+        result.buffer = buffer
+        Inner("test_inner").run(result)
+        self.assertEqual(result.errors, [])
+        return [(case.id(), text) for case, text in result.failures]
+
+    def assert_leak(self, body, what, buffer=False):
+        failures = self.failures_of(body, buffer)
+        self.assertEqual(len(failures), 1)
+        name, text = failures[0]
+        self.assertTrue(name.endswith("Inner.test_inner"), name)
+        self.assertIn(what, text)
+
+    def test_a_dropped_file_fails_the_test(self):
+        def body(case):
+            open(self.path, "w", encoding="utf-8")
+
+        self.assert_leak(body, "unclosed file")
+
+    def test_a_file_kept_on_the_case_fails_the_test(self):
+        def body(case):
+            case.handle = open(self.path, "w", encoding="utf-8")
+
+        self.assert_leak(body, "unclosed file")
+
+    def test_a_file_in_a_cycle_fails_the_test(self):
+        def body(case):
+            ring = [open(self.path, "w", encoding="utf-8")]
+            ring.append(ring)
+
+        self.assert_leak(body, "unclosed file")
+
+    def test_a_leak_under_buffered_output_fails_the_test(self):
+        def body(case):
+            open(self.path, "w", encoding="utf-8")
+
+        self.assert_leak(body, "unclosed file", buffer=True)
+
+    def test_a_leak_counts_when_the_runner_ignores_warnings(self):
+        def body(case):
+            open(self.path, "w", encoding="utf-8")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assert_leak(body, "unclosed file")
+
+    def test_other_warnings_still_reach_the_runner(self):
+        def body(case):
+            warnings.warn("not a leak", UserWarning, stacklevel=1)
+
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            self.assertEqual(self.failures_of(body), [])
+        self.assertEqual([str(entry.message) for entry in seen], ["not a leak"])
+
+    @unittest.skipIf(sys.version_info < (3, 14), "tempfile does not warn on 3.13 and older")
+    def test_a_dropped_temp_file_fails_the_test(self):
+        def body(case):
+            tempfile.NamedTemporaryFile(dir=self.tmp)
+
+        self.assert_leak(body, "_TemporaryFileWrapper")
+
+    @unittest.skipIf(sys.version_info < (3, 13), "sqlite3 warns from Python 3.13")
+    def test_an_open_database_fails_the_test(self):
+        def body(case):
+            case.conn = sqlite3.connect(self.path)
+
+        self.assert_leak(body, "unclosed database")
+
+    def test_closed_handles_pass(self):
+        def body(case):
+            case.conn = sqlite3.connect(self.path)
+            case.addCleanup(case.conn.close)
+            with open(self.path + ".txt", "w", encoding="utf-8") as case.handle:
+                pass
+
+        self.assertEqual(self.failures_of(body), [])

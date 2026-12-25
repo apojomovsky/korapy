@@ -1898,6 +1898,16 @@ class BackupTest(StoreCase):
             hub.backup_hub(os.path.join(self.tmp.name, "absent.sqlite"), missing_dest)
         self.assertFalse(os.path.exists(missing_dest))
 
+    def test_a_backup_that_cannot_be_secured_closes_both_stores(self):
+        # The suite guard fails this test when a database stays open.
+        from unittest import mock
+
+        dest = os.path.join(self.tmp.name, "unsecured.sqlite")
+        with mock.patch.object(os, "chmod", side_effect=OSError("denied")):
+            with self.assertRaisesRegex(hub.HubError, "cannot secure backup"):
+                hub.backup_hub(self.db, dest)
+        self.assertFalse(os.path.exists(dest))
+
     def test_backup_destination_is_created_owner_only(self):
         dest = os.path.join(self.tmp.name, "hub-backup.sqlite")
         self.assertFalse(os.path.exists(dest))

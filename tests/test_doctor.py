@@ -1366,9 +1366,9 @@ class ProductionHubGathering(unittest.TestCase):
         import urllib.error
         from email.message import Message
 
-        refused = urllib.error.HTTPError(
-            HUB_URL + "/v1/version", 500, "Not Found", Message(), io.BytesIO(b"{}")
-        )
+        fp = io.BytesIO(b"{}")
+        refused = urllib.error.HTTPError(HUB_URL + "/v1/version", 500, "Not Found", Message(), fp)
+        really_close = refused.close
         refused.close = mock.Mock(side_effect=OSError("no fd to close"))
         with mock.patch("urllib.request.urlopen", side_effect=refused):
             probe = doctor.load_hub_probe(HUB_URL, None)
@@ -1376,6 +1376,9 @@ class ProductionHubGathering(unittest.TestCase):
         assert probe is not None
         self.assertEqual(probe.status, "unreachable")
         self.assertIn("500", probe.detail)
+        # Unclosed, the error would warn on the stderr of some later test.
+        really_close()
+        self.assertTrue(fp.closed)
 
     def test_probe_never_logs_the_token(self):
         import threading

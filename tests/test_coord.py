@@ -276,6 +276,16 @@ class CoordApiTest(unittest.TestCase):
             )
 
 
+class WriteEntriesTest(unittest.TestCase):
+    def test_a_failed_write_closes_and_removes_the_temp_file(self):
+        # The suite guard fails this test when the file stays open.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(TypeError):
+                coord._write_entries([{"id": object()}], root=root)
+            left = [name for _dir, _dirs, names in os.walk(root) for name in names]
+        self.assertEqual(left, [])
+
+
 class CoordCliTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
