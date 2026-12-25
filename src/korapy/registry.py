@@ -45,7 +45,7 @@ import re
 import socket
 import time
 
-from korapy import paths, runtimes, settings
+from korapy import cmdtext, paths, runtimes, settings
 
 DIR_NAME = "agents"
 LOCK_NAME = ".lock"
@@ -351,7 +351,7 @@ def busy_command(procs, idle_s, prev=None, now=None, stale_s=None):
     registry default through `usable_bound`, never as no bound, so one
     snapshot after a manager gap never mistakes old burn for fresh
     work. The youngest busy descendant wins; its name is the full
-    command line.
+    command line, with environment values hidden (`cmdtext`).
     Anything unreadable reads idle (None), never busy: busyness needs
     proof. A high lifetime CPU with no advance reads idle.
     """
@@ -368,7 +368,7 @@ def busy_command(procs, idle_s, prev=None, now=None, stale_s=None):
         argv = proc.get("argv")
         if not isinstance(argv, list) or not argv:
             continue
-        name = " ".join(part for part in argv if isinstance(part, str) and part)
+        name = cmdtext.render([part for part in argv if isinstance(part, str) and part])
         if not name:
             continue
         age = proc.get("age_s")

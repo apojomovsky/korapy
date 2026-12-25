@@ -20,7 +20,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from korapy import gitrun
+from korapy import cmdtext, gitrun
 
 #: The driver name, as named by `.gitattributes` and `git config`.
 DRIVER_NAME = "mergiraf"
@@ -323,7 +323,9 @@ def setup_repo(
     try:
         proc = git(["rev-parse", "--show-toplevel"], cwd)
     except Exception as err:
-        raise SetupError(f"cannot find the clone holding {cwd}: {err}") from None
+        raise SetupError(
+            f"cannot find the clone holding {cwd}: {cmdtext.error_text(err)}"
+        ) from None
     if proc is None or getattr(proc, "returncode", 1) != 0:
         raise SetupError(f"cannot find the clone holding {cwd}: not a git repository")
     root = (getattr(proc, "stdout", "") or "").strip()
@@ -346,7 +348,7 @@ def setup_repo(
         try:
             result = git(["config", key, value], root)
         except Exception as err:
-            raise SetupError(f"cannot write {key} in {root}: {err}") from None
+            raise SetupError(f"cannot write {key} in {root}: {cmdtext.error_text(err)}") from None
         if result is None or getattr(result, "returncode", 1) != 0:
             detail = ""
             if result is not None:

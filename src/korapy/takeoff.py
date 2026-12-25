@@ -43,6 +43,7 @@ from typing import NamedTuple
 
 from korapy import (
     addedlines,
+    cmdtext,
     detect,
     gitenv,
     gitrun,
@@ -275,7 +276,9 @@ def _check_base(branch, cwd, ls_remote):
     try:
         sha = ls_remote(branch, cwd)
     except (LsRemoteError, subprocess.TimeoutExpired, OSError) as err:
-        detail = f"cannot read origin/refs/heads/{branch} from the remote: {err}"
+        detail = (
+            f"cannot read origin/refs/heads/{branch} from the remote: {cmdtext.error_text(err)}"
+        )
         return None, Check("base", FAIL, detail, f"git fetch origin {branch}"), True
     if not sha or _git(["cat-file", "-e", sha], cwd).returncode != 0:
         return (
@@ -715,7 +718,7 @@ def _check_commands(
             return Check(
                 "checks",
                 FAIL,
-                f"`{cmd}` could not run: {err}",
+                f"`{cmd}` could not run: {cmdtext.error_text(err)}",
                 f"run `{cmd}` in the worktree and fix what it reports",
             )
         if proc is None or getattr(proc, "returncode", 1) != 0:

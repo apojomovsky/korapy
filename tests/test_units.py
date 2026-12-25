@@ -8,6 +8,7 @@ import fcntl
 import os
 import subprocess
 import tempfile
+import traceback
 import unittest
 from unittest import mock
 
@@ -245,6 +246,18 @@ class RunStepTest(unittest.TestCase):
             with self.subTest(error=error), self.assertRaises(units.Unreachable) as caught:
                 units.run_step(run=FakeRun(error=error), argv=["systemctl"], timeout=30)
             self.assertEqual(caught.exception.exit_code, 3)
+
+    def test_a_seam_raise_shows_the_name_of_a_variable_and_never_its_value(self):
+        argv = ["systemd-run", "--setenv=FAKE_NAME=fake-value", "omp"]
+        fake = FakeRun(error=subprocess.TimeoutExpired(argv, 30))
+        with self.assertRaises(units.Unreachable) as caught:
+            units.run_step(run=fake, argv=argv, timeout=30)
+        # The whole traceback: a chained exception would print the command too.
+        shown = "".join(traceback.format_exception(caught.exception))
+        self.assertIn("FAKE_NAME", str(caught.exception))
+        self.assertIn("timed out", str(caught.exception))
+        self.assertNotIn("fake-value", shown)
+        self.assertEqual(fake.calls, [argv])
 
 
 class HolderTest(unittest.TestCase):
@@ -952,6 +965,24 @@ class StartTest(Dirs):
                 units.start(self.argv("u-1"), session, "u-1", run=fake)
             self.assertNotIsInstance(caught.exception, units.UnitExists)
             self.assertEqual(caught.exception.exit_code, 4)
+        self.assertEqual(units.started_units(session), [])
+
+    def test_a_timed_out_start_shows_names_and_never_values(self):
+        session = self.session()
+        argv = ["systemd-run", "--unit=u-1", "--setenv=FAKE_NAME=fake-value", "omp", "a\nb"]
+        expired = subprocess.TimeoutExpired(argv, units.START_TIMEOUT_S)
+        with mock.patch.object(units.subprocess, "run", side_effect=expired) as ran:
+            with self.assertRaises(units.UnitsError) as caught:
+                units.start(argv, session, "u-1", run=units.default_run)
+        text = str(caught.exception)
+        self.assertIn("cannot start u-1", text)
+        self.assertIn("timed out", text)
+        self.assertIn("FAKE_NAME", text)
+        self.assertNotIn("fake-value", "".join(traceback.format_exception(caught.exception)))
+        self.assertIs(type(caught.exception), units.UnitsError)
+        self.assertEqual(caught.exception.exit_code, 4)
+        # The command that ran is whole: only its display changes.
+        self.assertEqual(ran.call_args.args[0], argv)
         self.assertEqual(units.started_units(session), [])
 
     def test_the_argv_must_name_the_unit_and_the_unit_must_be_well_formed(self):

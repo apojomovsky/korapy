@@ -25,7 +25,7 @@ import subprocess
 import time
 from collections.abc import Mapping
 
-from korapy import paths, settings
+from korapy import cmdtext, paths, settings
 
 UNITS_LOG = "units.log"
 SPAWN_LOCK = "spawn.lock"
@@ -75,7 +75,7 @@ def default_run(argv, timeout):
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
-        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+        return subprocess.CompletedProcess(argv, 127, "", cmdtext.error_text(exc))
 
 
 def run_step(run, argv, timeout):
@@ -93,7 +93,9 @@ def run_step(run, argv, timeout):
     try:
         return run(argv, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise Unreachable(f"cannot run {' '.join(argv)}: {exc}") from exc
+        shown = cmdtext.render(argv)
+        # `from None`: a chained error would print the command whole.
+        raise Unreachable(f"cannot run {shown}: {cmdtext.error_text(exc)}") from None
 
 
 def _check_prefix(prefix):

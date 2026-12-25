@@ -118,18 +118,18 @@ def _heartbeat_systemctl(args, run):
     drive install owns its own: no module but `drive` itself reaches
     a private `drive._` name.
     """
-    from korapy import drive, units
+    from korapy import cmdtext, drive, units
 
     argv = ["systemctl", "--user", *args]
     proc = units.run_step(run, argv, drive.TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
+        raise units.Unreachable(f"cannot run {cmdtext.render(argv)}: {detail}")
     if proc.returncode != 0:
         tail = ((proc.stderr or "").strip().splitlines() or ["failed"])[-1]
         if "failed to connect to bus" in tail.lower() or "no medium found" in tail.lower():
-            raise units.Unreachable(f"cannot run {' '.join(argv)}: {tail}")
-        raise drive.TimerError(f"cannot run {' '.join(argv)}: {tail}")
+            raise units.Unreachable(f"cannot run {cmdtext.render(argv)}: {tail}")
+        raise drive.TimerError(f"cannot run {cmdtext.render(argv)}: {tail}")
 
 
 def install_heartbeat_timer(*, env=None, run=None, korapy_bin=None, beat_s) -> tuple:

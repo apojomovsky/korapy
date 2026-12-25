@@ -725,6 +725,17 @@ class RunHeavyCase(HeavyCase):
         runs = os.path.join(os.environ["KORAPY_STATE"], "heavy", "runs")
         self.assertFalse(os.path.exists(runs))
 
+    def test_the_scope_starts_with_the_real_environment_values(self):
+        # Messages hide the values; the command that runs must not.
+        run = _FakeRunner(code=0)
+        fake = {"FAKE_NAME": "fake-value", "OTHER_NAME": "a=b c"}
+        heavy.run_heavy(["make", "check"], self.tmp, fake, **self._run_kwargs(run))
+        argv = run.calls[0][0]
+        self.assertEqual(
+            [word for word in argv if word.startswith("--setenv")],
+            ["--setenv=FAKE_NAME=fake-value", "--setenv=OTHER_NAME=a=b c"],
+        )
+
     def test_failed_scope_start_raises_a_usage_error(self):
         run = _FakeRunner(code=1, stderr="Failed to start transient scope unit: bad property\n")
         with self.assertRaises(heavy.HeavyError) as ctx:
@@ -755,6 +766,42 @@ class RunHeavyCase(HeavyCase):
         with mock.patch.object(sp, "run", side_effect=sp.TimeoutExpired(["systemd-run"], 30)):
             with self.assertRaises(sp.TimeoutExpired):
                 heavy.default_run(["systemd-run", "--version"], self.tmp, 30)
+
+    def test_default_run_shows_names_and_never_values(self):
+        import subprocess as sp
+
+        argv = ["systemd-run", "--setenv=FAKE_NAME=fake-value", "make"]
+        with mock.patch.object(sp, "run", side_effect=sp.CalledProcessError(5, argv)) as ran:
+            proc = heavy.default_run(argv, self.tmp, 30)
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("FAKE_NAME", proc.stderr)
+        self.assertNotIn("fake-value", proc.stderr)
+        self.assertEqual(ran.call_args.args[0], argv)
+
+    def test_a_reraised_timeout_shows_names_and_never_values(self):
+        import subprocess as sp
+        import traceback
+
+        argv = ["systemd-run", "--setenv=FAKE_NAME=fake-value", "make"]
+        expired = sp.TimeoutExpired(argv, 30, output="out", stderr="err")
+        with mock.patch.object(sp, "run", side_effect=expired):
+            with self.assertRaises(sp.TimeoutExpired) as caught:
+                heavy.default_run(argv, self.tmp, 30)
+        err = caught.exception
+        self.assertEqual((err.timeout, err.output, err.stderr), (30, "out", "err"))
+        self.assertIn("FAKE_NAME", str(err))
+        self.assertNotIn("fake-value", "".join(traceback.format_exception(err)))
+
+    def test_a_failed_release_shows_names_and_never_values(self):
+        import subprocess as sp
+
+        def run(argv, cwd, timeout):
+            raise sp.TimeoutExpired([*argv, "--setenv=FAKE_NAME=fake-value"], timeout)
+
+        with self.assertRaises(heavy.ScopeUnreachable) as caught:
+            heavy.stop_scope("heavy-abc123", run=run)
+        self.assertIn("FAKE_NAME", str(caught.exception))
+        self.assertNotIn("fake-value", str(caught.exception))
 
     def test_stop_scope_needs_its_run_seam(self):
         with self.assertRaises(TypeError):

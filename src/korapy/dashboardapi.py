@@ -18,7 +18,7 @@ import json as json_mod
 import os
 import subprocess
 
-from korapy import paths, serve, settings
+from korapy import cmdtext, paths, serve, settings
 
 
 def _positive_int(raw, name):
@@ -130,7 +130,7 @@ def unit_state_for(run):
     try:
         proc = run(argv)
     except (OSError, subprocess.SubprocessError) as err:
-        return f"unreachable: {err}"
+        return f"unreachable: {cmdtext.error_text(err)}"
     if getattr(proc, "returncode", 1) != 0:
         detail = (getattr(proc, "stderr", "") or "").strip()
         return f"unreachable: {serve.SERVE_UNIT_NAME} cannot be read{(': ' + detail) if detail else ''}"

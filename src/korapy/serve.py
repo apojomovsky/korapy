@@ -52,6 +52,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from korapy import (
     board,
+    cmdtext,
     coord,
     coordevents,
     drivestate,
@@ -2473,12 +2474,12 @@ def _serve_systemctl(args, run):
     proc = units.run_step(run, argv, drivestate.TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
+        raise units.Unreachable(f"cannot run {cmdtext.render(argv)}: {detail}")
     if proc.returncode != 0:
         tail = ((proc.stderr or "").strip().splitlines() or ["failed"])[-1]
         if "failed to connect to bus" in tail.lower() or "no medium found" in tail.lower():
-            raise units.Unreachable(f"cannot run {' '.join(argv)}: {tail}")
-        raise ServeError(f"cannot run {' '.join(argv)}: {tail}")
+            raise units.Unreachable(f"cannot run {cmdtext.render(argv)}: {tail}")
+        raise ServeError(f"cannot run {cmdtext.render(argv)}: {tail}")
 
 
 def install_serve_unit(*, env=None, run=units.default_run, korapy_bin=None, bind, port) -> tuple:
