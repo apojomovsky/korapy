@@ -9,10 +9,12 @@ the real (pure) `checkstamp` helper.
 import importlib.util
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from korapy import checkstamp
 from tests.test_gitrun import graft
@@ -442,6 +444,14 @@ class LocalState(unittest.TestCase):
     def test_a_graft_hides_no_commit(self):
         graft(self.clone, self.base, self.commit("two"))
         self.assertEqual(self.counts(), (0, 1))
+
+
+class GitSeam(unittest.TestCase):
+    def test_a_slow_fetch_or_commit_is_not_stopped(self):
+        done = subprocess.CompletedProcess(["git"], 0, b"ok\n", b"")
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            self.assertEqual(release.default_git(("fetch", "origin"), "/work"), (0, "ok\n"))
+        self.assertIsNone(run.call_args.kwargs["timeout"])
 
 
 class Collect(unittest.TestCase):
