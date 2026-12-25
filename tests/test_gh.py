@@ -26,7 +26,7 @@ class RunTest(unittest.TestCase):
         ):
             gh.run(["issue", "list"], paced=True)
         self.assertEqual(spawn.call_args[0][0], ["/real/gh", "issue", "list"])
-        self.assertIsNone(spawn.call_args[1].get("env"))
+        self.assertTrue(spawn.call_args[1].get("env") is None, "the call sets an environment")
 
     def test_paced_run_without_a_real_gh_is_unavailable(self):
         # Falling back to `gh` by name could re-enter the shim itself,
@@ -60,7 +60,7 @@ class RunTest(unittest.TestCase):
         ):
             gh.run(["issue", "list"])
         self.assertEqual(spawn.call_args[0][0], ["gh", "issue", "list"])
-        self.assertIsNone(spawn.call_args[1].get("env"))
+        self.assertTrue(spawn.call_args[1].get("env") is None, "the call sets an environment")
 
     def test_returns_stdout_on_success(self):
         with mock.patch("subprocess.Popen", return_value=_popen(stdout="hello")):
@@ -144,7 +144,7 @@ class RunPastShimTest(unittest.TestCase):
         ):
             self.assertEqual(gh.run_past_shim(["auth", "token"]), "tok\n")
         self.assertEqual(spawn.call_args[0][0], ["/real/gh", "auth", "token"])
-        self.assertIsNone(spawn.call_args[1].get("env"))
+        self.assertTrue(spawn.call_args[1].get("env") is None, "the call sets an environment")
 
     def test_without_a_real_gh_is_unavailable(self):
         with (

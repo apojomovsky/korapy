@@ -27,3 +27,13 @@ def patch_env(test, **vals):
     patcher.start()
     test.addCleanup(patcher.stop)
     return patcher
+
+
+def env_diff(got, want):
+    """The sorted names whose values differ between two environments.
+
+    Names only, so a failing assert on it prints no value. `None` reads
+    as an empty environment.
+    """
+    got, want = got or {}, want or {}
+    return sorted(name for name in {*got, *want} if got.get(name) != want.get(name))

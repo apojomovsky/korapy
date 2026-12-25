@@ -82,7 +82,7 @@ class SuiteHome(unittest.TestCase):
     def test_no_competing_global_gitconfig_override(self):
         for var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
             with self.subTest(var=var):
-                self.assertNotIn(var, os.environ)
+                self.assertNotIn(var, sorted(os.environ))
 
     def test_the_global_gitconfig_lives_in_the_suite_home(self):
         self.assertTrue(os.path.isfile(os.path.join(os.environ["HOME"], ".gitconfig")))

@@ -38,9 +38,9 @@ class CleanEnvTest(unittest.TestCase):
         self.assertEqual(clean_env(env), {"GIT_CONFIG_NOSYSTEM": "1", "PATH": "/bin"})
 
     def test_defaults_to_the_process_environment(self):
-        with mock.patch.dict(os.environ, {"GIT_DIR": "/x", "KEPT": "1"}):
+        with mock.patch.dict(os.environ, {"GIT_DIR": "/x", "KEPT": "1"}, clear=True):
             got = clean_env()
-        self.assertNotIn("GIT_DIR", got)
+        self.assertEqual(sorted(got), ["KEPT"])
         self.assertEqual(got["KEPT"], "1")
 
     def test_result_is_a_copy(self):

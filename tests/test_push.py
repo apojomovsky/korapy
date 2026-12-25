@@ -6,6 +6,7 @@ import unittest.mock
 from contextlib import redirect_stdout
 
 from korapy import checkstamp, gitrun, push
+from tests import support
 
 
 def _proc(rc=0, out="", err=""):
@@ -281,7 +282,7 @@ class PushEnvTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(git.envs)
         for seen in git.envs:
-            self.assertEqual(seen, self.ENV)
+            self.assertEqual(support.env_diff(seen, self.ENV), [])
 
     def test_no_env_means_no_extra_env_on_any_call(self):
         git = FakeGit()
@@ -289,7 +290,7 @@ class PushEnvTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(git.envs)
         for seen in git.envs:
-            self.assertIsNone(seen)
+            self.assertTrue(seen is None, "the call sets an environment")
 
     def test_default_run_merges_the_env_over_the_process_env(self):
         seen = {}
@@ -315,8 +316,7 @@ class PushEnvTest(unittest.TestCase):
             push.default_run(["git", "status"])
         want = {**os.environ, **gitrun.NO_GRAFTS}
         # Names only: a failure must not print the environment.
-        names = want.keys() | seen["env"].keys()
-        self.assertEqual([n for n in names if want.get(n) != seen["env"].get(n)], [])
+        self.assertEqual(support.env_diff(seen["env"], want), [])
 
 
 class StampTest(unittest.TestCase):

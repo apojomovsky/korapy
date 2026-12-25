@@ -1150,7 +1150,7 @@ class GatherWiring(unittest.TestCase):
 
         from korapy import needsyou
 
-        self.assertNotIn("KORAPY_PROJECT", os.environ)
+        self.assertNotIn("KORAPY_PROJECT", sorted(os.environ))
         self.write_host()
         self.write_project("proj-a", "repo-a", "owner/repo-a")
         self.write_project("proj-b", "repo-b", "owner/repo-b")
@@ -1658,7 +1658,7 @@ class FullServerWithoutAProject(ServeCase):
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(units, "list_units", return_value=[]),
         ):
-            self.assertNotIn("KORAPY_PROJECT", os.environ)
+            self.assertNotIn("KORAPY_PROJECT", sorted(os.environ))
             config_path = os.path.join(env["KORAPY_CONFIG"], settings.HOST_CONFIG_NAME)
             os.makedirs(os.path.dirname(config_path), exist_ok=True)
             with open(config_path, "w", encoding="utf-8") as handle:

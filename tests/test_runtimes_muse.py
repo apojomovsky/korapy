@@ -416,7 +416,7 @@ class WithModels(SessionCase):
 class Env(SessionCase):
     def test_env_points_at_no_home_config(self):
         env = muse.RUNTIME.env(self.sdir)
-        self.assertEqual(env, {})
+        self.assertEqual(sorted(env), [])
         for value in env.values():
             self.assertNotIn(".config/muse", value)
             self.assertNotIn(".local/share/muse", value)
