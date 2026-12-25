@@ -21,8 +21,8 @@ TERM = "Acme Client"
 NO_REF = (1, b"", b"")
 
 
-#: The read of the messages: `git rev-list` lists the commits, twice.
-READ_NAMES = {"rev-list": "log"}
+#: The reads of the messages: `git rev-list` lists the commits, `cat-file` prints one.
+READ_NAMES = {"rev-list": "log", "cat-file": "commit"}
 
 
 def read_name(args):
@@ -35,6 +35,14 @@ def record(sha, message):
     header = b"\ntree 1234\nauthor A <a@example.com> 1 +0000\ngpgsig x\n \n y\n\n"
     body = b"".join(b"    " + line + b"\n" for line in message.split(b"\n"))
     return sha + header + body + b"\x00"
+
+
+def stored(log, sha):
+    """The commit `sha` of a `record` listing as `git cat-file commit` prints it (bytes)."""
+    (found,) = [entry for entry in log.split(b"\x00") if entry.startswith(sha.encode() + b"\n")]
+    header, blank, message = found.partition(b"\n")[2].partition(b"\n\n")
+    lines = message.split(b"\n")
+    return header + blank + b"\n".join(line.removeprefix(b"    ") for line in lines)
 
 
 class RepoCase(unittest.TestCase):
@@ -213,6 +221,109 @@ class VerbTest(RepoCase):
         ops = self.make_ops('[private]\nterms = ["ISO-8859-1", "t@t", "    x"]\n')
         self.land_bytes(b"x\n\nx", "ISO-8859-1")
         self.commit_empty("x")
+        self.assertEqual(self.run_cli("--ops", ops, "--base", self.base), (0, "", ""))
+
+    def land_object(self, kind, content):
+        """Write `content` (bytes) as a git object by hand; returns its name."""
+        path = os.path.join(self.tmp, "object")
+        with open(path, "wb") as handle:
+            handle.write(content)
+        proc = subprocess.run(
+            ["git", "hash-object", "-t", kind, "-w", "--literally", path],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=clean_env(),
+        )
+        return proc.stdout.strip()
+
+    def land_nul(self, message, header=b""):
+        """Check out a commit on the base whose message git's own commit refuses."""
+        who = b"t <t@t> 1 +0000"
+        lines = (
+            b"tree " + self.rev(f"{self.base}^{{tree}}").encode(),
+            b"parent " + self.base.encode(),
+            b"author " + who,
+            b"committer " + who + header,
+        )
+        sha = self.land_object("commit", b"\n".join(lines) + b"\n\n" + message)
+        self.git("checkout", "-q", "-B", "work", sha)
+
+    def test_a_term_after_a_nul_in_a_message_is_found(self):
+        ops = self.make_ops('[private]\nterms = ["example-term"]\n')
+        for message in (
+            b"work\x00example-term",
+            b"work\n\nmore\x00\n\nfor example-term\n",
+            b"\x00\x00example-term\x00",
+            "for example-term".encode("utf-16-le"),
+        ):
+            with self.subTest(message=message):
+                self.land_nul(message)
+                code, out, err = self.run_cli("--ops", ops, "--base", self.base)
+                self.assertEqual((code, err), (1, ""))
+                where = f"commit {self.rev('HEAD')[:8]}"
+                self.assertEqual(out.splitlines()[::2], [f"{where}: example-term (korapy.toml)"])
+
+    def test_text_after_a_nul_that_may_hide_a_term_is_exit_4(self):
+        ops = self.make_ops('[private]\nterms = ["Caf\u00e9"]\n')
+        header = b"\nencoding ISO-8859-1"
+        self.land_nul(b"work\x00" + "Caf\u00e9".encode("latin-1"), header)
+        code, out, err = self.run_cli("--ops", ops, "--base", self.base)
+        self.assertEqual((code, out), (4, ""))
+        self.assertIn("cannot scan: undecodable bytes or NULs", err)
+
+    def test_text_after_a_nul_without_a_term_is_clean(self):
+        ops = self.make_ops('[private]\nterms = ["example-term", "t@t"]\n')
+        self.land_nul(b"work\x00more work")
+        self.assertEqual(self.run_cli("--ops", ops, "--base", self.base), (0, "", ""))
+
+    #: Two lines of an encoded signature; `Zq7Xw` stands for a term they hold by chance.
+    ENCODED = "Zq7Xw" * 12 + "\n" + "Zq7Xw" * 12
+
+    def merge_tag(self, message, name="v1", comment="none"):
+        """Merge a tag with a made-up signature: git copies it, and checks nothing."""
+        self.git("checkout", "-q", "-B", "side", self.base)
+        self.commit_empty("side work")
+        tag = (
+            f"object {self.rev('HEAD')}\ntype commit\ntag {name}\n"
+            f"tagger Tag Maker <maker@example.com> 1 +0000\n\n{message}\n"
+            f"-----BEGIN PGP SIGNATURE-----\nComment: {comment}\n\n{self.ENCODED}\n=ab12\n"
+            "-----END PGP SIGNATURE-----\n"
+        )
+        self.git("update-ref", "refs/tags/v1", self.land_object("tag", tag.encode()))
+        self.git("checkout", "-q", "-B", "work", self.base)
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        self.git(*ident, "merge", "-q", "--no-ff", "-m", "ordinary merge", "v1")
+
+    def test_a_term_in_a_merged_signed_tag_is_found(self):
+        ops = self.make_ops('[private]\nterms = ["example-term"]\n')
+        for tag in (
+            {"message": "release for example-term"},
+            {"message": "release\n\nnotes\n\n  for example-term"},
+            {"message": "release", "name": "v1-example-term"},
+            {"message": "release", "comment": "example-term"},
+        ):
+            with self.subTest(tag=tag):
+                self.merge_tag(**tag)
+                code, out, err = self.run_cli("--ops", ops, "--base", self.base)
+                self.assertEqual((code, err), (1, ""))
+                where = f"commit {self.rev('HEAD')[:8]}"
+                self.assertEqual(out.splitlines()[::2], [f"{where}: example-term (korapy.toml)"])
+
+    def test_a_non_ascii_term_in_a_merged_tag_is_found_whatever_the_commit_names(self):
+        ops = self.make_ops('[private]\nterms = ["Caf\u00e9"]\n')
+        for encoding in ("UTF-8", "ISO-8859-1", "UTF-16"):
+            self.git("config", "i18n.commitEncoding", encoding)
+            with self.subTest(encoding=encoding):
+                self.merge_tag("for Caf\u00e9")
+                code, _, err = self.run_cli("--ops", ops, "--base", self.base)
+                self.assertEqual((code, err), (1, ""))
+
+    def test_the_header_and_the_signature_of_a_merged_tag_are_not_its_message(self):
+        terms = '"maker@example.com", "type commit", "Zq7Xw", "t@t"'
+        ops = self.make_ops(f"[private]\nterms = [{terms}]\n")
+        self.merge_tag("release")
         self.assertEqual(self.run_cli("--ops", ops, "--base", self.base), (0, "", ""))
 
     def test_a_non_ascii_term_is_found_in_either_unicode_form(self):
@@ -788,6 +899,7 @@ class GitFailureTest(unittest.TestCase):
     #: Each git read in `collect`, with the words its failure starts with.
     READS = (
         ("log", "cannot list main..HEAD"),
+        ("commit", "cannot read commit abc123"),
         ("branch", "cannot read the branch name"),
         ("diff", "cannot diff main...HEAD"),
         ("paths", "cannot list the paths in main...HEAD"),
@@ -820,6 +932,8 @@ class GitFailureTest(unittest.TestCase):
             read = read_name(args)
             if read == failing:
                 return failure
+            if read == "commit":
+                return stored(log, args[-1])
             return NO_REF if read == "show-ref" else outputs[read]
 
         out, err = io.StringIO(), io.StringIO()
@@ -884,8 +998,13 @@ class GitFailureTest(unittest.TestCase):
         """The verb over a git whose output is bytes; `reads` replaces an answer."""
         answers = {"log": record(b"abc123", b"ordinary work"), "branch": b"work\n"}
         answers.update({"diff": b"", "paths": b"", "show-ref": NO_REF, **reads})
+
+        def answer(args):
+            read = read_name(args)
+            return stored(answers["log"], args[-1]) if read == "commit" else answers[read]
+
         out, err = io.StringIO(), io.StringIO()
-        with stub_git(lambda args: answers[read_name(args)]):
+        with stub_git(answer):
             with redirect_stdout(out), redirect_stderr(err):
                 code = cli.main(["leakcheck", "--ops", self.ops, "--base", "main", *argv])
         return code, out.getvalue(), err.getvalue()

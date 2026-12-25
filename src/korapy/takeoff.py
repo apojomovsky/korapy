@@ -286,7 +286,7 @@ def _check_base(branch, cwd, ls_remote):
     return sha, Check("base", OK, sha, ""), False
 
 
-def _check_worktree(toplevel, main_clone, root_setting, base_sha, default_branch):
+def _check_worktree(toplevel, main_clone, root_setting, base_sha, default_branch, scrub):
     """The worktree check plus the branch name and its ticket number (or None)."""
     try:
         real_root = worktrees.root(main_clone, root_setting)
@@ -322,7 +322,8 @@ def _check_worktree(toplevel, main_clone, root_setting, base_sha, default_branch
             Check(
                 "worktree",
                 FAIL,
-                f"branch {branch!r} is not <type>/<issue>-<slug>",
+                # Scrubbed before the quoting, which could break up a term.
+                f"branch {scrub(branch)!r} is not <type>/<issue>-<slug>",
                 "check out the ticket branch for this ticket",
             ),
             branch,
@@ -378,17 +379,19 @@ def _leak_terms(ops_root, table, project_name):
 def _scrub(detail, terms):
     """`detail` with every private term replaced, so takeoff output stays pastable.
 
-    The rows that echo repository content (commit messages, added lines,
-    command output) are scrubbed with the same terms the leak check uses:
-    with no leak the text is untouched, with one the term reads `[redacted]`.
-    A non-ASCII term is replaced in either Unicode form, as the leak check finds it.
+    `run_takeoff` passes every row it returns through this, with the same terms
+    the leak check uses: with no leak the text is untouched, with one the term
+    reads `[redacted]`. A check scrubs by itself only what it cuts or quotes.
+    A non-ASCII term is replaced in either Unicode form, as the leak check finds
+    it, and a plain one also as `repr` spells it.
     """
     for term in terms:
         if not term.text:
             continue
         source = term.text
         if term.kind != "pattern":
-            spelled = (term.text, unicodedata.normalize("NFC", term.text))
+            quoted = repr(term.text)[1:-1]
+            spelled = (term.text, unicodedata.normalize("NFC", term.text), quoted)
             source = "|".join(map(re.escape, spelled))
         try:
             regex = re.compile(source, re.IGNORECASE)
@@ -402,7 +405,7 @@ def _scrub(detail, terms):
     return detail
 
 
-def _check_commits(rules, conventional, toplevel, base, scrub):
+def _check_commits(rules, conventional, toplevel, base):
     """Every commit in `<base>..HEAD` passes the commit-msg rules."""
     if not conventional:
         return Check("commits", SKIPPED, "git.commits.conventional is false", "", SKIPPED_BY_CONFIG)
@@ -421,7 +424,7 @@ def _check_commits(rules, conventional, toplevel, base, scrub):
         return Check(
             "commits",
             FAIL,
-            scrub("; ".join(found)),
+            "; ".join(found),
             "reword the commits so each passes the commit-msg rules",
         )
     return Check("commits", OK, "", "")
@@ -450,7 +453,7 @@ def _check_em_dash(enabled, toplevel, base, body_text, scrub):
         return Check(
             "em-dash",
             FAIL,
-            scrub("; ".join(found)),
+            "; ".join(found),
             "replace each em-dash with a comma, colon or period",
         )
     return Check("em-dash", OK, "", "")
@@ -612,7 +615,7 @@ def _planned_checks(wanted):
     return [Check("checks", PLANNED, f"`{cmd}`", "") for cmd in wanted]
 
 
-def _timed_out_row(cmd, err, scrub, timeout_s):
+def _timed_out_row(cmd, err, timeout_s):
     """The checks row for a command killed past `checks.timeout_s`."""
     tail = _expired_tail(err)
     detail = f"`{cmd}` exceeded checks.timeout_s ({timeout_s}s)"
@@ -621,12 +624,12 @@ def _timed_out_row(cmd, err, scrub, timeout_s):
     return Check(
         "checks",
         FAIL,
-        scrub(detail),
+        detail,
         f"raise checks.timeout_s or fix the hang: run `{cmd}` in the worktree",
     )
 
 
-def _failed_row(cmd, code, text, scrub):
+def _failed_row(cmd, code, text):
     """The checks row for a command that exited nonzero, with the tail shown."""
     tail = "\n".join((text or "").splitlines()[-20:])
     detail = f"`{cmd}` exited {code}"
@@ -635,7 +638,7 @@ def _failed_row(cmd, code, text, scrub):
     return Check(
         "checks",
         FAIL,
-        scrub(detail),
+        detail,
         f"run `{cmd}` in the worktree and fix what it reports",
     )
 
@@ -646,7 +649,6 @@ def _check_commands(
     with_test,
     toplevel,
     run_cmd,
-    scrub,
     timeout_s,
     *,
     heavy_cfg=None,
@@ -694,18 +696,18 @@ def _check_commands(
                     starved_ratio=heavy_cfg.starved_ratio,
                 )
             except subprocess.TimeoutExpired as err:
-                return _timed_out_row(cmd, err, scrub, timeout_s)
+                return _timed_out_row(cmd, err, timeout_s)
             except heavy.ScopeUnreachable:
                 raise
             except heavy.HeavyError as err:
                 raise TakeoffError(str(err)) from None
             if result.command_exit != 0:
-                return _failed_row(cmd, result.command_exit, result.output, scrub)
+                return _failed_row(cmd, result.command_exit, result.output)
             continue
         try:
             proc = run_cmd(cmd, toplevel)
         except subprocess.TimeoutExpired as err:
-            return _timed_out_row(cmd, err, scrub, timeout_s)
+            return _timed_out_row(cmd, err, timeout_s)
         except Exception as err:
             return Check(
                 "checks",
@@ -716,7 +718,7 @@ def _check_commands(
         if proc is None or getattr(proc, "returncode", 1) != 0:
             code = getattr(proc, "returncode", "?")
             text = (getattr(proc, "stdout", "") or "") + (getattr(proc, "stderr", "") or "")
-            return _failed_row(cmd, code, text, scrub)
+            return _failed_row(cmd, code, text)
     return Check("checks", OK, "; ".join(f"`{c}`" for c in wanted) if wanted else "", "")
 
 
@@ -781,27 +783,30 @@ def run_takeoff(
         default_branch = resolved["clone.default_branch"]
     if not isinstance(default_branch, str) or not default_branch:
         raise TakeoffError("clone.default_branch must be a non-empty branch name")
-    base, base_check, unreachable = _check_base(default_branch, toplevel, ls_remote)
-    if base is None:
-        return Result(None, [base_check], 3 if unreachable else 1)
-    checks = [base_check]
-    worktree_check, _branch, number = _check_worktree(
-        toplevel, main_clone, resolved["git.worktrees"], base, default_branch
-    )
-    checks.append(worktree_check)
-    rules = _commit_rules()
     project_name = settings.project_path(ops_root) if ops_root else settings.PROJECT_FILE
     found_terms = _leak_terms(ops_root, table, project_name)
 
     def scrub(detail):
         return _scrub(detail, found_terms)
 
+    def report(sha, rows, exit_code):
+        """The one way out: no row leaves unscrubbed."""
+        clean = [row._replace(detail=scrub(row.detail), fix=scrub(row.fix)) for row in rows]
+        return Result(sha, clean, exit_code)
+
+    base, base_check, unreachable = _check_base(default_branch, toplevel, ls_remote)
+    if base is None:
+        return report(None, [base_check], 3 if unreachable else 1)
+    checks = [base_check]
+    worktree_check, _branch, number = _check_worktree(
+        toplevel, main_clone, resolved["git.worktrees"], base, default_branch, scrub
+    )
+    checks.append(worktree_check)
+    rules = _commit_rules()
     if "commits" in skip_set:
         checks.append(_flag_skip("commits"))
     else:
-        checks.append(
-            _check_commits(rules, resolved["git.commits.conventional"], toplevel, base, scrub)
-        )
+        checks.append(_check_commits(rules, resolved["git.commits.conventional"], toplevel, base))
     if body_file is not None:
         try:
             with open(body_file, encoding="utf-8") as handle:
@@ -867,7 +872,6 @@ def run_takeoff(
                     with_test,
                     toplevel,
                     run_cmd,
-                    scrub,
                     timeout_s,
                     heavy_cfg=heavy_cfg,
                     budget=budget,
@@ -879,11 +883,11 @@ def run_takeoff(
                 Check(
                     "checks",
                     FAIL,
-                    scrub(str(gone)),
+                    str(gone),
                     "check the user manager answers, then run takeoff again",
                 )
             )
-            return Result(base, checks, 3)
+            return report(base, checks, 3)
     if any(check.status == FAIL for check in checks):
-        return Result(base, checks, 1)
-    return Result(base, checks, 0)
+        return report(base, checks, 1)
+    return report(base, checks, 0)
