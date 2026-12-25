@@ -45,6 +45,7 @@ from korapy import (
     board,
     boardsweep,
     boardstatus,
+    cmdtext,
     dashboardapi,
     disk,
     eligibility,
@@ -3905,12 +3906,12 @@ def _timer_systemctl(args, run):
     proc = units.run_step(run, argv, TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
+        raise units.Unreachable(f"cannot run {cmdtext.render(argv)}: {detail}")
     if proc.returncode != 0:
         tail = ((proc.stderr or "").strip().splitlines() or ["failed"])[-1]
         if "failed to connect to bus" in tail.lower() or "no medium found" in tail.lower():
-            raise units.Unreachable(f"cannot run {' '.join(argv)}: {tail}")
-        raise TimerError(f"cannot run {' '.join(argv)}: {tail}")
+            raise units.Unreachable(f"cannot run {cmdtext.render(argv)}: {tail}")
+        raise TimerError(f"cannot run {cmdtext.render(argv)}: {tail}")
 
 
 def install_timer(

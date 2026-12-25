@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+from unittest import mock
 
 from tests import suiteguard
 
@@ -209,6 +210,71 @@ class GitShimTest(unittest.TestCase):
         self.assertEqual(len(offenders), len(NETWORK_REMOTES))
         for entry in offenders:
             self.assertIn(self.id(), entry)
+
+
+class ToolShimTest(unittest.TestCase):
+    """A blocked tool names its variables and never shows a value."""
+
+    SPELLINGS = (
+        ["--setenv=FAKE_NAME=fake-value"],
+        ["--setenv", "FAKE_NAME=fake-value"],
+        ["-E", "FAKE_NAME=fake-value"],
+        ["--setenv=FAKE_NAME=one\nfake-value"],
+    )
+
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-guard-"))
+        self.log = os.path.join(self.tmp, "calls.log")
+        self.shim = os.path.join(self.tmp, "systemd-run")
+
+    def call(self, argv):
+        """stderr, the run log and the failure report of one blocked call."""
+        suiteguard._write_script(self.shim, suiteguard._tool_shim("systemd-run", self.log))
+        proc = subprocess.run([self.shim, *argv], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        with open(self.log, encoding="utf-8") as handle:
+            log = handle.read()
+        os.unlink(self.log)
+        report = suiteguard._failure_message(log.splitlines())
+        return {"stderr": proc.stderr, "log": log, "report": report}
+
+    def test_a_blocked_call_shows_the_name_and_never_the_value(self):
+        for spelling in self.SPELLINGS:
+            for where, text in self.call(["--user", *spelling, "make"]).items():
+                with self.subTest(spelling=spelling[0], where=where):
+                    self.assertIn("systemd-run --user", text)
+                    self.assertIn("FAKE_NAME", text)
+                    self.assertNotIn("fake-value", text)
+                    if where != "stderr":
+                        self.assertIn(self.id(), text)
+
+    def test_a_call_is_one_log_entry(self):
+        self.assertEqual(len(self.call(["--user", "a\nb"])["log"].splitlines()), 1)
+
+    def test_a_helper_that_cannot_start_still_records_the_tool(self):
+        with mock.patch.object(sys, "executable", os.path.join(self.tmp, "no-python")):
+            shown = self.call(["--setenv=FAKE_NAME=fake-value"])
+        for where, text in shown.items():
+            with self.subTest(where=where):
+                self.assertIn("systemd-run", text)
+                self.assertNotIn("fake-value", text)
+        self.assertIn(self.id(), shown["log"])
+
+    def test_a_blocked_git_call_shows_the_name_and_never_the_value(self):
+        argv = ["fetch", "https://example.com/acme/lib.git", "--setenv=FAKE_NAME=fake-value"]
+        proc = subprocess.run(
+            [sys.executable, suiteguard.__file__, self.log, real_git(), *argv],
+            cwd=self.tmp,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        for text in (proc.stderr, *suiteguard.read_offenders(self.log)):
+            self.assertIn("git fetch https://example.com/acme/lib.git", text)
+            self.assertIn("FAKE_NAME", text)
+            self.assertNotIn("fake-value", text)
+        self.assertEqual(len(suiteguard.read_offenders(self.log)), 1)
 
 
 class LeakTest(unittest.TestCase):

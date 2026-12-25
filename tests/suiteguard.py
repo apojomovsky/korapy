@@ -25,7 +25,8 @@ fallback covers runners that never call ``load_tests`` (for example
 ``python -m unittest tests.test_x``).
 
 Run as a script (``python suiteguard.py LOG REAL_GIT ARGS...``) it is the git
-wrapper used by the shim.
+wrapper used by the shim. With ``--blocked LOG TOOL ARGS...`` it records and
+reports one blocked call for the other shims.
 """
 
 import atexit
@@ -65,6 +66,7 @@ _SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 _SCP = re.compile(r"^[^/:@]+@[^/:]+:")
 _HOST_PATH = re.compile(r"^[^/:]+:")
 _GIT_VALUE_OPTS = frozenset(("-C", "-c", "--git-dir", "--work-tree", "--namespace"))
+_BLOCKED = "--blocked"
 _REFUSED = "korapy suite: external connection refused"
 
 _LOG = ""  # the run log; install() sets it
@@ -79,6 +81,26 @@ def record(call, log=None):
     caller = os.environ.get(CALLER_ENV, "<no-test>")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(f"{caller}\t{call.replace(chr(10), ' ')}\n")
+
+
+def _shown(argv):
+    """`argv` as the run may print it: environment names, never values."""
+    try:
+        from korapy import cmdtext
+
+        return cmdtext.render(argv)
+    except Exception:
+        # A broken checkout must still record the call, by its tool alone.
+        return f"{argv[0]} <arguments not shown>"
+
+
+def blocked_main(argv):
+    """argv: LOG TOOL ARGS... Record and report one blocked tool call."""
+    log, *command = argv
+    call = _shown(command)
+    record(call, log)
+    sys.stderr.write(f"korapy suite: blocked external call: {call}\n")
+    return 0
 
 
 def read_offenders(path=None):
@@ -172,7 +194,7 @@ def git_main(argv):
     if rest and rest[0] in GIT_NETWORK_VERBS:
         targets = _git_targets(real, global_opts, rest[0], rest[1:])
         if any(_is_external_url(t) for t in targets):
-            call = "git " + " ".join(args)
+            call = _shown(["git", *args])
             record(call, log)
             sys.stderr.write(f"korapy suite: blocked external git call: {call}\n")
             return 1
@@ -305,10 +327,14 @@ _korapy_git_local_only() {
 
 
 def _tool_shim(tool, log):
+    # The arguments can hold environment values, so only the helper prints
+    # them. When it cannot run, the shell still records the tool's name.
+    helper = os.path.abspath(__file__)
     return (
-        f'printf \'%s\\t%s %s\\n\' "${{{CALLER_ENV}:-<no-test>}}" {tool} "$*"'
-        f" >> {shlex.quote(log)}\n"
-        f"printf 'korapy suite: blocked external call: %s %s\\n' {tool} \"$*\" >&2\n"
+        f"{shlex.quote(sys.executable)} {shlex.quote(helper)} {_BLOCKED} "
+        f'{shlex.quote(log)} {tool} "$@" && exit 1\n'
+        f"printf '%s\\t%s\\n' \"${{{CALLER_ENV}:-<no-test>}}\" {tool} >> {shlex.quote(log)}\n"
+        f"printf 'korapy suite: blocked external call: %s\\n' {tool} >&2\n"
         "exit 1\n"
     )
 
@@ -474,4 +500,8 @@ def install():
 
 
 if __name__ == "__main__":
+    # As a script, only the directory of this file is on the path.
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "src"))
+    if sys.argv[1:2] == [_BLOCKED]:
+        sys.exit(blocked_main(sys.argv[2:]))
     sys.exit(git_main(sys.argv[1:]))

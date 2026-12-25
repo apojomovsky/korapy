@@ -1,0 +1,136 @@
+"""Command lines in messages: environment names show, values never do.
+
+Every value here is a fake the test sets itself. A failed assertion prints
+its operands, so no test may use a real environment.
+"""
+
+import pathlib
+import re
+import subprocess
+import unittest
+from unittest import mock
+
+from korapy import accounts, cmdtext, gitrun, push
+
+FAKE = "fake-value"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class RedactTest(unittest.TestCase):
+    def test_each_spelling_keeps_the_name_and_hides_the_value(self):
+        for argv, shown in (
+            (["systemd-run", "--setenv=K=" + FAKE], "systemd-run --setenv=K=<redacted>"),
+            (["systemd-run", "--setenv", "K=" + FAKE], "systemd-run --setenv K=<redacted>"),
+            (["systemd-run", "--seten=K=" + FAKE], "systemd-run --seten=K=<redacted>"),
+            (["systemd-run", "-E", "K=" + FAKE], "systemd-run -E K=<redacted>"),
+            (["systemd-run", "-EK=" + FAKE], "systemd-run -EK=<redacted>"),
+            (["docker", "run", "-e", "K=" + FAKE], "docker run -e K=<redacted>"),
+            (["docker", "run", "--env=K=" + FAKE], "docker run --env=K=<redacted>"),
+            (["docker", "run", "--env", "K=" + FAKE], "docker run --env K=<redacted>"),
+            (
+                ["systemd-run", f"--property=Environment=K={FAKE} L={FAKE}"],
+                "systemd-run --property=Environment=K=<redacted>",
+            ),
+            (
+                ["systemd-run", "-p", "Environment=K=" + FAKE],
+                "systemd-run -p Environment=K=<redacted>",
+            ),
+            (["env", "K=" + FAKE, "L=" + FAKE, "make"], "env K=<redacted> L=<redacted> make"),
+            (["/usr/bin/env", "-i", "K=" + FAKE, "make"], "/usr/bin/env -i K=<redacted> make"),
+            (["env", "-u", "X", "K=" + FAKE, "make"], "env -u X K=<redacted> make"),
+            (["env", "-S", f"K={FAKE} make"], "env -S <redacted>"),
+            (["env", f"-SK={FAKE} make"], "env -S<redacted>"),
+            (["K=" + FAKE, "make"], "K=<redacted> make"),
+        ):
+            with self.subTest(shown=shown):
+                self.assertEqual(cmdtext.render(argv), shown)
+
+    def test_a_value_holding_an_equals_sign_or_a_newline_is_hidden_whole(self):
+        argv = ["systemd-run", f"--setenv=K=a={FAKE}\n{FAKE}", "omp"]
+        self.assertEqual(cmdtext.render(argv), "systemd-run --setenv=K=<redacted> omp")
+
+    def test_words_that_carry_no_environment_stay(self):
+        argv = ["systemd-run", "--unit=u-1", "--setenv=K", "-E", "K", "make", "TEST=1", "a=b"]
+        self.assertEqual(cmdtext.redact(argv), argv)
+
+    def test_the_command_itself_is_not_changed(self):
+        argv = ["systemd-run", "--setenv=K=" + FAKE]
+        cmdtext.render(argv)
+        self.assertEqual(argv, ["systemd-run", "--setenv=K=" + FAKE])
+
+    def test_a_shown_command_is_one_printable_line(self):
+        shown = cmdtext.render(["omp", "one\ntwo\x1b[0m\udcff", "café"])
+        self.assertEqual(shown, "omp one\\ntwo\\x1b[0m\\udcff café")
+
+    def test_a_command_string_is_read_as_a_shell_reads_it(self):
+        self.assertEqual(cmdtext.render(f"K='{FAKE} x' make"), "K=<redacted> make")
+        self.assertEqual(cmdtext.render(f"K='{FAKE}"), "<unreadable command>")
+
+
+class ErrorTextTest(unittest.TestCase):
+    ARGV = ["systemd-run", "--setenv=K=" + FAKE, "omp"]
+
+    def test_a_timeout_says_so_without_the_value(self):
+        self.assertEqual(
+            cmdtext.error_text(subprocess.TimeoutExpired(self.ARGV, 60)),
+            "Command 'systemd-run --setenv=K=<redacted> omp' timed out after 60 seconds",
+        )
+
+    def test_a_failed_command_says_so_without_the_value(self):
+        self.assertEqual(
+            cmdtext.error_text(subprocess.CalledProcessError(5, self.ARGV)),
+            "Command 'systemd-run --setenv=K=<redacted> omp' returned non-zero exit status 5",
+        )
+
+    def test_any_other_error_keeps_its_text(self):
+        self.assertEqual(cmdtext.error_text(OSError("no manager")), "no manager")
+
+
+class PrinterTest(unittest.TestCase):
+    """Seams that never pass an environment today, but quote a command."""
+
+    ARGV = ["git", "--setenv=FAKE_NAME=" + FAKE]
+
+    def error(self):
+        return subprocess.CalledProcessError(5, self.ARGV)
+
+    def assert_shown(self, text):
+        self.assertIn("FAKE_NAME", text)
+        self.assertNotIn(FAKE, text)
+
+    def test_the_push_seam(self):
+        with mock.patch.object(gitrun, "run", side_effect=self.error()):
+            self.assert_shown(push.default_run(self.ARGV).stderr)
+
+    def test_the_git_seam(self):
+        def git(args, cwd):
+            raise self.error()
+
+        with self.assertRaises(gitrun.GitError) as caught:
+            gitrun.attempt(git, [], None, "cannot read")
+        self.assert_shown(str(caught.exception))
+
+    def test_a_reader_note(self):
+        self.assert_shown(accounts.note_detail(self.error()))
+
+
+class OneRendererTest(unittest.TestCase):
+    """No module joins a whole command line into a message by itself."""
+
+    JOINED = re.compile(r"""["'] ["']\.join\((?:argv|args|cmd|command|scope)\)""")
+    #: `changelog.py` runs as a standalone script, without korapy; its one
+    #: command is `git` with arguments it spells itself.
+    EXEMPT = {"scripts/changelog.py"}
+
+    def test_every_printer_goes_through_cmdtext(self):
+        found = []
+        for top in ("src/korapy", "scripts", "tests/suiteguard.py"):
+            path = ROOT / top
+            for file in [path] if path.is_file() else sorted(path.rglob("*.py")):
+                name = file.relative_to(ROOT).as_posix()
+                if name in self.EXEMPT:
+                    continue
+                for number, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+                    if self.JOINED.search(line):
+                        found.append(f"{name}:{number}")
+        self.assertEqual(found, [], "render the command with korapy.cmdtext instead")

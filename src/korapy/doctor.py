@@ -31,6 +31,7 @@ from korapy import (
     backfill,
     boarddoctor,
     boardsweep,
+    cmdtext,
     dashboardapi,
     deps,
     disk,
@@ -597,7 +598,8 @@ def _check_linger(user: str, run: Callable[[Sequence[str]], object]) -> Check:
     try:
         proc = run(argv)
     except (OSError, subprocess.SubprocessError) as err:
-        return Check("linger", "fail", f"loginctl cannot be reached: {err}", _linger_fix())
+        detail = f"loginctl cannot be reached: {cmdtext.error_text(err)}"
+        return Check("linger", "fail", detail, _linger_fix())
     if getattr(proc, "returncode", 1) != 0:
         err = (getattr(proc, "stderr", "") or "").strip()
         detail = f"loginctl cannot be reached{(': ' + err) if err else ''}"

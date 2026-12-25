@@ -71,7 +71,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
-from korapy import gitenv, paths, pressure, resources, settings
+from korapy import cmdtext, gitenv, paths, pressure, resources, settings
 
 #: The version stamped on every ledger row.
 SCHEMA_VERSION = 1
@@ -566,15 +566,16 @@ def default_run(argv, cwd, timeout):
     A program that cannot start raises OSError for the caller to bucket
     (a missing scope program is a lane failure, never a command exit);
     a past-timeout run re-raises TimeoutExpired (the run never
-    completed, so no exit may stand in for it); any other spawn failure
-    reads as exit 127.
+    completed, so no exit may stand in for it), its command showing no
+    environment value; any other spawn failure reads as exit 127.
     """
     try:
         return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise
+    except subprocess.TimeoutExpired as exc:
+        shown = cmdtext.redact(argv)
+        raise subprocess.TimeoutExpired(shown, exc.timeout, exc.output, exc.stderr) from None
     except subprocess.SubprocessError as exc:
-        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+        return subprocess.CompletedProcess(argv, 127, "", cmdtext.error_text(exc))
 
 
 def show_cgroup(unit, run=None):
@@ -653,7 +654,7 @@ def stop_scope(unit, run):
     try:
         proc = run(["systemctl", "--user", "stop", unit], None, 60)
     except (OSError, subprocess.SubprocessError) as err:
-        raise ScopeUnreachable(f"cannot stop scope {unit}: {err}") from None
+        raise ScopeUnreachable(f"cannot stop scope {unit}: {cmdtext.error_text(err)}") from None
     if proc is None or getattr(proc, "returncode", 1) != 0:
         tail = ((getattr(proc, "stderr", "") or "").strip().splitlines() or ["failed"])[-1]
         low = tail.lower()

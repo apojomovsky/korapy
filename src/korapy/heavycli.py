@@ -27,7 +27,7 @@ import os
 import subprocess
 import sys
 
-from korapy import heavy
+from korapy import cmdtext, heavy
 
 OK, NO, UNREACHABLE, USAGE, NO_SLOT = 0, 1, 3, 4, 75
 
@@ -199,7 +199,7 @@ def _cmd_bypass(
             now=now,
         )
     except subprocess.TimeoutExpired as err:
-        _err(f"{' '.join(argv)} timed out after {err.timeout}s")
+        _err(f"{cmdtext.render(argv)} timed out after {err.timeout}s")
         return NO
     except (heavy.HeavyError, settings.SettingsError) as err:
         _err(str(err))
@@ -367,7 +367,7 @@ def cmd_run(
             now=now,
         )
     except subprocess.TimeoutExpired as err:
-        _err(f"{' '.join(argv)} timed out after {err.timeout}s")
+        _err(f"{cmdtext.render(argv)} timed out after {err.timeout}s")
         return NO
     except (heavy.HeavyError, settings.SettingsError) as err:
         _err(str(err))

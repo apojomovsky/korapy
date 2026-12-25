@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import NamedTuple, Protocol
 
-from korapy import paths
+from korapy import cmdtext, paths
 
 ACCOUNTS_FILE = "accounts.toml"
 
@@ -140,7 +140,7 @@ def note_detail(exc: BaseException) -> str:
         if isinstance(filename, str) and filename and filename not in str(exc):
             base = f"{base}: {filename}" if base else filename
         return base
-    return (str(exc).splitlines() or [""])[0]
+    return (cmdtext.error_text(exc).splitlines() or [""])[0]
 
 
 #: The spelling this helper had before it went public; ledger storage

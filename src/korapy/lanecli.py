@@ -15,7 +15,7 @@ import argparse
 import os
 import time
 
-from korapy import lane
+from korapy import cmdtext, lane
 
 OK, NO_SLOT, USAGE = 0, 75, 4
 
@@ -62,7 +62,7 @@ def cmd_run(
         code = runner(argv, root or os.getcwd())
         print(
             f"korapy lane: skipped the {name} lane "
-            f"(no LANE=1 or KORAPY_LANE=1), ran {' '.join(argv)} at once, exit {code}"
+            f"(no LANE=1 or KORAPY_LANE=1), ran {cmdtext.render(argv)} at once, exit {code}"
         )
         return code
     try:
@@ -103,7 +103,7 @@ def cmd_run(
         _err(str(err))
         return USAGE
     print(
-        f"korapy lane: ran {' '.join(argv)} in {result.duration_s:.1f}s "
+        f"korapy lane: ran {cmdtext.render(argv)} in {result.duration_s:.1f}s "
         f"after a {result.waited_s:.1f}s wait, exit {result.exit_code}"
     )
     return result.exit_code

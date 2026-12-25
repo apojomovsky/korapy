@@ -756,6 +756,42 @@ class RunHeavyCase(HeavyCase):
             with self.assertRaises(sp.TimeoutExpired):
                 heavy.default_run(["systemd-run", "--version"], self.tmp, 30)
 
+    def test_default_run_shows_names_and_never_values(self):
+        import subprocess as sp
+
+        argv = ["systemd-run", "--setenv=FAKE_NAME=fake-value", "make"]
+        with mock.patch.object(sp, "run", side_effect=sp.CalledProcessError(5, argv)) as ran:
+            proc = heavy.default_run(argv, self.tmp, 30)
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("FAKE_NAME", proc.stderr)
+        self.assertNotIn("fake-value", proc.stderr)
+        self.assertEqual(ran.call_args.args[0], argv)
+
+    def test_a_reraised_timeout_shows_names_and_never_values(self):
+        import subprocess as sp
+        import traceback
+
+        argv = ["systemd-run", "--setenv=FAKE_NAME=fake-value", "make"]
+        expired = sp.TimeoutExpired(argv, 30, output="out", stderr="err")
+        with mock.patch.object(sp, "run", side_effect=expired):
+            with self.assertRaises(sp.TimeoutExpired) as caught:
+                heavy.default_run(argv, self.tmp, 30)
+        err = caught.exception
+        self.assertEqual((err.timeout, err.output, err.stderr), (30, "out", "err"))
+        self.assertIn("FAKE_NAME", str(err))
+        self.assertNotIn("fake-value", "".join(traceback.format_exception(err)))
+
+    def test_a_failed_release_shows_names_and_never_values(self):
+        import subprocess as sp
+
+        def run(argv, cwd, timeout):
+            raise sp.TimeoutExpired([*argv, "--setenv=FAKE_NAME=fake-value"], timeout)
+
+        with self.assertRaises(heavy.ScopeUnreachable) as caught:
+            heavy.stop_scope("heavy-abc123", run=run)
+        self.assertIn("FAKE_NAME", str(caught.exception))
+        self.assertNotIn("fake-value", str(caught.exception))
+
     def test_stop_scope_needs_its_run_seam(self):
         with self.assertRaises(TypeError):
             heavy.stop_scope("heavy-abc123")  # ty: ignore[missing-argument]

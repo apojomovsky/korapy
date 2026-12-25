@@ -16,6 +16,7 @@ one line. They take the caller's seam, so each module keeps its own fake.
 import functools
 import subprocess
 
+from korapy import cmdtext
 from korapy.gitenv import clean_env
 
 #: How long a diff or log read over a whole range may take.
@@ -139,7 +140,7 @@ def attempt(git, args, cwd, failing, error=GitError):
     except subprocess.TimeoutExpired as err:
         raise error(f"{failing}: git timed out after {err.timeout:g} seconds") from None
     except (OSError, subprocess.SubprocessError) as err:
-        reason = getattr(err, "strerror", None) or str(err)
+        reason = getattr(err, "strerror", None) or cmdtext.error_text(err)
         raise error(f"{failing}: cannot run git: {reason}") from None
 
 

@@ -25,7 +25,7 @@ import os
 import subprocess
 import time
 
-from korapy import checkstamp, gitrun
+from korapy import checkstamp, cmdtext, gitrun
 
 OK, FAILED, API, CONFIG = 0, 1, 3, 4
 
@@ -64,7 +64,7 @@ def default_run(argv, timeout=None, env=None):
         # user's GIT_SSH_COMMAND, and `env` carries GIT_CONFIG_* entries.
         return gitrun.run(argv[1:], timeout=timeout, env={**os.environ, **(env or {})})
     except (OSError, subprocess.SubprocessError) as exc:
-        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+        return subprocess.CompletedProcess(argv, 127, "", cmdtext.error_text(exc))
 
 
 def read_text(path):

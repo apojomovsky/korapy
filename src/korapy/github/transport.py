@@ -50,7 +50,7 @@ import json
 import os
 import urllib.parse
 
-from korapy import settings
+from korapy import cmdtext, settings
 from korapy.github import gh
 
 #: The only host the transport dials: GitHub's REST and GraphQL APIs.
@@ -288,7 +288,9 @@ def _parse_args(args):
     """
     words = [str(word) for word in (args or [])]
     if len(words) < 2 or words[0] != "api":
-        raise gh.GhError("other", f"transport does not run {args!r}: want a `gh api` call")
+        raise gh.GhError(
+            "other", f"transport does not run {cmdtext.redact(args)!r}: want a `gh api` call"
+        )
     rest = list(words[1:])
     if rest and rest[0] in ("-i", "--include"):
         rest = rest[1:]
@@ -319,11 +321,15 @@ def _parse_args(args):
             elif index + 1 < len(rest):
                 following = _split_field(kind + "=" + rest[index + 1])
                 if following is None:
-                    raise gh.GhError("other", f"transport cannot parse field flag in {args!r}")
+                    raise gh.GhError(
+                        "other", f"transport cannot parse field flag in {cmdtext.redact(args)!r}"
+                    )
                 fields.append(following)
                 index += 1
             else:
-                raise gh.GhError("other", f"transport cannot parse field flag in {args!r}")
+                raise gh.GhError(
+                    "other", f"transport cannot parse field flag in {cmdtext.redact(args)!r}"
+                )
             index += 1
             continue
         if word == "--jq" and index + 1 < len(rest):
@@ -338,13 +344,17 @@ def _parse_args(args):
             path = word
             index += 1
             continue
-        raise gh.GhError("other", f"transport does not run {args!r}: unsupported flag {word!r}")
+        raise gh.GhError(
+            "other", f"transport does not run {cmdtext.redact(args)!r}: unsupported flag {word!r}"
+        )
     if path is None:
-        raise gh.GhError("other", f"transport does not run {args!r}: no API path")
+        raise gh.GhError("other", f"transport does not run {cmdtext.redact(args)!r}: no API path")
     if method is None:
         method = "POST" if fields else "GET"
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
-        raise gh.GhError("other", f"transport does not run {args!r}: method {method!r}")
+        raise gh.GhError(
+            "other", f"transport does not run {cmdtext.redact(args)!r}: method {method!r}"
+        )
     body = None
     if fields:
         if method == "GET":
@@ -542,7 +552,9 @@ class HttpTransport:
         method, path, body, jq = _parse_args(args)
         self.last_not_modified = False
         if method == "GET" and path == "graphql":
-            raise gh.GhError("other", f"transport does not run {args!r}: no GET graphql")
+            raise gh.GhError(
+                "other", f"transport does not run {cmdtext.redact(args)!r}: no GET graphql"
+            )
         if path == "graphql":
             request_path, payload = self._graphql_request(body)
         else:
