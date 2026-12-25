@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unicodedata
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -281,17 +282,21 @@ class VerbTest(RepoCase):
     #: Two lines of an encoded signature; `Zq7Xw` stands for a term they hold by chance.
     ENCODED = "Zq7Xw" * 12 + "\n" + "Zq7Xw" * 12
 
-    def merge_tag(self, message, name="v1", comment="none"):
-        """Merge a tag with a made-up signature: git copies it, and checks nothing."""
-        self.git("checkout", "-q", "-B", "side", self.base)
-        self.commit_empty("side work")
+    def signed_tag(self, message, name="v1", comment="none"):
+        """A tag object of `side` with a made-up signature: git checks nothing."""
         tag = (
-            f"object {self.rev('HEAD')}\ntype commit\ntag {name}\n"
+            f"object {self.rev('side')}\ntype commit\ntag {name}\n"
             f"tagger Tag Maker <maker@example.com> 1 +0000\n\n{message}\n"
             f"-----BEGIN PGP SIGNATURE-----\nComment: {comment}\n\n{self.ENCODED}\n=ab12\n"
             "-----END PGP SIGNATURE-----\n"
         )
-        self.git("update-ref", "refs/tags/v1", self.land_object("tag", tag.encode()))
+        return self.land_object("tag", tag.encode())
+
+    def merge_tag(self, message, **tag):
+        """Merge a signed tag of a new commit: git copies the tag into the merge."""
+        self.git("checkout", "-q", "-B", "side", self.base)
+        self.commit_empty("side work")
+        self.git("update-ref", "refs/tags/v1", self.signed_tag(message, **tag))
         self.git("checkout", "-q", "-B", "work", self.base)
         ident = ("-c", "user.name=t", "-c", "user.email=t@t")
         self.git(*ident, "merge", "-q", "--no-ff", "-m", "ordinary merge", "v1")
@@ -310,6 +315,52 @@ class VerbTest(RepoCase):
                 self.assertEqual((code, err), (1, ""))
                 where = f"commit {self.rev('HEAD')[:8]}"
                 self.assertEqual(out.splitlines()[::2], [f"{where}: example-term (korapy.toml)"])
+
+    #: A term inside a line long enough to be one of an encoded signature.
+    LONG = "abcd" * 6 + "exampleterm" + "abcd" * 6
+
+    def test_a_long_line_outside_a_signature_is_scanned(self):
+        ops = self.make_ops('[private]\nterms = ["exampleterm"]\n')
+        begin, end = "-----BEGIN {}-----", "-----END {}-----"
+        for name, lines in (
+            ("no block", [self.LONG]),
+            ("another block", [begin.format("NOTE"), self.LONG, end.format("NOTE")]),
+            ("no end", [begin.format("PGP SIGNATURE"), self.LONG]),
+            ("another end", [begin.format("SSH SIGNATURE"), self.LONG, end.format("NOTE")]),
+            ("past the end", [begin.format("NOTE"), end.format("NOTE"), self.LONG]),
+        ):
+            with self.subTest(name=name):
+                self.merge_tag("\n".join(["release", "", *lines]))
+                code, out, err = self.run_cli("--ops", ops, "--base", self.base)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(": exampleterm (korapy.toml)", out)
+
+    def test_the_encoded_lines_of_each_kind_of_signature_are_left_out(self):
+        for kind in ("PGP SIGNATURE", "SSH SIGNATURE", "SIGNED MESSAGE"):
+            block = f"-----BEGIN {kind}-----\n{self.LONG}\nshort\n-----END {kind}-----"
+            with self.subTest(kind=kind):
+                left = leakcli._without_signature(f"release\n{block}\n{self.LONG}")
+                self.assertEqual(left, f"release\n{block.replace(self.LONG, '')}\n{self.LONG}")
+
+    def test_many_signatures_without_an_end_are_read_fast(self):
+        message = "-----BEGIN PGP SIGNATURE-----\n" * 8000
+        start = time.process_time()
+        self.assertEqual(leakcli._without_signature(message), message)
+        self.assertLess(time.process_time() - start, 1)
+
+    def test_a_term_in_the_second_merged_tag_is_found(self):
+        ops = self.make_ops('[private]\nterms = ["example-term"]\n')
+        self.merge_tag("release")
+        self.git("checkout", "-q", "-B", "side", self.base)
+        self.commit_empty("other side work")
+        tag = self.signed_tag("release for example-term", name="v2")
+        self.git("update-ref", "refs/tags/v2", tag)
+        self.git("checkout", "-q", "-B", "work", self.base)
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        self.git(*ident, "merge", "-q", "--no-ff", "-m", "ordinary merge", "v1", "v2")
+        code, out, err = self.run_cli("--ops", ops, "--base", self.base)
+        self.assertEqual((code, err), (1, ""))
+        self.assertIn(f"commit {self.rev('HEAD')[:8]}: example-term", out)
 
     def test_a_non_ascii_term_in_a_merged_tag_is_found_whatever_the_commit_names(self):
         ops = self.make_ops('[private]\nterms = ["Caf\u00e9"]\n')

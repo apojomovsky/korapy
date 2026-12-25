@@ -36,11 +36,32 @@ _COMMITS = ("rev-list", "--header")
 #: How `rev-list --header` indents a message line.
 _INDENT = "    "
 
-#: A signature in a tag's message, and the encoded lines in it.
-_SIGNATURE = re.compile(
-    r"^-----BEGIN ([A-Z ]+)-----$.*?^-----END \1-----$", re.DOTALL | re.MULTILINE
-)
-_ENCODED = re.compile(r"^[A-Za-z0-9+/=]{40,}$", re.MULTILINE)
+#: The line that starts or ends a block in a tag's message, the blocks that are
+#: a signature to git, and an encoded line in one.
+_EDGE = re.compile(r"-----(BEGIN|END) (.+)-----")
+_SIGNATURES = ("PGP SIGNATURE", "SSH SIGNATURE", "SIGNED MESSAGE")
+_ENCODED = re.compile(r"[A-Za-z0-9+/=]{40,}")
+
+
+def _without_signature(message):
+    """`message` with the long encoded lines of each signature block emptied.
+
+    Only a block that ends counts, and none runs past the next start: all other
+    text is scanned.
+    """
+    lines = message.split("\n")
+    opened = None
+    for number, line in enumerate(lines):
+        edge = _EDGE.fullmatch(line)
+        if edge is None:
+            continue
+        side, kind = edge.groups()
+        if side == "END" and opened is not None and opened[1] == kind:
+            for inside in range(opened[0], number):
+                if _ENCODED.fullmatch(lines[inside]):
+                    lines[inside] = ""
+        opened = (number, kind) if side == "BEGIN" and kind in _SIGNATURES else None
+    return "\n".join(lines)
 
 
 def _merged_tags(header):
@@ -56,7 +77,7 @@ def _merged_tags(header):
     for tag in tags:
         about, _, message = tag.replace("\n ", "\n").partition("\n\n")
         yield from (line[4:] for line in about.split("\n") if line.startswith("tag "))
-        yield _SIGNATURE.sub(lambda block: _ENCODED.sub("", block.group()), message)
+        yield _without_signature(message)
 
 
 def _message(commit, indent=""):

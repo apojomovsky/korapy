@@ -383,15 +383,15 @@ def _scrub(detail, terms):
     the leak check uses: with no leak the text is untouched, with one the term
     reads `[redacted]`. A check scrubs by itself only what it cuts or quotes.
     A non-ASCII term is replaced in either Unicode form, as the leak check finds
-    it, and a plain one also as `repr` spells it.
+    it, and a plain one also as `repr` spells it, alone or beside both quotes.
     """
     for term in terms:
         if not term.text:
             continue
         source = term.text
         if term.kind != "pattern":
-            quoted = repr(term.text)[1:-1]
-            spelled = (term.text, unicodedata.normalize("NFC", term.text), quoted)
+            quoted = (repr(term.text)[1:-1], repr(term.text + "'\"")[1:-4])
+            spelled = (term.text, unicodedata.normalize("NFC", term.text), *quoted)
             source = "|".join(map(re.escape, spelled))
         try:
             regex = re.compile(source, re.IGNORECASE)
@@ -405,7 +405,7 @@ def _scrub(detail, terms):
     return detail
 
 
-def _check_commits(rules, conventional, toplevel, base):
+def _check_commits(rules, conventional, toplevel, base, scrub):
     """Every commit in `<base>..HEAD` passes the commit-msg rules."""
     if not conventional:
         return Check("commits", SKIPPED, "git.commits.conventional is false", "", SKIPPED_BY_CONFIG)
@@ -419,6 +419,9 @@ def _check_commits(rules, conventional, toplevel, base):
         sha, _, message = entry.strip().partition("\x00")
         parents = _git(["rev-list", "--parents", "-n", "1", sha], toplevel).stdout.split()
         for problem in rules.problems(message, len(parents) > 2):
+            # A rule quotes a line; scrubbed before that, as quoting breaks up a term.
+            for line in message.splitlines():
+                problem = problem.replace(repr(line), repr(scrub(line)))
             found.append(f"commit {sha[:7]}: {problem}")
     if found:
         return Check(
@@ -752,8 +755,43 @@ def run_takeoff(
     `heavy_run` is ever called. Usage and configuration problems raise
     TakeoffError (exit 4). Exit 3 returns before any check row, when the
     remote is unreadable; exit 3 also returns the rows so far with a
-    failing checks row, when a lane scope cannot be created.
+    failing checks row, when a lane scope cannot be created. The private
+    terms are scrubbed from every row, and from an error once they are known.
     """
+    found_terms = []
+    try:
+        return _run_gate(
+            path,
+            found_terms,
+            body_file=body_file,
+            with_test=with_test,
+            ops_dir=ops_dir,
+            skips=skips,
+            plan=plan,
+            ls_remote=ls_remote,
+            run_cmd=run_cmd,
+            heavy_run=heavy_run,
+            forge=forge,
+        )
+    except TakeoffError as err:
+        raise TakeoffError(_scrub(str(err), found_terms)) from None
+
+
+def _run_gate(
+    path,
+    found_terms,
+    *,
+    body_file,
+    with_test,
+    ops_dir,
+    skips,
+    plan,
+    ls_remote,
+    run_cmd,
+    heavy_run,
+    forge,
+):
+    """The body of `run_takeoff`; fills the list `found_terms` once it reads them."""
     if ls_remote is None or run_cmd is None or heavy_run is None or forge is None:
         raise TypeError("run_takeoff needs ls_remote, run_cmd, heavy_run and forge seams")
     skip_set = _resolve_skips(skips)
@@ -784,7 +822,7 @@ def run_takeoff(
     if not isinstance(default_branch, str) or not default_branch:
         raise TakeoffError("clone.default_branch must be a non-empty branch name")
     project_name = settings.project_path(ops_root) if ops_root else settings.PROJECT_FILE
-    found_terms = _leak_terms(ops_root, table, project_name)
+    found_terms.extend(_leak_terms(ops_root, table, project_name))
 
     def scrub(detail):
         return _scrub(detail, found_terms)
@@ -806,7 +844,9 @@ def run_takeoff(
     if "commits" in skip_set:
         checks.append(_flag_skip("commits"))
     else:
-        checks.append(_check_commits(rules, resolved["git.commits.conventional"], toplevel, base))
+        checks.append(
+            _check_commits(rules, resolved["git.commits.conventional"], toplevel, base, scrub)
+        )
     if body_file is not None:
         try:
             with open(body_file, encoding="utf-8") as handle:
