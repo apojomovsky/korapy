@@ -10,6 +10,7 @@ import io
 import pathlib
 import re
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -18,13 +19,16 @@ from korapy import (
     cmdtext,
     dashboardapi,
     doctor,
+    drive,
     gitrun,
     heavy,
     heavycli,
     mergesetup,
     push,
     registry,
+    resources,
     takeoff,
+    units,
 )
 from korapy.github import gh, transport
 
@@ -171,6 +175,57 @@ class PrinterTest(unittest.TestCase):
         with self.assertRaises(gh.GhError) as caught:
             transport._parse_args(self.ARGV)
         self.assert_shown(str(caught.exception))
+
+    def test_a_refused_transport_word(self):
+        flag = "--setenv=FAKE_NAME=" + FAKE
+        for argv, why in (
+            (["api", "x", flag], "unsupported flag"),
+            (["api", "x", "-X", flag], "method"),
+        ):
+            with self.subTest(why=why), self.assertRaises(gh.GhError) as caught:
+                transport._parse_args(argv)
+            self.assertIn(f"{why} '--setenv=FAKE_NAME=<redacted>'", str(caught.exception))
+            self.assertNotIn(FAKE.lower(), str(caught.exception).lower())
+
+    def test_a_refused_transport_selector(self):
+        with self.assertRaises(gh.GhError) as caught:
+            transport._apply_jq({}, "--setenv=FAKE_NAME=" + FAKE)
+        self.assert_shown(str(caught.exception))
+
+    def test_the_systemctl_step_of_the_drive_install(self):
+        for code, stderr in ((127, ""), (1, "failed to connect to bus"), (1, "refused")):
+            proc = subprocess.CompletedProcess([], code, "", stderr)
+            with self.subTest(code=code, stderr=stderr):
+                with self.assertRaises((units.Unreachable, drive.TimerError)) as caught:
+                    drive._timer_systemctl(self.ARGV[1:], run=lambda *_, **__: proc)
+                self.assert_shown(str(caught.exception))
+
+    def test_a_timed_out_heavy_command(self):
+        def late(*_, **__):
+            raise subprocess.TimeoutExpired(self.ARGV, 30)
+
+        with tempfile.TemporaryDirectory() as root:
+            for bypass in (None, "a reason"):
+                args = argparse.Namespace(
+                    command=self.ARGV,
+                    timeout=None,
+                    plan=False,
+                    json=False,
+                    bypass=bypass,
+                    role="hand",
+                )
+                err = io.StringIO()
+                with self.subTest(bypass=bypass), contextlib.redirect_stderr(err):
+                    code = heavycli.cmd_run(
+                        args,
+                        root=root,
+                        run_lane=late,
+                        run_bypass=late,
+                        pressure=resources.Pressure(0.0, 90.0, False),
+                    )
+                    self.assertEqual(code, heavycli.NO)
+                    self.assertIn("timed out", err.getvalue())
+                    self.assert_shown(err.getvalue())
 
     def test_a_reader_note(self):
         self.assert_shown(accounts.note_detail(self.error()))

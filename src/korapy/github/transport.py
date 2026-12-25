@@ -273,6 +273,11 @@ def _assign_path(target, segments, value):
         _assign_path(nested, segments[1:], value)
 
 
+def _shown(word):
+    """One refused word for a message, its environment value hidden."""
+    return cmdtext.redact([word])[0]
+
+
 def _parse_args(args):
     """``(method, path, body, jq)`` for one ``gh api`` argv, else `GhError`.
 
@@ -302,15 +307,15 @@ def _parse_args(args):
     while index < len(rest):
         word = rest[index]
         if word in ("--method", "-X") and index + 1 < len(rest):
-            method = rest[index + 1].upper()
+            method = rest[index + 1]
             index += 2
             continue
         if word.startswith("--method="):
-            method = word[len("--method=") :].upper()
+            method = word[len("--method=") :]
             index += 1
             continue
         if word.startswith("-X") and len(word) > 2:
-            method = word[2:].upper()
+            method = word[2:]
             index += 1
             continue
         parsed = _split_field(word)
@@ -345,15 +350,17 @@ def _parse_args(args):
             index += 1
             continue
         raise gh.GhError(
-            "other", f"transport does not run {cmdtext.redact(args)!r}: unsupported flag {word!r}"
+            "other",
+            f"transport does not run {cmdtext.redact(args)!r}: unsupported flag {_shown(word)!r}",
         )
     if path is None:
         raise gh.GhError("other", f"transport does not run {cmdtext.redact(args)!r}: no API path")
     if method is None:
         method = "POST" if fields else "GET"
+    given, method = method, method.upper()
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
         raise gh.GhError(
-            "other", f"transport does not run {cmdtext.redact(args)!r}: method {method!r}"
+            "other", f"transport does not run {cmdtext.redact(args)!r}: method {_shown(given)!r}"
         )
     body = None
     if fields:
@@ -385,7 +392,7 @@ def _apply_jq(payload, expr):
     Anything else fails closed instead of guessing a projection.
     """
     if not isinstance(expr, str) or not expr.startswith(".") or " " in expr:
-        raise gh.GhError("other", f"transport cannot apply --jq {expr!r}")
+        raise gh.GhError("other", f"transport cannot apply --jq {_shown(expr)!r}")
     current = payload
     for part in expr[1:].split("."):
         if not isinstance(current, dict) or part not in current:

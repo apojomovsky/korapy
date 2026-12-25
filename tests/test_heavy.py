@@ -725,6 +725,17 @@ class RunHeavyCase(HeavyCase):
         runs = os.path.join(os.environ["KORAPY_STATE"], "heavy", "runs")
         self.assertFalse(os.path.exists(runs))
 
+    def test_the_scope_starts_with_the_real_environment_values(self):
+        # Messages hide the values; the command that runs must not.
+        run = _FakeRunner(code=0)
+        fake = {"FAKE_NAME": "fake-value", "OTHER_NAME": "a=b c"}
+        heavy.run_heavy(["make", "check"], self.tmp, fake, **self._run_kwargs(run))
+        argv = run.calls[0][0]
+        self.assertEqual(
+            [word for word in argv if word.startswith("--setenv")],
+            ["--setenv=FAKE_NAME=fake-value", "--setenv=OTHER_NAME=a=b c"],
+        )
+
     def test_failed_scope_start_raises_a_usage_error(self):
         run = _FakeRunner(code=1, stderr="Failed to start transient scope unit: bad property\n")
         with self.assertRaises(heavy.HeavyError) as ctx:
