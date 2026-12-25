@@ -851,6 +851,130 @@ class TakeoffCase(unittest.TestCase):
         self.assertNotIn(term, found.detail)
         self.assertIn("[redacted]", found.detail)
 
+    def guard(self, *terms, key="terms", extra=""):
+        """Rewrite the ops file with private `terms`."""
+        listed = ", ".join(f"'{term}'" for term in terms)
+        self.write_ops(
+            f'[[repo]]\nname = "{REPO}"\nclone.path = "{self.main}"\n'
+            f'clone.default_branch = "{MAIN}"\n{extra}[private]\n{key} = [{listed}]\n'
+        )
+
+    def rows(self, result):
+        """Everything the rows of `result` print."""
+        return "\n".join(f"{row.detail}\n{row.fix}" for row in result.checks)
+
+    def test_the_worktree_row_hides_a_term_in_the_branch_name(self):
+        # The zero width space is a character that `repr` spells as an escape.
+        for number, (key, term, text) in enumerate(
+            (
+                ("terms", "example-term", "example-term"),
+                ("terms", "example\u200bterm", "example\u200bterm"),
+                ("patterns", "example.term", "example\u200bterm"),
+            )
+        ):
+            with self.subTest(key=key, term=ascii(term)):
+                self.guard(term, key=key)
+                self.git("checkout", "-q", "-b", f"{text}-work{number}", cwd=self.work)
+                row = self.gate().checks[1]
+                self.assertEqual((row.name, row.status), ("worktree", "fail"))
+                wanted = f"branch '[redacted]-work{number}' is not <type>/<issue>-<slug>"
+                self.assertEqual(row.detail, wanted)
+
+    def test_the_worktree_row_hides_a_term_in_the_path(self):
+        self.guard(os.path.basename(self.tmp))
+        result = takeoff.run_takeoff(
+            self.main,
+            ops_dir=self.ops,
+            ls_remote=self.ls_remote,
+            run_cmd=self.run_cmd,
+            heavy_run=self.heavy_run,
+            forge=FakeForge(),
+        )
+        self.assertIn("[redacted]/main is not a worktree", result.checks[1].detail)
+        self.assertNotIn(os.path.basename(self.tmp), self.rows(result))
+
+    def test_the_base_row_hides_a_term_in_what_the_remote_says(self):
+        self.guard("example-term")
+        self.ls_error = takeoff.LsRemoteError("no route to example-term.example.com")
+        result = self.gate()
+        self.assertEqual(result.exit_code, 3)
+        self.assertIn("no route to [redacted].example.com", result.checks[0].detail)
+
+    def test_the_checks_rows_hide_a_term_in_the_command(self):
+        command = "make example-term"
+        self.guard("example-term", extra=f'checks.takeoff = ["{command}"]\n')
+        broken = OSError("example-term is missing")
+        late = subprocess.TimeoutExpired(command, 9, output=b"example-term")
+        failed = _proc(command, 1, "example-term")
+        for outcome in (failed, late, broken, _proc(command, 0, "")):
+            run_cmd = mock.Mock(side_effect=[outcome])
+            with self.subTest(outcome=type(outcome).__name__):
+                result = self.gate(run_cmd=run_cmd)
+                run_cmd.assert_called_once_with(command, self.work)
+                self.assertIn("`make [redacted]`", result.checks[-1].detail)
+                self.assertNotIn("example-term", self.rows(result))
+        self.assertEqual(self.gate(plan=True).checks[-1].detail, "`make [redacted]`")
+
+    def test_the_commits_row_hides_a_term_the_quoting_spells_another_way(self):
+        self.guard("example\\term")
+        self.git(
+            *("-c", "user.name=t", "-c", "user.email=t@t"),
+            *("commit", "-q", "--allow-empty", "-m", "add example\\term"),
+            cwd=self.work,
+        )
+        row = self.gate().checks[2]
+        self.assertEqual((row.name, row.status), ("commits", "fail"))
+        self.assertIn("'add [redacted]'", row.detail)
+
+    def test_a_scrubbed_row_hides_a_quoted_term_with_an_apostrophe(self):
+        for text in ("O'Example", "O'Exa\\mple", "O'Exa\"mple"):
+            rule = leakguard.Term("term", text, "korapy.toml")
+            for around in ("at {} now", 'at "{}" now', "at '{}' now"):
+                row = repr(around.format(text))
+                with self.subTest(row=row):
+                    self.assertRegex(takeoff._scrub(row, [rule]), r"at .*\[redacted\].* now")
+                    self.assertNotIn("Exa", takeoff._scrub(row, [rule]))
+
+    def test_the_commits_row_hides_what_a_pattern_finds_before_the_quoting(self):
+        self.guard("example.term", key="patterns")
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        message = "add example\u200bterm"
+        self.git(*ident, "commit", "-q", "--allow-empty", "-m", message, cwd=self.work)
+        self.assertIn("'add [redacted]'", self.gate().checks[2].detail)
+
+    def test_the_exit_3_row_of_a_lane_scope_hides_a_term(self):
+        self.write_heavy_ops(takeoff_cmd="make check")
+        with open(os.path.join(self.ops, "korapy.toml"), "a", encoding="utf-8") as handle:
+            handle.write('[private]\nterms = ["example-term"]\n')
+        self.heavy_error = heavy.ScopeUnreachable("cannot start scope example-term")
+        result = self.gate(body_file=None)
+        self.assertEqual(result.exit_code, 3)
+        self.assertEqual(result.checks[-1].detail, "cannot start scope [redacted]")
+
+    def test_the_base_row_hides_a_term_in_the_base_branch_name(self):
+        self.guard("example-term")
+        with open(os.path.join(self.ops, "korapy.toml"), encoding="utf-8") as handle:
+            text = handle.read()
+        self.write_ops(text.replace(f'"{MAIN}"', '"example-term-base"'))
+        self.ls_error = takeoff.LsRemoteError("no route")
+        result = self.gate()
+        self.assertEqual(self.ls_calls[0][0], "example-term-base")
+        self.assertIn("refs/heads/[redacted]-base", result.checks[0].detail)
+        self.assertNotIn("example-term", self.rows(result))
+
+    def test_the_review_row_hides_a_term_in_the_reviewer_name(self):
+        self.guard("example-term")
+        shutil.rmtree(os.environ["KORAPY_SESSIONS"], ignore_errors=True)
+        reviewrecord.write_record(
+            *(REPO, NUMBER, self.head),
+            reviewer="example-term-1",
+            author="author-1",
+            verdict="approve",
+        )
+        result = self.gate()
+        self.assertIn("`[redacted]-1` was not started", result.checks[6].detail)
+        self.assertNotIn("example-term", self.rows(result))
+
     def test_scrubbed_em_dash_line_hides_the_term(self):
         term = "Alpine Schema"
         self.write_ops(
@@ -1847,6 +1971,72 @@ class TakeoffCliCase(unittest.TestCase):
             [c["name"] for c in doc["checks"]],
             ["base", "worktree", "commits", "em-dash", "body", "leak", "review", "checks"],
         )
+
+    def test_cli_output_hides_a_term_in_the_branch_name(self):
+        from korapy import takeoffcli
+        import argparse
+
+        self.case.guard("example-term")
+        self.case.git("checkout", "-q", "-b", "example-term-work", cwd=self.case.work)
+        parser = argparse.ArgumentParser(prog="korapy")
+        sub = parser.add_subparsers(dest="command", required=True)
+        takeoffcli.add_parser(sub, ls_remote=self.case.ls_remote, run_cmd=self.case.run_cmd)
+        for flags in ((), ("--json",)):
+            args = parser.parse_args(["takeoff", "--ops", self.case.ops, *flags, self.case.work])
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = args.func(args)
+            with self.subTest(flags=flags):
+                self.assertEqual((code, err.getvalue()), (1, ""))
+                self.assertIn("branch '[redacted]-work' is not", out.getvalue())
+                self.assertNotIn("example-term", out.getvalue())
+
+    def run_flags(self, *flags):
+        """`(code, stdout, stderr)` of the verb over the ticket worktree."""
+        from korapy import takeoffcli
+        import argparse
+
+        parser = argparse.ArgumentParser(prog="korapy")
+        sub = parser.add_subparsers(dest="command", required=True)
+        takeoffcli.add_parser(sub, ls_remote=self.case.ls_remote, run_cmd=self.case.run_cmd)
+        args = parser.parse_args(["takeoff", "--ops", self.case.ops, *flags, self.case.work])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = args.func(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_output_hides_a_term_with_an_apostrophe_in_a_quoted_subject(self):
+        self.case.guard("x", extra="")
+        with open(os.path.join(self.case.ops, "korapy.toml"), encoding="utf-8") as handle:
+            text = handle.read()
+        self.case.write_ops(text.replace("['x']", '["O\'Example"]'))
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        message = 'add "O\'Example" work'
+        self.case.git(*ident, "commit", "-q", "--allow-empty", "-m", message, cwd=self.case.work)
+        for flags in ((), ("--json",)):
+            code, out, err = self.run_flags(*flags)
+            with self.subTest(flags=flags):
+                self.assertEqual((code, err), (1, ""))
+                self.assertNotIn("Example", out)
+                shown = json.loads(out)["checks"][2]["detail"] if flags else out
+                self.assertIn("'add \"[redacted]\" work'", shown)
+
+    def test_cli_error_line_hides_a_term(self):
+        self.case.guard("example-term")
+        gone = os.path.join(self.case.tmp, "example-term", "missing.md")
+        for flags in ((), ("--json",)):
+            code, out, err = self.run_flags("--body", gone, *flags)
+            with self.subTest(flags=flags):
+                self.assertEqual((code, out), (4, ""))
+                self.assertRegex(err, r"\Akorapy takeoff: cannot read body file [^\n]*\n\Z")
+                self.assertIn("[redacted]/missing.md", err)
+                self.assertNotIn("example-term", err)
+
+    def test_cli_error_before_the_terms_are_known_stays_as_it_is(self):
+        self.case.write_ops("[private]\npatterns = ['example-term(']\n")
+        code, out, err = self.run_flags()
+        self.assertEqual((code, out), (4, ""))
+        self.assertIn("pattern 'example-term(' is invalid", err)
 
     def test_cli_git_that_cannot_run_is_one_line_and_exit_4(self):
         from korapy import cli

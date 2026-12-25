@@ -1,6 +1,7 @@
 """`korapy leakcheck`: the leak guard as a verb.
 
-Scans the commit messages in ``<base>..HEAD``, the current branch name, the
+Scans the commit messages in ``<base>..HEAD`` (with those of the signed tags they
+merged), the current branch name, the
 lines and the paths (new files, copies, rename targets) the branch adds since
 its merge base with the base (``<base>...HEAD``), and a PR body file when
 given, against the ops root's private terms.
@@ -11,6 +12,7 @@ never paste it into the shared side.
 import argparse
 import json
 import os
+import re
 import socket
 import sys
 
@@ -34,33 +36,84 @@ _COMMITS = ("rev-list", "--header")
 #: How `rev-list --header` indents a message line.
 _INDENT = "    "
 
+#: The line that starts or ends a block in a tag's message, the blocks that are
+#: a signature to git, and an encoded line in one.
+_EDGE = re.compile(r"-----(BEGIN|END) (.+)-----")
+_SIGNATURES = ("PGP SIGNATURE", "SSH SIGNATURE", "SIGNED MESSAGE")
+_ENCODED = re.compile(r"[A-Za-z0-9+/=]{40,}")
 
-def _message(commit):
-    """The message in the text of a whole commit.
 
+def _without_signature(message):
+    """`message` with the long encoded lines of each signature block emptied.
+
+    Only a block that ends counts, and none runs past the next start: all other
+    text is scanned.
+    """
+    lines = message.split("\n")
+    opened = None
+    for number, line in enumerate(lines):
+        edge = _EDGE.fullmatch(line)
+        if edge is None:
+            continue
+        side, kind = edge.groups()
+        if side == "END" and opened is not None and opened[1] == kind:
+            for inside in range(opened[0], number):
+                if _ENCODED.fullmatch(lines[inside]):
+                    lines[inside] = ""
+        opened = (number, kind) if side == "BEGIN" and kind in _SIGNATURES else None
+    return "\n".join(lines)
+
+
+def _merged_tags(header):
+    """The name and the message of each signed tag a commit's header holds.
+
+    Git copies a signed tag whole into a ``mergetag`` header when it is merged.
+    Of its signature only the long encoded lines are left out: a short term could
+    be in them by chance.
+    """
+    # A header value goes on in the lines that start with a space.
+    fields = re.split(r"\n(?! )", header)
+    tags = [field.removeprefix("mergetag ") for field in fields if field.startswith("mergetag ")]
+    for tag in tags:
+        about, _, message = tag.replace("\n ", "\n").partition("\n\n")
+        yield from (line[4:] for line in about.split("\n") if line.startswith("tag "))
+        yield _without_signature(message)
+
+
+def _message(commit, indent=""):
+    """The message in the text of a whole commit, then those of the tags it merged.
+
+    `indent` is what starts each message line and is not part of it.
     A header that is not readable was converted from an encoding that is not a
     superset of ASCII: nothing tells where the message starts, so all of it counts.
     """
     if not commit.startswith("tree "):
         return commit
-    _, _, message = commit.partition("\n\n")
+    header, _, message = commit.partition("\n\n")
     lines = message.split("\n")
-    return "\n".join(line.removeprefix(_INDENT) for line in lines).strip("\n")
+    own = "\n".join(line.removeprefix(indent) for line in lines).strip("\n")
+    return "\n".join([own, *_merged_tags(header)])
 
 
-def _messages(base, cwd, git, encoding):
-    """A ``(sha, message)`` pair for each commit, converted to `encoding`.
-
-    ``none`` converts nothing: the bytes as the commit stores them.
-    """
+def _messages(base, cwd, git):
+    """A ``(sha, message)`` pair for each commit, converted to UTF-8."""
     failing = f"cannot list {diffscope.base_name(base)}..HEAD"
-    args = [*_COMMITS, f"--encoding={encoding}", f"{base}..HEAD", "--"]
-    # NUL is the one character a message cannot hold, so it alone separates.
+    args = [*_COMMITS, "--encoding=UTF-8", f"{base}..HEAD", "--"]
+    # Git prints no message past a NUL, so a NUL only ever separates.
     *records, rest = gitrun.read(git, args, cwd, failing, CollectError).split("\x00")
     if rest or not all("\n" in record for record in records):
         raise CollectError(f"{failing}: unexpected git rev-list output")
     split = (record.partition("\n") for record in records)
-    return [(sha, _message(commit)) for sha, _, commit in split]
+    return [(sha, _message(commit, _INDENT)) for sha, _, commit in split]
+
+
+def _stored(sha, cwd, git):
+    """The ``(sha, message)`` pair of the bytes a commit stores, past any NUL.
+
+    One git call for each commit: only `cat-file` prints an object whole.
+    """
+    failing = f"cannot read commit {sha[:8]}"
+    return sha, _message(gitrun.read(git, ["cat-file", "commit", sha], cwd, failing, CollectError))
 
 
 def collect(base, cwd, *, git=gitrun.run, body_file=None):
@@ -68,16 +121,16 @@ def collect(base, cwd, *, git=gitrun.run, body_file=None):
 
     `messages` is a list of ``(sha, message)`` pairs as git reads them, `stored`
     the pairs whose bytes read another way (the commit names an encoding, maybe
-    a wrong one), `branch` the current
+    a wrong one, or git stopped at a NUL), `branch` the current
     branch name (empty when detached), `diff` the unified diff from the merge
     base, `paths` the paths that diff adds, and `body` the body file text
     (None when no file was given). With no merge base there is no diff to
     read, and git's refusal is a `CollectError`.
     """
     shown = diffscope.base_name(base)
-    messages = _messages(base, cwd, git, "UTF-8")
-    known = set(messages)
-    stored = [pair for pair in _messages(base, cwd, git, "none") if pair not in known]
+    messages = _messages(base, cwd, git)
+    whole = [(pair, _stored(pair[0], cwd, git)) for pair in messages]
+    stored = [pair for converted, pair in whole if pair != converted]
     branch = gitrun.read(
         git, ["branch", "--show-current"], cwd, "cannot read the branch name", CollectError
     ).strip()
@@ -104,7 +157,8 @@ def scan_range(messages, stored, branch, diff, paths, body, terms):
 
     With no finding, `CollectError` when undecodable bytes or NULs could hide a term:
     the range is not proven clean. The message names no term and no path. The
-    `stored` readings never refuse: a legacy encoding the commit names is no doubt.
+    `stored` readings refuse only for a NUL, past which git converts nothing: a
+    legacy encoding the commit names is no doubt.
     """
     findings = leakguard.check_messages(messages, terms, stored)
     if branch:
@@ -113,7 +167,8 @@ def scan_range(messages, stored, branch, diff, paths, body, terms):
     findings.extend(leakguard.check_paths(paths, terms))
     if body is not None:
         findings.extend(leakguard.check_body(body, terms))
-    if not findings and leakguard.may_hide(messages, branch, diff, paths, terms):
+    doubtful = [*messages, *(pair for pair in stored if addedlines.NUL in pair[1])]
+    if not findings and leakguard.may_hide(doubtful, branch, diff, paths, terms):
         raise CollectError(
             "cannot scan: undecodable bytes or NULs in the range and a private term is non-ASCII"
         )
