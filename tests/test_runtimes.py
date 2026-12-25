@@ -424,7 +424,7 @@ class OmpHomeProof(SessionCase):
 
     def test_the_environment_carries_no_home_paths(self):
         env = omp.RUNTIME.env(self.sdir)
-        self.assertEqual(env, {})
+        self.assertEqual(sorted(env), [])
         for value in env.values():
             self.assertNotIn(".config/", value)
             self.assertNotIn(".local/share/", value)

@@ -292,7 +292,7 @@ class PurityTest(unittest.TestCase):
         for value in namespace.values():
             self.assertIsNot(value, sys.modules.get("time"))
             self.assertIsNot(value, sys.modules.get("korapy.settings"))
-            self.assertIsNot(value, os.environ)
+            self.assertFalse(value is os.environ, "the module holds os.environ")
         source = inspect.getsource(module)
         for token in (
             "settings",

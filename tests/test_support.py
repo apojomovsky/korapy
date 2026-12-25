@@ -3,6 +3,7 @@
 import fnmatch
 import os
 import unittest
+from unittest import mock
 
 from tests import support
 
@@ -40,35 +41,25 @@ class SupportHelpers(unittest.TestCase):
         self.assertFalse(os.path.exists(tmp.name))
 
     def test_patch_env_sets_values_and_restores_them(self):
-        saved = os.environ.get("KORAPY_SUPPORT_PROBE_OLD")
-        os.environ["KORAPY_SUPPORT_PROBE_OLD"] = "before"
-        os.environ.pop("KORAPY_SUPPORT_PROBE_NEW", None)
         rec = _Recorder()
-        support.patch_env(
-            rec,
-            KORAPY_SUPPORT_PROBE_OLD="after",
-            KORAPY_SUPPORT_PROBE_NEW="added",
-        )
-        try:
-            self.assertEqual(os.environ["KORAPY_SUPPORT_PROBE_OLD"], "after")
-            self.assertEqual(os.environ["KORAPY_SUPPORT_PROBE_NEW"], "added")
-        finally:
-            rec.run_cleanups()
-        self.assertEqual(os.environ["KORAPY_SUPPORT_PROBE_OLD"], "before")
-        self.assertNotIn("KORAPY_SUPPORT_PROBE_NEW", os.environ)
-        if saved is None:
-            del os.environ["KORAPY_SUPPORT_PROBE_OLD"]
-        else:
-            os.environ["KORAPY_SUPPORT_PROBE_OLD"] = saved
+        # Fakes only: the real environment is not even there to print.
+        with mock.patch.dict(os.environ, {"PROBE_OLD": "before"}, clear=True):
+            support.patch_env(rec, PROBE_OLD="after", PROBE_NEW="added")
+            try:
+                self.assertEqual(os.environ["PROBE_OLD"], "after")
+                self.assertEqual(os.environ["PROBE_NEW"], "added")
+            finally:
+                rec.run_cleanups()
+            self.assertEqual(os.environ["PROBE_OLD"], "before")
+            self.assertNotIn("PROBE_NEW", sorted(os.environ))
 
     def test_patch_env_with_no_values_still_cleans_up(self):
         rec = _Recorder()
-        marker = "KORAPY_SUPPORT_PROBE_EMPTY"
-        os.environ.pop(marker, None)
-        support.patch_env(rec)
-        os.environ[marker] = "leaked"
-        rec.run_cleanups()
-        self.assertNotIn(marker, os.environ)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            support.patch_env(rec)
+            os.environ["PROBE_EMPTY"] = "leaked"
+            rec.run_cleanups()
+            self.assertNotIn("PROBE_EMPTY", sorted(os.environ))
 
     def test_support_module_is_not_collected_by_discovery(self):
         self.assertFalse(fnmatch.fnmatch(os.path.basename(support.__file__), "test*.py"))

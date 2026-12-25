@@ -2102,8 +2102,8 @@ class PushEnvTest(OpsCase):
 
     def test_a_persons_shell_carries_no_lane_switch(self):
         with mock.patch.dict(os.environ, clear=True):
-            self.assertNotIn(lane.LANE_VAR, os.environ)
-            self.assertNotIn(lane.LANE_FLAG, os.environ)
+            self.assertNotIn(lane.LANE_VAR, sorted(os.environ))
+            self.assertNotIn(lane.LANE_FLAG, sorted(os.environ))
             self.assertFalse(lane.use_lane(os.environ))
 
     def test_the_fallback_env_reaches_the_unit(self):
@@ -2126,7 +2126,7 @@ class PushEnvTest(OpsCase):
     def test_a_healthy_agent_gets_no_push_env(self):
         self.start(ssh_probe=lambda: True)
         env = self.setenv(self.system.started[-1])
-        self.assertNotIn("GIT_CONFIG_COUNT", env)
+        self.assertNotIn("GIT_CONFIG_COUNT", sorted(env))
 
     def test_neither_path_refuses_before_anything_starts(self):
         with self.assertRaises(launch.LaunchError) as ctx:

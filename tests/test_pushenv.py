@@ -390,7 +390,7 @@ class LaunchEnvTest(unittest.TestCase):
             gh_login=lambda: True,
         )
         self.assertEqual(env["GIT_CONFIG_COUNT"], "4")
-        self.assertIn("ssh://git@github.com:22/", env.values())
+        self.assertTrue("ssh://git@github.com:22/" in env.values(), "no rewrite for the port")
 
     def test_a_healthy_agent_gets_no_extra_env(self):
         env = pushenv.launch_env(
@@ -399,7 +399,7 @@ class LaunchEnvTest(unittest.TestCase):
             ssh_probe=lambda: True,
             gh_login=_refuse,
         )
-        self.assertEqual(env, {})
+        self.assertEqual(sorted(env), [])
 
     def test_a_local_origin_gets_no_extra_env_and_calls_no_seam(self):
         env = pushenv.launch_env(
@@ -408,7 +408,7 @@ class LaunchEnvTest(unittest.TestCase):
             ssh_probe=_refuse,
             gh_login=_refuse,
         )
-        self.assertEqual(env, {})
+        self.assertEqual(sorted(env), [])
 
     def test_neither_path_refuses_naming_both_fixes(self):
         with self.assertRaises(pushenv.PushRefused) as ctx:
