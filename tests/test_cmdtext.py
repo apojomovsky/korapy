@@ -10,7 +10,17 @@ import subprocess
 import unittest
 from unittest import mock
 
-from korapy import accounts, cmdtext, gitrun, push
+from korapy import (
+    accounts,
+    cmdtext,
+    dashboardapi,
+    doctor,
+    gitrun,
+    mergesetup,
+    push,
+    takeoff,
+)
+from korapy.github import gh, transport
 
 FAKE = "fake-value"
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -108,6 +118,33 @@ class PrinterTest(unittest.TestCase):
 
         with self.assertRaises(gitrun.GitError) as caught:
             gitrun.attempt(git, [], None, "cannot read")
+        self.assert_shown(str(caught.exception))
+
+    def test_the_status_and_linger_probes(self):
+        run = mock.Mock(side_effect=self.error())
+        self.assert_shown(dashboardapi.unit_state_for(run))
+        self.assert_shown(doctor._check_linger("someone", run).detail)
+
+    def test_the_takeoff_rows(self):
+        expired = subprocess.TimeoutExpired(self.ARGV, 30)
+        _, row, _ = takeoff._check_base("main", "/w", mock.Mock(side_effect=expired))
+        self.assert_shown(row.detail)
+        run_cmd = mock.Mock(side_effect=self.error())
+        row = takeoff._check_commands(["make"], "", False, "/w", run_cmd, 30)
+        self.assert_shown(row.detail)
+
+    def test_the_merge_setup(self):
+        found = subprocess.CompletedProcess([], 0, "/w\n", "")
+        for answers in ([self.error()], [found, self.error()]):
+            git = mock.Mock(side_effect=answers)
+            with self.subTest(calls=len(answers)):
+                with self.assertRaises(mergesetup.SetupError) as caught:
+                    mergesetup.setup_repo("/w", git=git, available_fn=lambda: False)
+                self.assert_shown(str(caught.exception))
+
+    def test_a_refused_transport_call(self):
+        with self.assertRaises(gh.GhError) as caught:
+            transport._parse_args(self.ARGV)
         self.assert_shown(str(caught.exception))
 
     def test_a_reader_note(self):
