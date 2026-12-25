@@ -327,6 +327,13 @@ class VerbTest(RepoCase):
             ("another block", [begin.format("NOTE"), self.LONG, end.format("NOTE")]),
             ("no end", [begin.format("PGP SIGNATURE"), self.LONG]),
             ("another end", [begin.format("SSH SIGNATURE"), self.LONG, end.format("NOTE")]),
+            (
+                "another start",
+                [
+                    *(begin.format("PGP SIGNATURE"), self.LONG),
+                    *(begin.format("NOTE"), end.format("PGP SIGNATURE")),
+                ],
+            ),
             ("past the end", [begin.format("NOTE"), end.format("NOTE"), self.LONG]),
         ):
             with self.subTest(name=name):
