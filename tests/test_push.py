@@ -5,7 +5,7 @@ import unittest
 import unittest.mock
 from contextlib import redirect_stdout
 
-from korapy import checkstamp, push
+from korapy import checkstamp, gitrun, push
 
 
 def _proc(rc=0, out="", err=""):
@@ -312,7 +312,10 @@ class PushEnvTest(unittest.TestCase):
 
         with unittest.mock.patch.object(push.subprocess, "run", fake_run):
             push.default_run(["git", "status"])
-        self.assertEqual(seen["env"], dict(os.environ))
+        want = {**os.environ, **gitrun.NO_GRAFTS}
+        # Names only: a failure must not print the environment.
+        names = want.keys() | seen["env"].keys()
+        self.assertEqual([n for n in names if want.get(n) != seen["env"].get(n)], [])
 
 
 class StampTest(unittest.TestCase):
