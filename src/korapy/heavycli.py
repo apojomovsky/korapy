@@ -117,13 +117,13 @@ def cmd_status(args, *, state_dir=None, now=None):
     for holder in report["holders"]:
         weight = holder["weight"]
         print(
-            f"heavy: holder {holder['id'][:8]} {' '.join(holder['command'])} "
+            f"heavy: holder {holder['id'][:8]} {cmdtext.render(holder['command'])} "
             f"cpu {weight['cpu_m']}m mem {weight['memory_mb']}MB since {holder['since']}"
         )
     for waiter in report["waiters"]:
         weight = waiter["weight"]
         print(
-            f"heavy: waiter {waiter['id'][:8]} {' '.join(waiter['command'])} "
+            f"heavy: waiter {waiter['id'][:8]} {cmdtext.render(waiter['command'])} "
             f"cpu {weight['cpu_m']}m mem {weight['memory_mb']}MB "
             f"waited {waiter['waited_s']}s"
         )
@@ -140,7 +140,7 @@ def cmd_status(args, *, state_dir=None, now=None):
                 parts.append(str(row["reason"]))
             command = row.get("command")
             if isinstance(command, (list, tuple)):
-                parts.append(" ".join(str(word) for word in command))
+                parts.append(cmdtext.render(command))
             print(" ".join(parts))
     else:
         print("heavy: recent: none yet")
