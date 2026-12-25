@@ -7,6 +7,7 @@ call it made with its own runner, so sharing the body changes nothing.
 import inspect
 import os
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -25,6 +26,7 @@ from korapy import (
     version,
     worktrees,
 )
+from korapy.gitenv import clean_env
 
 ENV = {"PATH": "/bin", "GIT_DIR": "/outer/.git", "GIT_CONFIG_NOSYSTEM": "1"}
 CANNOT_RUN = (
@@ -32,7 +34,7 @@ CANNOT_RUN = (
     (PermissionError(13, "Permission denied", "git"), "cannot run git: Permission denied"),
     (subprocess.TimeoutExpired(["git"], 60), "git timed out after 60 seconds"),
 )
-SCRUBBED = {"PATH": "/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+SCRUBBED = {"PATH": "/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_GRAFT_FILE": "/dev/null/none"}
 
 RAISING: dict = {
     "gitrun.run": gitrun.run,
@@ -67,6 +69,14 @@ FAILURES = (
     subprocess.TimeoutExpired(["git"], 1),
     subprocess.SubprocessError("git"),
 )
+
+
+def graft(repo, commit, *parents):
+    """Make plain git in `repo` read `commit` with `parents` and no others."""
+    info = os.path.join(repo, ".git", "info")
+    os.makedirs(info, exist_ok=True)
+    with open(os.path.join(info, "grafts"), "w", encoding="utf-8") as handle:
+        handle.write(" ".join((commit, *parents)) + "\n")
 
 
 def stub_git(answer):
@@ -183,6 +193,31 @@ class GitRunTest(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=failure):
                 with self.assertRaisesRegex(takeoff.LsRemoteError, reason):
                     takeoff.production_ls_remote("main", "/work")
+
+
+class GraftTest(unittest.TestCase):
+    """The runner reads the parents a push sends, whatever `info/grafts` says."""
+
+    def test_a_graft_hides_no_commit_and_adds_no_noise(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-graft-") as repo:
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env
+                ).stdout.strip()
+
+            env = clean_env()
+            git("init", "-q", "-b", "master")
+            for message in ("one", "two", "three"):
+                git("commit", "-q", "--allow-empty", "-m", message)
+            graft(repo, git("rev-parse", "HEAD"), git("rev-parse", "HEAD~2"))
+            grafts = os.path.join(repo, ".git", "info", "grafts")
+            listing = ["log", "--format=%s"]
+            self.assertEqual(git(*listing), "three\none")
+            # A caller's own environment, even one that names the graft file.
+            for given in (None, env, {**env, "GIT_GRAFT_FILE": grafts}):
+                proc = gitrun.run(listing, repo, env=given)
+                self.assertEqual((proc.stdout, proc.stderr), ("three\ntwo\none\n", ""))
 
 
 class LinesTest(unittest.TestCase):

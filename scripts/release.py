@@ -36,10 +36,15 @@ from collections.abc import Callable
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import checkstamp, gitenv, version as version_mod
+from korapy import checkstamp, diffscope, gitenv, gitrun, version as version_mod
 
 DEFAULT_BRANCH = "master"
 REMOTE = "origin"
+
+#: The remote branch a release must equal, and its name in a message.
+BASE = diffscope.BASE
+BASE_NAME = diffscope.base_name(BASE)
+
 CHANGELOG_NAME = "CHANGELOG.md"
 PYPROJECT_NAME = "pyproject.toml"
 UV_LOCK_NAME = "uv.lock"
@@ -228,19 +233,16 @@ def decide(facts, requested):
         found.append(f"git fetch {REMOTE} failed: the remote state is unknown")
         return found
     if facts.behind is None:
-        found.append(f"{REMOTE}/{DEFAULT_BRANCH} does not resolve: git fetch {REMOTE}")
+        found.append(f"{BASE_NAME} does not resolve: git fetch {REMOTE}")
         return found
     if facts.behind > 0:
-        found.append(
-            f"{facts.behind} commit(s) behind {REMOTE}/{DEFAULT_BRANCH}: "
-            f"git merge {REMOTE}/{DEFAULT_BRANCH}"
-        )
+        found.append(f"{facts.behind} commit(s) behind {BASE_NAME}: git merge {BASE_NAME}")
         return found
     if facts.ahead is None:
-        found.append(f"push state with {REMOTE}/{DEFAULT_BRANCH} is unknown: git fetch {REMOTE}")
+        found.append(f"push state with {BASE_NAME} is unknown: git fetch {REMOTE}")
         return found
     if facts.ahead > 0:
-        found.append(f"{facts.ahead} commit(s) ahead of {REMOTE}/{DEFAULT_BRANCH}: push first")
+        found.append(f"{facts.ahead} commit(s) ahead of {BASE_NAME}: push first")
         return found
     if facts.tags is None:
         found.append("could not list tags: git tag --list failed")
@@ -327,14 +329,11 @@ def plan(facts, requested):
 
 
 def default_git(args, cwd):
-    """The git seam: `(returncode, stdout)` for `git args` in `cwd`."""
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        env=gitenv.clean_env(),
-    )
+    """The git seam: `(returncode, stdout)` for `git args` in `cwd`.
+
+    No time limit: a fetch waits for the network, a commit for its hooks.
+    """
+    proc = gitrun.run(args, cwd, timeout=None)
     return proc.returncode, proc.stdout
 
 
@@ -458,13 +457,11 @@ def collect(cwd, seams):
         fetch_code, _ = seams.run_git(("fetch", REMOTE), cwd)
         fetch_ok = fetch_code == 0
     if fetch_ok:
-        raw = _lines(seams, ("rev-list", "--count", f"HEAD..{REMOTE}/{DEFAULT_BRANCH}"), cwd)
+        raw = _lines(seams, ("rev-list", "--count", f"HEAD..{BASE}"), cwd)
         if raw is not None:
             try:
                 behind = int(raw.strip())
-                raw_ahead = _lines(
-                    seams, ("rev-list", "--count", f"{REMOTE}/{DEFAULT_BRANCH}..HEAD"), cwd
-                )
+                raw_ahead = _lines(seams, ("rev-list", "--count", f"{BASE}..HEAD"), cwd)
                 ahead = int(raw_ahead.strip()) if raw_ahead is not None else None
             except ValueError:
                 behind = ahead = None
@@ -611,7 +608,7 @@ def describe_release(facts, requested, out):
         f"release: version {version_mod.format_version(requested)} "
         f"(last tag {tag_name(last) if last else 'none'})"
     )
-    out(f"release: branch {facts.branch}, clean, in sync with {REMOTE}/{DEFAULT_BRANCH}")
+    out(f"release: branch {facts.branch}, clean, in sync with {BASE_NAME}")
     out(
         f"release: {CHANGELOG_NAME} carries [{version_mod.format_version(requested)}] with Highlights"
     )

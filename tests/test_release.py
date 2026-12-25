@@ -1,18 +1,24 @@
 """The release script (`scripts/release.py`): every gate fires in a test.
 
 Pure checks run directly; `collect`, dry runs and real runs go through
-fake git and filesystem seams, so no test shells out, reads the real
-tree, or touches the network. The one stamp test builds its proof with
+fake git and filesystem seams, so no test reads the real tree or touches
+the network. `LocalState` alone runs git, in a scratch clone. The one stamp test builds its proof with
 the real (pure) `checkstamp` helper.
 """
 
 import importlib.util
 import io
+import os
+import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from korapy import checkstamp
+from tests.test_gitrun import graft
+from tests.test_reviewrecord import git_in
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "release.py"
 _spec = importlib.util.spec_from_file_location("release_script", SCRIPT)
@@ -400,6 +406,54 @@ class RefusalCode(unittest.TestCase):
         self.assertEqual(release.refusal_code(good_facts(), []), 1)
 
 
+class LocalState(unittest.TestCase):
+    """The counts are against the remote branch, whatever the clone holds."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-release-")
+        self.addCleanup(tmp.cleanup)
+        origin = os.path.join(tmp.name, "origin.git")
+        self.clone = os.path.join(tmp.name, "clone")
+        git_in(tmp.name, "init", "-q", "--bare", "-b", "master", origin)
+        git_in(tmp.name, "init", "-q", "-b", "master", self.clone)
+        git_in(self.clone, "remote", "add", "origin", origin)
+        self.base = self.commit("one")
+        git_in(self.clone, "push", "-q", "origin", "master")
+
+    def commit(self, message):
+        git_in(self.clone, "commit", "-q", "--allow-empty", "-m", message)
+        return git_in(self.clone, "rev-parse", "HEAD")
+
+    def counts(self):
+        seams = release.Seams(read=lambda path: CHANGELOG, now=lambda: NOW, stamp=lambda tree: "")
+        facts = release.collect(self.clone, seams)
+        return facts.behind, facts.ahead
+
+    def test_a_tag_named_like_the_base_hides_no_commit(self):
+        ahead = self.commit("two")
+        git_in(self.clone, "tag", "origin/master", ahead)
+        self.assertEqual(self.counts(), (0, 1))
+        git_in(self.clone, "push", "-q", "origin", "master")
+        git_in(self.clone, "reset", "-q", "--hard", self.base)
+        git_in(self.clone, "tag", "-f", "origin/master", self.base)
+        self.assertEqual(self.counts(), (1, 0))
+
+    def test_the_base_is_the_branch_the_release_fetches_and_pushes(self):
+        self.assertEqual(release.BASE_NAME, f"{release.REMOTE}/{release.DEFAULT_BRANCH}")
+
+    def test_a_graft_hides_no_commit(self):
+        graft(self.clone, self.base, self.commit("two"))
+        self.assertEqual(self.counts(), (0, 1))
+
+
+class GitSeam(unittest.TestCase):
+    def test_a_slow_fetch_or_commit_is_not_stopped(self):
+        done = subprocess.CompletedProcess(["git"], 0, b"ok\n", b"")
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            self.assertEqual(release.default_git(("fetch", "origin"), "/work"), (0, "ok\n"))
+        self.assertIsNone(run.call_args.kwargs["timeout"])
+
+
 class Collect(unittest.TestCase):
     def test_facts_come_from_the_seams(self):
         git = FakeGit(
@@ -409,8 +463,8 @@ class Collect(unittest.TestCase):
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
                 ("fetch", "origin"): (0, ""),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             }
         )
@@ -443,8 +497,8 @@ class Collect(unittest.TestCase):
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
                 ("fetch", "origin"): (1, "fatal: unable to connect\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             }
         )
@@ -470,8 +524,8 @@ class Collect(unittest.TestCase):
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
                 ("fetch", "origin"): (0, ""),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             }
         )
@@ -584,8 +638,8 @@ class Collect(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (1, "fatal: not a git repository\n"),
             }
         )
@@ -608,8 +662,8 @@ class Collect(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (
                     1,
                     "fatal: no such ref\n",
                 ),
@@ -637,8 +691,8 @@ class DryRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={
@@ -686,7 +740,10 @@ class DryRun(unittest.TestCase):
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
                 ("fetch", "origin"): (0, ""),
-                ("rev-list", "--count", "HEAD..origin/master"): (1, "fatal: no such ref\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (
+                    1,
+                    "fatal: no such ref\n",
+                ),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={"/repo/CHANGELOG.md": CHANGELOG},
@@ -705,8 +762,11 @@ class DryRun(unittest.TestCase):
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
                 ("fetch", "origin"): (0, ""),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (1, "fatal: no such ref\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (
+                    1,
+                    "fatal: no such ref\n",
+                ),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={"/repo/CHANGELOG.md": CHANGELOG},
@@ -761,8 +821,8 @@ class DryRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, " M pyproject.toml\n"),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={"/repo/CHANGELOG.md": CHANGELOG},
@@ -794,8 +854,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
@@ -837,8 +897,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={
@@ -862,8 +922,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (1, "fatal: pathspec failed\n"),
             },
@@ -885,8 +945,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (1, "fatal: hook declined\n"),
@@ -909,8 +969,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
@@ -938,8 +998,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={
@@ -965,8 +1025,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (1, "fatal: pathspec failed\n"),
             },
@@ -992,8 +1052,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("checkout", "--", "pyproject.toml", "uv.lock"): (
                     1,
@@ -1021,8 +1081,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (1, "fatal: hook declined\n"),
@@ -1049,8 +1109,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={
@@ -1080,8 +1140,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("reset", "HEAD", "--", "pyproject.toml", "uv.lock"): (
                     1,
@@ -1110,8 +1170,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("reset", "HEAD", "--", "pyproject.toml", "uv.lock"): (
                     1,
@@ -1145,8 +1205,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("reset", "HEAD", "--", "pyproject.toml", "uv.lock"): (1, ""),
                 ("checkout", "--", "pyproject.toml", "uv.lock"): (2, ""),
@@ -1173,8 +1233,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
                 ("add", "pyproject.toml", "uv.lock"): (0, ""),
                 ("commit", "-m", "chore(release): v0.2.0"): (0, ""),
@@ -1205,8 +1265,8 @@ class RealRun(unittest.TestCase):
                 ("status", "--porcelain"): (0, ""),
                 ("rev-parse", "HEAD"): (0, "abc123\n"),
                 ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
-                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
-                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("rev-list", "--count", "HEAD..refs/remotes/origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "refs/remotes/origin/master..HEAD"): (0, "0\n"),
                 ("tag", "--list", "v*"): (0, "v0.1.0\n"),
             },
             files={

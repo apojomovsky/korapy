@@ -14,7 +14,7 @@ from unittest import mock
 from korapy import addedlines, cli, leakcli, settings
 from korapy.gitenv import clean_env
 from tests.test_addedlines import BINARY_LOOKING, BLOB
-from tests.test_gitrun import NOT_NEWLINES, stub_git
+from tests.test_gitrun import NOT_NEWLINES, graft, stub_git
 
 TERM = "Acme Client"
 
@@ -879,6 +879,16 @@ class LocalRefTest(TermRepo):
         self.git("add", "-A")
         self.commit("add example-term")
         self.git("replace", self.rev("HEAD"), clean)
+        code, out, err = self.run_cli("--ops", self.ops)
+        self.assertEqual((code, err), (1, ""))
+        for where in ("commit ", "diff example-term.md:1: ", "path example-term.md: "):
+            self.assertIn(f"\n{where}", f"\n{out}")
+
+    def test_a_graft_hides_no_message_line_or_path(self):
+        self.write("example-term.md", "example-term\n")
+        self.git("add", "-A")
+        self.commit("add example-term")
+        graft(self.repo, self.base, self.rev("HEAD"))
         code, out, err = self.run_cli("--ops", self.ops)
         self.assertEqual((code, err), (1, ""))
         for where in ("commit ", "diff example-term.md:1: ", "path example-term.md: "):

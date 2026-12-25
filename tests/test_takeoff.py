@@ -30,7 +30,7 @@ from korapy import (
 )
 from korapy.gitenv import clean_env
 from tests.test_forge import FakeForge
-from tests.test_gitrun import NOT_NEWLINES, stub_git
+from tests.test_gitrun import NOT_NEWLINES, graft, stub_git
 from tests.test_leakcli import read_name
 from tests.test_reviewrecord import prove_reviewer
 
@@ -756,6 +756,24 @@ class TakeoffCase(unittest.TestCase):
         self.commit("feat(thing): add notes", cwd=self.work)
         self.git("replace", "HEAD", self.head, cwd=self.work)
         result = self.gate()
+        self.assertEqual(self.status(result, "em-dash"), "fail")
+        self.assertEqual(self.status(result, "leak"), "fail")
+
+    def test_a_graft_hides_no_em_dash_and_no_term(self):
+        self.write_ops(
+            "[[repo]]\n"
+            f'name = "{REPO}"\n'
+            f'clone.path = "{self.main}"\n'
+            f'clone.default_branch = "{MAIN}"\n'
+            "[private]\n"
+            'terms = ["example-term"]\n'
+        )
+        self.write("notes.txt", "example-term \u2014 two\n", root=self.work)
+        self.git("add", "-A", cwd=self.work)
+        self.commit("feat(thing): add notes", cwd=self.work)
+        graft(self.main, self.base, self.rev("HEAD", cwd=self.work))
+        result = self.gate()
+        self.assertEqual(self.status(result, "worktree"), "ok")
         self.assertEqual(self.status(result, "em-dash"), "fail")
         self.assertEqual(self.status(result, "leak"), "fail")
 

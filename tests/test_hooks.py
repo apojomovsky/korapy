@@ -10,6 +10,7 @@ from importlib import resources
 from pathlib import Path
 
 from korapy import gitrun, rangescan
+from tests.test_gitrun import graft
 
 HOOKS = Path(__file__).resolve().parent.parent / ".githooks"
 
@@ -861,6 +862,15 @@ class PackagedHooks(unittest.TestCase):
         packaged = resources.files("korapy").joinpath("hooks/commit-msg").read_bytes()
         self.assertEqual(packaged, (HOOKS / "commit-msg").read_bytes())
 
+    def test_every_hook_reads_history_like_the_runner(self):
+        ((name, value),) = gitrun.NO_GRAFTS.items()
+        packaged = resources.files("korapy").joinpath("hooks/pre-push").read_text("utf-8")
+        hooks = [(HOOKS / hook).read_text("utf-8") for hook in ("pre-commit", "pre-push")]
+        for text in (packaged, *hooks):
+            reads = [line for line in text.splitlines() if gitrun.REAL_OBJECTS in line]
+            self.assertEqual(len(reads), 1)
+            self.assertIn(f"{name}={value} ", reads[0])
+
     def test_pre_push_ships_the_guard_block_verbatim(self):
         repo_lines = (HOOKS / "pre-push").read_text().splitlines()
         end = next(i for i, line in enumerate(repo_lines) if line == "done")
@@ -928,6 +938,19 @@ class PackagedHookRuns(unittest.TestCase):
         child = git(self.repo, "commit-tree", "-p", remote, "-m", "x", "HEAD^{tree}", env=self.env)
         replaced = git(self.repo, "replace", rewritten, child.stdout.strip(), env=self.env)
         self.assertEqual(replaced.returncode, 0, replaced.stderr)
+        proc = self.run_pre_push(f"refs/heads/x {rewritten} refs/heads/x {remote}\n")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("refusing a force push", proc.stderr)
+
+    def test_a_graft_hides_no_force_push(self):
+        def rev(name):
+            return git(self.repo, "rev-parse", name, env=self.env).stdout.strip()
+
+        remote = rev("HEAD")
+        amended = git(self.repo, "commit", "-q", "--amend", "-m", "chore: three", env=self.env)
+        self.assertEqual(amended.returncode, 0, amended.stderr)
+        rewritten = rev("HEAD")
+        graft(str(self.repo), rewritten, remote)
         proc = self.run_pre_push(f"refs/heads/x {rewritten} refs/heads/x {remote}\n")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("refusing a force push", proc.stderr)
