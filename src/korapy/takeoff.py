@@ -38,6 +38,7 @@ import importlib.util
 import os
 import re
 import subprocess
+import unicodedata
 from typing import NamedTuple
 
 from korapy import (
@@ -47,6 +48,7 @@ from korapy import (
     gitrun,
     heavy,
     leakcli,
+    leakguard,
     mergeup,
     prompts,
     prose,
@@ -379,15 +381,24 @@ def _scrub(detail, terms):
     The rows that echo repository content (commit messages, added lines,
     command output) are scrubbed with the same terms the leak check uses:
     with no leak the text is untouched, with one the term reads `[redacted]`.
+    A non-ASCII term is replaced in either Unicode form, as the leak check finds it.
     """
     for term in terms:
-        if term.kind == "pattern":
-            try:
-                detail = re.compile(term.text, re.IGNORECASE).sub("[redacted]", detail)
-            except re.error:
-                continue
-        elif term.text:
-            detail = re.compile(re.escape(term.text), re.IGNORECASE).sub("[redacted]", detail)
+        if not term.text:
+            continue
+        source = term.text
+        if term.kind != "pattern":
+            spelled = (term.text, unicodedata.normalize("NFC", term.text))
+            source = "|".join(map(re.escape, spelled))
+        try:
+            regex = re.compile(source, re.IGNORECASE)
+        except re.error:
+            continue
+        detail = regex.sub("[redacted]", detail)
+        for form in leakguard.line_forms(term):
+            other = unicodedata.normalize(form, detail)
+            if regex.search(other):
+                detail = regex.sub("[redacted]", other)
     return detail
 
 

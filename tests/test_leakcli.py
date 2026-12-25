@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
@@ -20,9 +21,20 @@ TERM = "Acme Client"
 NO_REF = (1, b"", b"")
 
 
+#: The read of the messages: `git rev-list` lists the commits, twice.
+READ_NAMES = {"rev-list": "log"}
+
+
 def read_name(args):
     """Which read of `leakcli.collect` a git argv is: the listing is a `diff` too."""
-    return "paths" if "--name-status" in args else args[0]
+    return "paths" if "--name-status" in args else READ_NAMES.get(args[0], args[0])
+
+
+def record(sha, message):
+    """One commit as `git rev-list --header` prints it, NUL included (bytes)."""
+    header = b"\ntree 1234\nauthor A <a@example.com> 1 +0000\ngpgsig x\n \n y\n\n"
+    body = b"".join(b"    " + line + b"\n" for line in message.split(b"\n"))
+    return sha + header + body + b"\x00"
 
 
 class RepoCase(unittest.TestCase):
@@ -158,6 +170,70 @@ class VerbTest(RepoCase):
                 code, out, err = self.run_cli("--ops", ops, "--base", self.base)
                 self.assertEqual((code, err), (1, ""))
                 self.assertIn("land Acme Client work", out)
+
+    def land_bytes(self, message, encoding):
+        """Commit the bytes `message` under a header that names `encoding`."""
+        path = os.path.join(self.tmp, "message")
+        with open(path, "wb") as handle:
+            handle.write(message)
+        ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+        named = ("-c", f"i18n.commitEncoding={encoding}")
+        self.git(*ident, *named, "commit", "-q", "--allow-empty", "-F", path)
+
+    def test_a_term_in_a_message_is_found_whatever_encoding_the_commit_names(self):
+        ascii_term, accented = "Acme Client", "Caf\u00e9 Client"
+        ops = self.make_ops(f'[private]\nterms = ["{ascii_term}", "{accented}"]\n')
+        for encoding, term, codec in (
+            # A wrong name: only the bytes hold the term.
+            ("IBM037", ascii_term, "utf-8"),
+            ("UTF-16", ascii_term, "utf-8"),
+            ("IBM037", accented, "utf-8"),
+            ("ISO-8859-1", accented, "utf-8"),
+            ("no-such-encoding", accented, "utf-8"),
+            # The right name: only git's conversion holds it.
+            ("IBM037", ascii_term, "cp037"),
+            ("IBM037", accented, "cp037"),
+            ("ISO-8859-1", accented, "latin-1"),
+        ):
+            for text in (f"land {term} work", f"ordinary work\n\nfor {term}"):
+                with self.subTest(encoding=encoding, term=ascii(term), codec=codec, text=text[:4]):
+                    base = self.rev("HEAD")
+                    self.land_bytes(text.encode(codec), encoding)
+                    code, out, err = self.run_cli("--ops", ops, "--base", base)
+                    self.assertEqual((code, err), (1, ""))
+                    where = f"commit {self.rev('HEAD')[:8]}"
+                    self.assertEqual(out.splitlines()[::2], [f"{where}: {term} (korapy.toml)"])
+
+    def test_a_named_legacy_encoding_is_neither_a_hit_nor_a_doubt(self):
+        ops = self.make_ops('[private]\nterms = ["Caf\u00e9"]\n')
+        self.land_bytes("a caf\u00e8".encode("latin-1"), "ISO-8859-1")
+        self.assertEqual(self.run_cli("--ops", ops, "--base", self.base), (0, "", ""))
+
+    def test_the_header_of_a_commit_is_not_its_message(self):
+        ops = self.make_ops('[private]\nterms = ["ISO-8859-1", "t@t", "    x"]\n')
+        self.land_bytes(b"x\n\nx", "ISO-8859-1")
+        self.commit_empty("x")
+        self.assertEqual(self.run_cli("--ops", ops, "--base", self.base), (0, "", ""))
+
+    def test_a_non_ascii_term_is_found_in_either_unicode_form(self):
+        for form in ("NFC", "NFD"):
+            term = unicodedata.normalize(form, "Caf\u00e9")
+            ops = self.make_ops(f'[private]\nterms = ["{term}"]\n')
+            for other in ("NFC", "NFD"):
+                text = unicodedata.normalize(other, "x-CAF\u00c9-y")
+                with self.subTest(term=form, text=other):
+                    base = self.rev("HEAD")
+                    self.git("checkout", "-q", "-b", f"{form}-{other}-{text}")
+                    self.write(f"{form}{other}{text}", text)
+                    self.write("body.md", text)
+                    self.git("add", "-A")
+                    self.commit(text)
+                    argv = ("--ops", ops, "--base", base, "--body", "body.md", "--json")
+                    code, out, err = self.run_cli(*argv)
+                    self.assertEqual((code, err), (1, ""))
+                    found = [hit["where"].split()[0] for hit in json.loads(out)["findings"]]
+                    for where in ("commit", "branch", "diff", "path", "body"):
+                        self.assertIn(where, found)
 
     def test_a_line_in_a_copied_file_is_found_whatever_the_config(self):
         ops = self.make_ops('[private]\nterms = ["Acme Client"]\n')
@@ -737,13 +813,14 @@ class GitFailureTest(unittest.TestCase):
 
     def run_cli(self, *argv, failing=None, failure=None, message="ordinary work"):
         """The verb with git faked; the `failing` read raises or returns `failure`."""
-        outputs = {"log": f"abc123\x00{message}\n\x00", "branch": "work\n", "diff": "", "paths": ""}
+        log = record(b"abc123", message.encode())
+        outputs = {"log": log, "branch": b"work\n", "diff": b"", "paths": b""}
 
         def answer(args):
             read = read_name(args)
             if read == failing:
                 return failure
-            return NO_REF if read == "show-ref" else outputs[read].encode()
+            return NO_REF if read == "show-ref" else outputs[read]
 
         out, err = io.StringIO(), io.StringIO()
         # `gitrun` is the only caller: patching here keeps its contract in the test.
@@ -805,7 +882,7 @@ class GitFailureTest(unittest.TestCase):
 
     def run_bytes(self, *argv, **reads):
         """The verb over a git whose output is bytes; `reads` replaces an answer."""
-        answers = {"log": b"abc123\x00ordinary work\n\x00", "branch": b"work\n"}
+        answers = {"log": record(b"abc123", b"ordinary work"), "branch": b"work\n"}
         answers.update({"diff": b"", "paths": b"", "show-ref": NO_REF, **reads})
         out, err = io.StringIO(), io.StringIO()
         with stub_git(lambda args: answers[read_name(args)]):
@@ -821,8 +898,11 @@ class GitFailureTest(unittest.TestCase):
         for char in NOT_NEWLINES:
             text = f"ordinary{char}Acme Client".encode()
             for where, reads in (
-                ("commit abc123", {"log": b"abc123\x00" + text + b"\n\x00"}),
-                ("commit def456", {"log": b"abc123\x00x\n\x00def456\x00s\n\n" + text + b"\n\x00"}),
+                ("commit abc123", {"log": record(b"abc123", text)}),
+                (
+                    "commit def456",
+                    {"log": record(b"abc123", b"x") + record(b"def456", b"s\n\n" + text)},
+                ),
                 ("diff a.txt:1", {"diff": self.added(text)}),
             ):
                 with self.subTest(char=ascii(char), where=where):
@@ -843,18 +923,19 @@ class GitFailureTest(unittest.TestCase):
                 self.assertEqual(finding["column"], 3)
 
     def test_an_empty_message_does_not_shift_the_next_commit(self):
-        log = b"abc123\x00\x00def456\x00land Acme Client\n\x00"
+        log = b"abc123\ntree 1234\n\n\x00" + record(b"def456", b"land Acme Client")
         code, out, err = self.run_bytes(log=log)
         self.assertEqual((code, err), (1, ""))
         self.assertIn("commit def456: Acme Client", out)
 
-    def test_a_log_that_does_not_pair_up_is_exit_4(self):
-        self.check_refusal(self.run_bytes(log=b"abc123\x00one\n\x00def456\x00"), "cannot list")
+    def test_a_commit_without_its_text_is_exit_4(self):
+        log = record(b"abc123", b"one") + b"def456\x00"
+        self.check_refusal(self.run_bytes(log=log), "cannot list")
 
     def test_a_log_cut_off_inside_its_last_record_is_exit_4(self):
-        for last in (b"def4", b"def456\x00land Acme"):
+        for last in (b"def4", record(b"def456", b"land Acme")[:-1]):
             with self.subTest(last=last):
-                log = b"abc123\x00one\n\x00" + last
+                log = record(b"abc123", b"one") + last
                 self.check_refusal(self.run_bytes(log=log), "cannot list")
 
     def test_a_path_listing_that_does_not_pair_up_is_exit_4(self):
@@ -874,13 +955,13 @@ class GitFailureTest(unittest.TestCase):
         raw = "Za\u017c\u00f3\u0142\u0107".encode("cp1250")
         for char in NOT_NEWLINES:
             text = b"x" + char.encode() + raw
-            for reads in ({"diff": self.added(text)}, {"log": b"abc123\x00" + text + b"\n\x00"}):
+            for reads in ({"diff": self.added(text)}, {"log": record(b"abc123", text)}):
                 with self.subTest(char=ascii(char), read=list(reads)):
                     self.check_refusal(self.run_bytes(**reads), "undecodable bytes")
 
     def test_undecodable_bytes_without_a_term_are_clean(self):
         for read, text in (
-            ("log", b"abc123\x00caf\xe9\n\x00"),
+            ("log", record(b"abc123", b"caf\xe9")),
             ("branch", b"caf\xe9\n"),
             ("diff", self.added(b"caf\xe9")),
             ("paths", b"A\x00caf\xe9\x00"),
@@ -890,7 +971,7 @@ class GitFailureTest(unittest.TestCase):
 
     def test_a_term_beside_undecodable_bytes_is_still_found(self):
         for read, text in (
-            ("log", b"abc123\x00caf\xe9 Acme Client\n\x00"),
+            ("log", record(b"abc123", b"caf\xe9 Acme Client")),
             ("branch", b"caf\xe9Acme Client\n"),
             ("diff", self.added(b"\xe9Acme Client\xe9")),
             ("paths", b"A\x00\xe9Acme Client\xe9\x00"),
@@ -927,7 +1008,7 @@ class GitFailureTest(unittest.TestCase):
             raw = text.encode(codec)
             for reads in (
                 {"diff": self.added(raw)},
-                {"log": b"abc123\x00" + raw + b"\n\x00"},
+                {"log": record(b"abc123", raw)},
                 {"branch": raw + b"\n"},
                 {"paths": b"A\x00dir/" + raw + b"\x00"},
                 {"paths": b"A\x00" + raw + b"/a.txt\x00"},
