@@ -282,6 +282,19 @@ class EnsureWorktreeTest(unittest.TestCase):
             git_in(workdir, "rev-parse", "HEAD"), git_in(self.main, "rev-parse", "origin/master")
         )
 
+    def test_a_tag_named_like_the_remote_branch_does_not_stop_a_worktree(self):
+        pushed = self.push_seed_branch("fix/8-pr-head")
+        old = git_in(self.main, "rev-parse", "HEAD")
+        git_in(self.seed, "commit", "-q", "--allow-empty", "-m", "newer")
+        git_in(self.seed, "push", "-q", "origin", "master")
+        newer = git_in(self.seed, "rev-parse", "HEAD")
+        for name in ("origin/master", "origin/fix/8-pr-head"):
+            git_in(self.main, "tag", name, old)
+        for number, title, head in ((7, "feat: x", newer), (8, None, pushed)):
+            with self.subTest(number=number):
+                workdir, _ = self.ensure(number, title=title)
+                self.assertEqual(git_in(workdir, "rev-parse", "HEAD"), head)
+
     def test_several_tickets_get_separate_worktrees(self):
         first, _ = self.ensure(7, title="fix: first")
         second, _ = self.ensure(22, title="feat: second")
@@ -311,6 +324,11 @@ class EnsureWorktreeTest(unittest.TestCase):
         workdir, branch = self.ensure(7, title="feat: a different title")
         self.assertEqual(branch, "feat/7-old-name")
         self.assertEqual(os.path.basename(workdir), "7-old-name")
+
+    def test_a_tag_named_like_the_local_ticket_branch_does_not_hide_it(self):
+        git_in(self.main, "branch", "feat/7-old-name", "origin/master")
+        git_in(self.main, "tag", "feat/7-old-name")
+        self.assertEqual(self.ensure(7, title="feat: a different title")[1], "feat/7-old-name")
 
     def test_a_branch_on_origin_only_is_reused_at_its_head(self):
         head = self.push_seed_branch("fix/7-pr-head")

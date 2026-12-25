@@ -495,8 +495,8 @@ class VerifyTest(unittest.TestCase):
 import io
 from contextlib import redirect_stdout, redirect_stderr
 
-from korapy import addedlines, cli
-from tests.test_gitrun import CANNOT_RUN, NOT_NEWLINES, stub_git
+from korapy import addedlines, cli, gitrun
+from tests.test_gitrun import CANNOT_RUN, NOT_NEWLINES, graft, stub_git
 from tests.test_hooks import clean_env
 
 #: The answers to what the verb asks besides diffs: no branch has the base's
@@ -645,6 +645,23 @@ class ProseGitTest(unittest.TestCase):
                 handle.write("x = 1\n# a \u2014 b\n")
             commit()
             (found,) = prose.verify("main", cwd=tmp)
+        self.assertEqual((found.path, found.start), ("a.py", 2))
+
+    def test_a_graft_hides_no_comment(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-prose-") as tmp:
+
+            def commit(text):
+                with open(os.path.join(tmp, "a.py"), "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                for args in (["add", "-A"], ["commit", "-q", "-m", "chore: x"]):
+                    proc = gitrun.run(args, tmp)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                return gitrun.run(["rev-parse", "HEAD"], tmp).stdout.strip()
+
+            self.assertEqual(gitrun.run(["init", "-q", "-b", "main"], tmp).returncode, 0)
+            base = commit("x = 1\n")
+            graft(tmp, base, commit("x = 1\n# a \u2014 b\n"))
+            (found,) = prose.verify(base, cwd=tmp)
         self.assertEqual((found.path, found.start), ("a.py", 2))
 
     def test_undecodable_output_is_still_linted(self):

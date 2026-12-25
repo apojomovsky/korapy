@@ -34,7 +34,7 @@ refuse_unread_index() {
 # Git reads a missing index as an empty one, which would scan nothing.
 [ -f "$commit_index" ] || refuse_unread_index
 
-mapfile -d '' -t staged_py < <(GIT_INDEX_FILE="$commit_index" git --no-replace-objects diff --cached --name-only --diff-filter=ACMR -z -- '*.py')
+mapfile -d '' -t staged_py < <(GIT_INDEX_FILE="$commit_index" GIT_GRAFT_FILE=/dev/null/none git --no-replace-objects diff --cached --name-only --diff-filter=ACMR -z -- '*.py')
 wait "$!" || refuse_unread_index
 if [ "${#staged_py[@]}" -gt 0 ]; then
     out=$(uv format --check --preview-features format-command -- "${staged_py[@]}" 2>&1) || {

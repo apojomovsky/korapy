@@ -9,6 +9,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 
 from korapy import gitrun, rangescan, staged
+from tests.test_gitrun import graft
 from tests.test_hooks import clean_env
 
 DASH = "one \u2014 two\n"
@@ -277,6 +278,14 @@ class Replaced(ScanRepo):
         self.assertEqual(len(net), 1)
 
 
+class Grafted(ScanRepo):
+    def test_a_graft_on_the_base_hides_no_line(self):
+        graft(str(self.repo), self.base, self.commit("a.md", EMAIL))
+        self.assertEqual(len(self.scan()), 1)
+        net = rangescan.scan_net("HEAD", self.base, str(self.repo), git=gitrun.run)
+        self.assertEqual(len(net), 1)
+
+
 class FailClosed(ScanRepo):
     def test_a_range_git_cannot_read_raises(self):
         self.commit("a.md", "clean\n")
@@ -331,6 +340,18 @@ class PrePushRefs(ScanRepo):
         bad = self.commit("a.md", EMAIL)
         self.git("tag", "origin/master", bad)
         self.assertEqual(self.push(f"refs/heads/x {bad} refs/heads/x {ZERO}")[0], 1)
+
+    def test_a_graft_hides_no_commit(self):
+        self.git("update-ref", rangescan.BASE, self.base)
+        bad = self.commit("a.md", EMAIL)
+        tip = self.commit("a.md", "clean\n")
+        for commit, parent in ((tip, self.base), (self.base, tip)):
+            graft(str(self.repo), commit, parent)
+            for remote in (ZERO, self.base):
+                with self.subTest(grafted=commit, remote=remote):
+                    code, err = self.push(f"refs/heads/x {tip} refs/heads/x {remote}")
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"pre-push: commit {bad[:7]}: a.md:1: personal-data", err)
 
     def test_an_existing_branch_is_scanned_from_its_remote_tip(self):
         bad = self.commit("a.md", EMAIL)

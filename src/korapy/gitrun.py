@@ -32,6 +32,12 @@ UNDECODABLE = "\ufffd"
 #: `git replace` ref shows in their place.
 REAL_OBJECTS = "--no-replace-objects"
 
+#: In the environment of every call: read the parents a push sends, not the
+#: ones a local `info/grafts` file names. The path can never exist, which git
+#: takes as no grafts. `/dev/null` would work too, but git then prints its
+#: advice about graft files on stderr, where a caller looks for an error.
+NO_GRAFTS = {"GIT_GRAFT_FILE": "/dev/null/none"}
+
 #: The start of every diff a gate reads. The options undo the user's config
 #: that would hide a file or change how it prints: `diff.relative` drops the
 #: files outside the working directory, `diff.ignoreSubmodules` a submodule.
@@ -77,14 +83,15 @@ def decode(raw):
 def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
     """`git <args>` in `cwd` as a CompletedProcess, whatever its exit code.
 
-    Git reads the real objects (`REAL_OBJECTS`). The output is decoded by
-    `decode`: every line and all the ASCII text survive for a scan, a CR
-    included (text mode would turn it into a newline): split the output with
-    `lines`. Several bad bytes may become one `UNDECODABLE`, and a path holding
+    Git reads the real objects (`REAL_OBJECTS`) and parents (`NO_GRAFTS`). The
+    output is decoded by `decode`: every line and all the ASCII text survive for
+    a scan, a CR included (text mode would turn it into a newline): split the
+    output with `lines`. Several bad bytes may become one `UNDECODABLE`, and a path holding
     it may not name the real file. The result encodes as UTF-8 (surrogate
     escapes would not); printing it to an ASCII stdout still raises.
 
-    `env` is the whole environment; None is `gitenv.clean_env()`.
+    `env` is the whole environment but for `NO_GRAFTS`; None is
+    `gitenv.clean_env()`.
 
     Raises `OSError` when git cannot start and
     `subprocess.TimeoutExpired` when it hangs.
@@ -93,7 +100,7 @@ def run(args, cwd=None, *, timeout=RANGE_TIMEOUT_S, env=None):
         ["git", REAL_OBJECTS, *args],
         cwd=cwd,
         capture_output=True,
-        env=clean_env() if env is None else env,
+        env={**(clean_env() if env is None else env), **NO_GRAFTS},
         timeout=timeout,
     )
     out, err = (decode(raw) for raw in (proc.stdout, proc.stderr))

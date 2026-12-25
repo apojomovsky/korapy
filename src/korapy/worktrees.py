@@ -30,6 +30,10 @@ MAX_SLUG = 40
 #: The fallback slug for a title with nothing left after its prefix.
 FALLBACK_SLUG = "ticket"
 
+#: Before the name of a branch on origin: its full name. The short one,
+#: `origin/<branch>`, is ambiguous to git when a local tag has that name too.
+ORIGIN = "refs/remotes/origin/"
+
 GIT_TIMEOUT_S = 300
 
 TITLE_TYPE_RE = re.compile(r"^([A-Za-z][\w.-]*)(?:\([^)]*\))?!?:")
@@ -209,10 +213,10 @@ def _resolve_root(main, root):
 
 def _ticket_names(number, run, main):
     """Ticket `number`'s branches, local or on origin, sorted and unique."""
-    local = _out(run, ["for-each-ref", "--format=%(refname:short)", "refs/heads/"], main)
+    local = _out(run, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"], main)
     remote = _out(
         run,
-        ["for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/"],
+        ["for-each-ref", "--format=%(refname:lstrip=3)", ORIGIN],
         main,
     )
     return sorted(set(ticket_branches(number, local.splitlines() + remote.splitlines())))
@@ -229,10 +233,10 @@ def _sync_local(branch, checked_out, main, run):
         return
     if not _ok(run, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], main):
         return
-    if not _ok(run, ["show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], main):
+    if not _ok(run, ["show-ref", "--verify", "--quiet", f"{ORIGIN}{branch}"], main):
         return
     local = _out(run, ["rev-parse", f"refs/heads/{branch}"], main).strip()
-    remote = _out(run, ["rev-parse", f"refs/remotes/origin/{branch}"], main).strip()
+    remote = _out(run, ["rev-parse", f"{ORIGIN}{branch}"], main).strip()
     if local == remote:
         return
     if _ok(run, ["merge-base", "--is-ancestor", local, remote], main):
@@ -343,8 +347,8 @@ def ensure_worktree(
         )
     if _ok(git, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], main):
         _out(git, ["worktree", "add", dest, branch], main)
-    elif _ok(git, ["show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], main):
-        _out(git, ["worktree", "add", "-b", branch, dest, f"origin/{branch}"], main)
+    elif _ok(git, ["show-ref", "--verify", "--quiet", f"{ORIGIN}{branch}"], main):
+        _out(git, ["worktree", "add", "-b", branch, dest, f"{ORIGIN}{branch}"], main)
     else:
-        _out(git, ["worktree", "add", "-b", branch, dest, f"origin/{default_branch}"], main)
+        _out(git, ["worktree", "add", "-b", branch, dest, f"{ORIGIN}{default_branch}"], main)
     return dest, branch

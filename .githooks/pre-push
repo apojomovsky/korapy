@@ -31,8 +31,9 @@
 set -uo pipefail
 unset "${!GIT_@}" 2>/dev/null || true
 
-# A local `git replace` ref must not show other commits than the push sends.
-git() { command git --no-replace-objects "$@"; }
+# A local `git replace` ref or graft file must not show other commits than the
+# push sends. The path never exists, so git reads no grafts.
+git() { GIT_GRAFT_FILE=/dev/null/none command git --no-replace-objects "$@"; }
 
 # Every pushed ref line, saved to a file: stdin arrives once and the
 # guard loop consumes it, so this copy is what any re-read uses
