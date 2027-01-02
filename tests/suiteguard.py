@@ -72,6 +72,7 @@ _REFUSED = "korapy suite: external connection refused"
 _LOG = ""  # the run log; install() sets it
 _checked = False
 _frozen = False
+_memory_databases = 0  # in-memory databases opened so far; see _run_closing
 _real = {}
 
 
@@ -277,6 +278,24 @@ def _patch_sockets():
     socket.getaddrinfo = getaddrinfo  # ty: ignore[invalid-assignment]
 
 
+def _patch_sqlite():
+    """Count the in-memory databases: they hold no descriptor to notice."""
+    import sqlite3  # here, so that the git wrapper does not pay for it
+
+    _real["sqlite"] = sqlite3.connect
+
+    def connect(database, *args, **kwargs):
+        global _memory_databases
+        conn = _real["sqlite"](database, *args, **kwargs)
+        name = os.fsdecode(database)
+        # A file whose name matches only costs one needless collection.
+        if not name or ":memory:" in name or "mode=memory" in name:
+            _memory_databases += 1
+        return conn
+
+    sqlite3.connect = connect  # ty: ignore[invalid-assignment]
+
+
 # --- shims -----------------------------------------------------------------
 
 
@@ -365,8 +384,9 @@ def _outside_guard_path():
 
 
 #: The warnings about a handle that holds a descriptor: a file, a socket, a
-#: database, or a named temp file. A leak without one shows no new descriptor,
-#: so nothing would tie it to the test that made it.
+#: database, or a named temp file. An in-memory database holds none, so
+#: ``_patch_sqlite`` counts those. Any other leak without a descriptor shows
+#: nothing that would tie it to the test that made it.
 _OPEN_HANDLE = re.compile(r"unclosed|Implicitly cleaning up <_TemporaryFileWrapper")
 
 
@@ -382,8 +402,9 @@ def _run_closing(real_run, case, result):
     stderr is current then, so a leak surfaces in an unrelated test. Here the
     warnings are recorded, and the handles are freed before the next test
     starts: the attributes the test set on its case go, then the collector
-    takes the cycles. It runs only when a new descriptor is open, because a
-    collection after every test slows the suite.
+    takes the cycles. It runs only when a new descriptor is open or the test
+    opened an in-memory database, because a collection after every test slows
+    the suite.
 
     Limits: databases warn from Python 3.13; named temp files warn on 3.14,
     not on 3.13 and older. A handle that outlives its test, in a module global
@@ -411,10 +432,11 @@ def _run_closing(real_run, case, result):
         warnings.showwarning = record_leak  # ty: ignore[invalid-assignment]
         before = set(vars(case))
         fds = _open_fds()
+        databases = _memory_databases
         returned = real_run(case, result)
         for name in set(vars(case)) - before:
             delattr(case, name)
-        if _open_fds() - fds:
+        if _memory_databases != databases or _open_fds() - fds:
             gc.collect()
     outcome = result if result is not None else returned
     if leaks and outcome is not None:
@@ -481,6 +503,7 @@ def install():
         _write_script(os.path.join(shim_dir, "git"), _git_shim(_LOG, real_git))
     os.environ["PATH"] = shim_dir + os.pathsep + os.environ.get("PATH", "")
     _patch_sockets()
+    _patch_sqlite()
 
     real_run = unittest.TestCase.run
 
