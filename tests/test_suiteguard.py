@@ -360,6 +360,36 @@ class LeakTest(unittest.TestCase):
 
         self.assert_leak(body, "unclosed database")
 
+    @unittest.skipIf(sys.version_info < (3, 13), "sqlite3 warns from Python 3.13")
+    def test_an_open_in_memory_database_fails_its_own_test(self):
+        def opens_a_descriptor(case):
+            # Left open on purpose: a new descriptor makes the guard collect.
+            fd = os.open(os.devnull, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+
+        for name, uri in (
+            (":memory:", False),
+            (b":memory:", False),
+            ("", False),
+            ("file::memory:", True),
+            ("file:shared?mode=memory&cache=shared", True),
+        ):
+            with self.subTest(name=name):
+
+                def leaks(case, name=name, uri=uri):
+                    conn = sqlite3.connect(name, uri=uri)
+                    conn.execute("select 1")
+
+                self.assert_leak(leaks, "unclosed database")
+                self.assertEqual(self.failures_of(opens_a_descriptor), [])
+
+    def test_a_closed_in_memory_database_passes(self):
+        def body(case):
+            case.conn = sqlite3.connect(":memory:")
+            case.addCleanup(case.conn.close)
+
+        self.assertEqual(self.failures_of(body), [])
+
     def test_closed_handles_pass(self):
         def body(case):
             case.conn = sqlite3.connect(self.path)
